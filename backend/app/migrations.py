@@ -1,0 +1,908 @@
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Iterable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+
+LATEST_SCHEMA_VERSION = 24
+
+
+@dataclass(frozen=True)
+class Migration:
+    version: int
+    name: str
+    statements: tuple[str, ...]
+
+
+INDEX_MIGRATION = Migration(
+    version=2,
+    name="query_indexes",
+    statements=(
+        "CREATE INDEX IF NOT EXISTS idx_tasks_status_created ON tasks(status, created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_findings_task_created ON findings(task_id, created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_findings_fingerprint ON findings(fingerprint)",
+        "CREATE INDEX IF NOT EXISTS idx_events_task_id ON task_events(task_id, id)",
+        "CREATE INDEX IF NOT EXISTS idx_tool_task ON tool_executions(task_id, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_attack_edges_task_status ON attack_edges(task_id, status)",
+        "CREATE INDEX IF NOT EXISTS idx_blackboard_task_created ON blackboard_entries(task_id, created_at)",
+    ),
+)
+
+DUAL_GRAPH_MIGRATION = Migration(
+    version=3,
+    name="dual_graph",
+    statements=(
+        """
+        CREATE TABLE IF NOT EXISTS asset_nodes (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE RESTRICT,
+          kind TEXT NOT NULL,
+          natural_key TEXT NOT NULL,
+          label TEXT NOT NULL,
+          attributes TEXT NOT NULL DEFAULT '{}',
+          first_seen_at TEXT NOT NULL,
+          last_seen_at TEXT NOT NULL,
+          UNIQUE(organization_id, kind, natural_key)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS asset_edges (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE RESTRICT,
+          source_asset_id TEXT NOT NULL REFERENCES asset_nodes(id) ON DELETE CASCADE,
+          target_asset_id TEXT NOT NULL REFERENCES asset_nodes(id) ON DELETE CASCADE,
+          relation TEXT NOT NULL,
+          evidence TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL,
+          UNIQUE(source_asset_id, target_asset_id, relation)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS exploration_anchors (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          node_id TEXT NOT NULL REFERENCES attack_nodes(id) ON DELETE CASCADE,
+          asset_id TEXT NOT NULL REFERENCES asset_nodes(id) ON DELETE CASCADE,
+          role TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          UNIQUE(task_id, node_id, asset_id, role)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_asset_nodes_org_kind ON asset_nodes(organization_id, kind)",
+        "CREATE INDEX IF NOT EXISTS idx_asset_edges_source ON asset_edges(source_asset_id)",
+        "CREATE INDEX IF NOT EXISTS idx_asset_edges_target ON asset_edges(target_asset_id)",
+        "CREATE INDEX IF NOT EXISTS idx_anchors_task_asset ON exploration_anchors(task_id, asset_id)",
+    ),
+)
+
+TRAFFIC_EVIDENCE_MIGRATION = Migration(
+    version=4,
+    name="traffic_evidence",
+    statements=(
+        """
+        CREATE TABLE IF NOT EXISTS traffic_exchanges (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE RESTRICT,
+          tool_id TEXT NOT NULL,
+          method TEXT NOT NULL DEFAULT 'GET',
+          host TEXT NOT NULL,
+          url TEXT NOT NULL,
+          request_headers TEXT NOT NULL DEFAULT '{}',
+          response_status INTEGER NOT NULL,
+          response_headers TEXT NOT NULL DEFAULT '{}',
+          content_type TEXT NOT NULL DEFAULT '',
+          response_sha256 TEXT NOT NULL DEFAULT '',
+          response_body_size INTEGER NOT NULL DEFAULT 0,
+          response_body_path TEXT NOT NULL DEFAULT '',
+          response_preview TEXT NOT NULL DEFAULT '',
+          response_truncated INTEGER NOT NULL DEFAULT 0,
+          duration_ms INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS finding_traffic_bindings (
+          id TEXT PRIMARY KEY,
+          finding_id TEXT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+          exchange_id TEXT NOT NULL REFERENCES traffic_exchanges(id) ON DELETE CASCADE,
+          role TEXT NOT NULL DEFAULT 'supporting',
+          note TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL,
+          UNIQUE(finding_id, exchange_id, role)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_traffic_task_created ON traffic_exchanges(task_id, created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_traffic_host_created ON traffic_exchanges(host, created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_bindings_finding ON finding_traffic_bindings(finding_id)",
+        "CREATE INDEX IF NOT EXISTS idx_bindings_exchange ON finding_traffic_bindings(exchange_id)",
+    ),
+)
+
+MODEL_PROFILES_MIGRATION = Migration(
+    version=5,
+    name="model_profiles",
+    statements=(
+        """
+        CREATE TABLE IF NOT EXISTS model_profiles (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL UNIQUE,
+          model_base_url TEXT NOT NULL,
+          model_name TEXT NOT NULL,
+          model_api_key TEXT NOT NULL,
+          is_active INTEGER NOT NULL DEFAULT 0,
+          last_test_status TEXT NOT NULL DEFAULT 'untested',
+          last_test_error TEXT NOT NULL DEFAULT '',
+          last_tested_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_model_profiles_active ON model_profiles(is_active, updated_at DESC)",
+        """
+        INSERT OR IGNORE INTO model_profiles
+          (id, name, model_base_url, model_name, model_api_key, is_active,
+           last_test_status, created_at, updated_at)
+        SELECT
+          'model_legacy_default',
+          CASE WHEN trim(model_name) = '' THEN '默认模型' ELSE trim(model_name) END,
+          model_base_url,
+          model_name,
+          model_api_key,
+          1,
+          'untested',
+          updated_at,
+          updated_at
+        FROM settings
+        WHERE id = 1
+          AND model_base_url != ''
+          AND model_name != ''
+          AND model_api_key != ''
+          AND NOT EXISTS (SELECT 1 FROM model_profiles)
+        """,
+    ),
+)
+
+KNOWLEDGE_HUB_MIGRATION = Migration(
+    version=6,
+    name="knowledge_hub",
+    statements=(
+        """
+        CREATE TABLE IF NOT EXISTS knowledge_sources (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL UNIQUE,
+          kind TEXT NOT NULL DEFAULT 'internal',
+          url TEXT NOT NULL DEFAULT '',
+          trust_level INTEGER NOT NULL DEFAULT 3,
+          license_note TEXT NOT NULL DEFAULT '',
+          enabled INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS knowledge_documents (
+          id TEXT PRIMARY KEY,
+          source_id TEXT NOT NULL REFERENCES knowledge_sources(id) ON DELETE RESTRICT,
+          title TEXT NOT NULL,
+          url TEXT NOT NULL DEFAULT '',
+          content_type TEXT NOT NULL DEFAULT 'application/json',
+          content_hash TEXT NOT NULL,
+          content_text TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'imported',
+          parser_version TEXT NOT NULL DEFAULT 'v1',
+          published_at TEXT,
+          imported_at TEXT NOT NULL,
+          UNIQUE(source_id, content_hash)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS knowledge_items (
+          id TEXT PRIMARY KEY,
+          kind TEXT NOT NULL,
+          external_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          summary TEXT NOT NULL DEFAULT '',
+          severity TEXT NOT NULL DEFAULT '',
+          cwe TEXT NOT NULL DEFAULT '',
+          product TEXT NOT NULL DEFAULT '',
+          version_range TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'draft',
+          version TEXT NOT NULL DEFAULT '0.1.0',
+          confidence REAL NOT NULL DEFAULT 0.5,
+          source_id TEXT REFERENCES knowledge_sources(id) ON DELETE SET NULL,
+          source_url TEXT NOT NULL DEFAULT '',
+          document_id TEXT REFERENCES knowledge_documents(id) ON DELETE SET NULL,
+          content_hash TEXT NOT NULL,
+          license_note TEXT NOT NULL DEFAULT '',
+          payload_json TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          reviewed_at TEXT,
+          reviewed_by TEXT NOT NULL DEFAULT '',
+          UNIQUE(kind, external_id, version)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS knowledge_item_versions (
+          id TEXT PRIMARY KEY,
+          item_id TEXT NOT NULL REFERENCES knowledge_items(id) ON DELETE CASCADE,
+          version TEXT NOT NULL,
+          content_hash TEXT NOT NULL,
+          snapshot_json TEXT NOT NULL,
+          change_reason TEXT NOT NULL DEFAULT '',
+          created_by TEXT NOT NULL DEFAULT '本地操作员',
+          created_at TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS knowledge_relations (
+          id TEXT PRIMARY KEY,
+          source_type TEXT NOT NULL,
+          source_id TEXT NOT NULL,
+          relation TEXT NOT NULL,
+          target_type TEXT NOT NULL,
+          target_id TEXT NOT NULL,
+          evidence_json TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL,
+          UNIQUE(source_type, source_id, relation, target_type, target_id)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS knowledge_reviews (
+          id TEXT PRIMARY KEY,
+          item_id TEXT NOT NULL REFERENCES knowledge_items(id) ON DELETE CASCADE,
+          decision TEXT NOT NULL,
+          reviewer TEXT NOT NULL,
+          comment TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_knowledge_items_kind_status ON knowledge_items(kind, status, updated_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_knowledge_items_cwe ON knowledge_items(cwe)",
+        "CREATE INDEX IF NOT EXISTS idx_knowledge_items_hash ON knowledge_items(content_hash)",
+        "CREATE INDEX IF NOT EXISTS idx_knowledge_relations_source ON knowledge_relations(source_type, source_id)",
+        "CREATE INDEX IF NOT EXISTS idx_knowledge_relations_target ON knowledge_relations(target_type, target_id)",
+        "CREATE INDEX IF NOT EXISTS idx_knowledge_reviews_item ON knowledge_reviews(item_id, created_at DESC)",
+    ),
+)
+
+FINGERPRINT_MIGRATION = Migration(
+    version=7,
+    name="fingerprint_observations",
+    statements=(
+        """
+        CREATE TABLE IF NOT EXISTS fingerprint_observations (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE RESTRICT,
+          asset_id TEXT NOT NULL REFERENCES asset_nodes(id) ON DELETE CASCADE,
+          product TEXT NOT NULL,
+          version TEXT NOT NULL DEFAULT '',
+          confidence REAL NOT NULL DEFAULT 0.5,
+          status TEXT NOT NULL DEFAULT 'candidate',
+          source_tool TEXT NOT NULL,
+          evidence_json TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          reviewed_at TEXT,
+          reviewed_by TEXT NOT NULL DEFAULT '',
+          UNIQUE(task_id, asset_id, product, version, source_tool)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_fingerprint_task ON fingerprint_observations(task_id, product)",
+        "CREATE INDEX IF NOT EXISTS idx_fingerprint_org_product ON fingerprint_observations(organization_id, product)",
+        "CREATE INDEX IF NOT EXISTS idx_fingerprint_asset ON fingerprint_observations(asset_id)",
+    ),
+)
+
+HYPOTHESIS_MIGRATION = Migration(
+    version=8,
+    name="hypothesis_engine",
+    statements=(
+        """
+        CREATE TABLE IF NOT EXISTS hypotheses (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE RESTRICT,
+          asset_id TEXT NOT NULL REFERENCES asset_nodes(id) ON DELETE CASCADE,
+          knowledge_item_id TEXT REFERENCES knowledge_items(id) ON DELETE SET NULL,
+          fingerprint_observation_id TEXT REFERENCES fingerprint_observations(id) ON DELETE SET NULL,
+          title TEXT NOT NULL,
+          hypothesis_type TEXT NOT NULL DEFAULT 'vulnerability',
+          description TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'proposed',
+          priority_score REAL NOT NULL,
+          confidence REAL NOT NULL,
+          scoring_json TEXT NOT NULL DEFAULT '{}',
+          supporting_evidence_json TEXT NOT NULL DEFAULT '[]',
+          counter_evidence_json TEXT NOT NULL DEFAULT '[]',
+          next_steps_json TEXT NOT NULL DEFAULT '[]',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          reviewed_at TEXT,
+          reviewed_by TEXT NOT NULL DEFAULT '',
+          UNIQUE(task_id, knowledge_item_id, fingerprint_observation_id)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_hypotheses_task_priority ON hypotheses(task_id, priority_score DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_hypotheses_asset ON hypotheses(asset_id)",
+        "CREATE INDEX IF NOT EXISTS idx_hypotheses_status ON hypotheses(status, updated_at DESC)",
+    ),
+)
+
+LEARNING_MIGRATION = Migration(
+    version=9,
+    name="learning_records",
+    statements=(
+        """
+        CREATE TABLE IF NOT EXISTS learning_records (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE RESTRICT,
+          record_type TEXT NOT NULL DEFAULT 'task_learning',
+          summary TEXT NOT NULL,
+          payload_json TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE(task_id, record_type)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_learning_task ON learning_records(task_id, updated_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_learning_org_type ON learning_records(organization_id, record_type, updated_at DESC)",
+    ),
+)
+
+INTEL_CONNECTOR_MIGRATION = Migration(
+    version=10,
+    name="intel_connectors_and_evaluation",
+    statements=(
+        """
+        CREATE TABLE IF NOT EXISTS knowledge_connectors (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL UNIQUE,
+          kind TEXT NOT NULL,
+          url TEXT NOT NULL,
+          enabled INTEGER NOT NULL DEFAULT 0,
+          trust_level INTEGER NOT NULL DEFAULT 3,
+          license_note TEXT NOT NULL DEFAULT '',
+          cursor_json TEXT NOT NULL DEFAULT '{}',
+          last_run_at TEXT,
+          last_status TEXT NOT NULL DEFAULT 'never_run',
+          last_error TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS knowledge_eval_runs (
+          id TEXT PRIMARY KEY,
+          fixture_version TEXT NOT NULL,
+          fixture_hash TEXT NOT NULL,
+          precision REAL NOT NULL,
+          recall REAL NOT NULL,
+          false_positive_rate REAL NOT NULL,
+          passed INTEGER NOT NULL DEFAULT 0,
+          metrics_json TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_connectors_status ON knowledge_connectors(last_status, updated_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_eval_runs_created ON knowledge_eval_runs(created_at DESC)",
+    ),
+)
+
+KNOWLEDGE_SOURCE_REGISTRY_MIGRATION = Migration(
+    version=11,
+    name="knowledge_source_registry",
+    statements=(
+        "CREATE INDEX IF NOT EXISTS idx_knowledge_sources_enabled_kind ON knowledge_sources(enabled, kind)",
+    ),
+)
+
+KNOWLEDGE_AUTO_QUALITY_GATE_MIGRATION = Migration(
+    version=12,
+    name="knowledge_auto_quality_gate",
+    statements=(
+        "CREATE INDEX IF NOT EXISTS idx_knowledge_items_source_status ON knowledge_items(source_id, status, updated_at DESC)",
+    ),
+)
+
+AGENT_CAPABILITIES_MIGRATION = Migration(
+    version=13,
+    name="agent_capabilities",
+    statements=(
+        """
+        CREATE TABLE IF NOT EXISTS agent_capabilities (
+          id TEXT PRIMARY KEY,
+          kind TEXT NOT NULL CHECK(kind IN ('skill', 'prompt')),
+          name TEXT NOT NULL,
+          description TEXT NOT NULL DEFAULT '',
+          category TEXT NOT NULL DEFAULT '',
+          source_names_json TEXT NOT NULL DEFAULT '[]',
+          source_urls_json TEXT NOT NULL DEFAULT '[]',
+          license TEXT NOT NULL DEFAULT '',
+          risk_level TEXT NOT NULL DEFAULT 'low',
+          version TEXT NOT NULL DEFAULT '1.0.0',
+          enabled INTEGER NOT NULL DEFAULT 1,
+          content_json TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_agent_capabilities_kind_enabled ON agent_capabilities(kind, enabled)",
+        "CREATE INDEX IF NOT EXISTS idx_agent_capabilities_category ON agent_capabilities(category)",
+    ),
+)
+
+AGENT_CAPABILITY_SCOPES_MIGRATION = Migration(
+    version=18,
+    name="agent_capability_scopes",
+    statements=(
+        """
+        CREATE TABLE IF NOT EXISTS agent_capability_scopes (
+          capability_id TEXT NOT NULL REFERENCES agent_capabilities(id) ON DELETE CASCADE,
+          role_id TEXT NOT NULL,
+          stage_id TEXT NOT NULL DEFAULT '',
+          priority INTEGER NOT NULL DEFAULT 0,
+          assignment_source TEXT NOT NULL DEFAULT 'rule'
+            CHECK(assignment_source IN ('rule', 'manual')),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY(capability_id, role_id, stage_id)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_agent_capability_scopes_role_stage ON agent_capability_scopes(role_id, stage_id)",
+        "CREATE INDEX IF NOT EXISTS idx_agent_capability_scopes_capability ON agent_capability_scopes(capability_id)",
+    ),
+)
+
+SEMANTIC_CHAIN_REVIEW_QUALITY_MIGRATION = Migration(
+    version=14,
+    name="semantic_chain_review_quality",
+    statements=(
+        """
+        DELETE FROM attack_edges
+        WHERE relation IN ('credential_context_for', 'context_for')
+          AND status = 'NEEDS_REVIEW'
+          AND evidence LIKE '%requires_manual_chain_review%'
+        """,
+    ),
+)
+
+TASK_RUNTIME_STATE_MIGRATION = Migration(
+    version=15,
+    name="task_runtime_state",
+    statements=(
+        """
+        CREATE TABLE IF NOT EXISTS task_todos (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          content TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending',
+          target TEXT NOT NULL DEFAULT '',
+          source TEXT NOT NULL DEFAULT 'planner',
+          metadata_json TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS task_steering_messages (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          message TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending',
+          created_at TEXT NOT NULL,
+          applied_at TEXT
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_task_todos_task_status ON task_todos(task_id, status, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_task_steering_task_status ON task_steering_messages(task_id, status, created_at)",
+    ),
+)
+
+RUNTIME_LOOP_MIGRATION = Migration(
+    version=16,
+    name="runtime_loop",
+    statements=(
+        """
+        CREATE TABLE IF NOT EXISTS runtime_intents (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          agent TEXT NOT NULL,
+          objective TEXT NOT NULL,
+          source TEXT NOT NULL DEFAULT 'planner',
+          coverage_domains_json TEXT NOT NULL DEFAULT '[]',
+          paths_json TEXT NOT NULL DEFAULT '[]',
+          status TEXT NOT NULL DEFAULT 'PENDING',
+          priority INTEGER NOT NULL DEFAULT 50,
+          worker_id TEXT,
+          metadata_json TEXT NOT NULL DEFAULT '{}',
+          result_json TEXT NOT NULL DEFAULT '{}',
+          idempotency_key TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          started_at TEXT,
+          finished_at TEXT,
+          updated_at TEXT NOT NULL,
+          UNIQUE(task_id, idempotency_key)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS task_worker_controls (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          worker_id TEXT NOT NULL REFERENCES agent_runs(id) ON DELETE CASCADE,
+          kind TEXT NOT NULL CHECK(kind IN ('steer', 'stop')),
+          message TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'pending',
+          created_at TEXT NOT NULL,
+          processed_at TEXT
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS tool_guard_decisions (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          worker_id TEXT,
+          tool_id TEXT NOT NULL,
+          action_level INTEGER NOT NULL,
+          decision TEXT NOT NULL CHECK(decision IN ('allow', 'ask', 'deny')),
+          rule TEXT NOT NULL DEFAULT '',
+          reason TEXT NOT NULL DEFAULT '',
+          target TEXT NOT NULL DEFAULT '',
+          arguments_hash TEXT NOT NULL DEFAULT '',
+          approval_id TEXT,
+          created_at TEXT NOT NULL
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_runtime_intents_task_status ON runtime_intents(task_id, status, priority DESC, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_worker_controls_worker_status ON task_worker_controls(worker_id, status, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_tool_guard_task_created ON tool_guard_decisions(task_id, created_at DESC)",
+    ),
+)
+
+APPROVAL_SCOPE_MIGRATION = Migration(
+    version=17,
+    name="approval_scope_grants",
+    statements=(
+        "ALTER TABLE approvals ADD COLUMN tool_id TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE approvals ADD COLUMN risk_class TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE approvals ADD COLUMN arguments_hash TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE approvals ADD COLUMN conversation_root_id TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE approvals ADD COLUMN decision_scope TEXT NOT NULL DEFAULT ''",
+        """
+        CREATE TABLE IF NOT EXISTS approval_grants (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE RESTRICT,
+          conversation_root_id TEXT NOT NULL,
+          task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          source_approval_id TEXT NOT NULL REFERENCES approvals(id) ON DELETE CASCADE,
+          scope TEXT NOT NULL CHECK(scope IN ('similar', 'conversation')),
+          tool_id TEXT NOT NULL,
+          risk_class TEXT NOT NULL,
+          reviewer TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          revoked_at TEXT
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_approval_grants_conversation ON approval_grants(conversation_root_id, revoked_at, scope)",
+        "CREATE INDEX IF NOT EXISTS idx_approval_grants_task ON approval_grants(task_id, created_at DESC)",
+    ),
+)
+
+MODEL_HEALTH_MIGRATION = Migration(
+    version=19,
+    name="model_profile_health",
+    statements=(
+        "CREATE INDEX IF NOT EXISTS idx_model_profiles_health ON model_profiles(health_score DESC, last_latency_ms ASC)",
+    ),
+)
+
+ASSET_LEDGER_MIGRATION = Migration(
+    version=20,
+    name="asset_ledger_observations",
+    statements=(
+        """
+        CREATE TABLE IF NOT EXISTS asset_observations (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL
+            REFERENCES organizations(id) ON DELETE RESTRICT,
+          asset_id TEXT NOT NULL
+            REFERENCES asset_nodes(id) ON DELETE CASCADE,
+          task_id TEXT NOT NULL
+            REFERENCES tasks(id) ON DELETE CASCADE,
+          source TEXT NOT NULL,
+          attributes_json TEXT NOT NULL DEFAULT '{}',
+          observed_at TEXT NOT NULL,
+          UNIQUE(asset_id, task_id, source)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_asset_observations_org ON asset_observations(organization_id, observed_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_asset_observations_asset ON asset_observations(asset_id, observed_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_asset_observations_task ON asset_observations(task_id)",
+    ),
+)
+
+OPERATOR_QUESTION_MIGRATION = Migration(
+    version=22,
+    name="operator_questions",
+    statements=(
+        """
+        CREATE TABLE IF NOT EXISTS operator_questions (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          question TEXT NOT NULL,
+          options_json TEXT NOT NULL DEFAULT '[]',
+          status TEXT NOT NULL DEFAULT 'PENDING',
+          answer TEXT NOT NULL DEFAULT '',
+          answered_by TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL,
+          answered_at TEXT
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_operator_questions_task ON operator_questions(task_id, status, created_at)",
+    ),
+)
+
+
+COVERAGE_DOMAIN_MIGRATION = Migration(
+    version=21,
+    name="coverage_domains_and_confidence",
+    statements=(
+        "CREATE INDEX IF NOT EXISTS idx_coverage_task_domain ON coverage_entries(task_id, created_at DESC)",
+    ),
+)
+
+UNLIMITED_BUDGET_MIGRATION = Migration(
+    version=23,
+    name="unlimited_default_budget",
+    statements=(
+        "UPDATE settings SET max_http_requests = 0, max_runtime_seconds = 0, max_model_calls = 0",
+    ),
+)
+
+AUTH_PROFILE_LOGIN_MIGRATION = Migration(
+    version=24,
+    name="auth_profile_login",
+    statements=(
+        "CREATE INDEX IF NOT EXISTS idx_auth_profiles_login ON auth_profiles(login_path)",
+    ),
+)
+
+
+MIGRATIONS: tuple[Migration, ...] = (
+    INDEX_MIGRATION,
+    DUAL_GRAPH_MIGRATION,
+    TRAFFIC_EVIDENCE_MIGRATION,
+    MODEL_PROFILES_MIGRATION,
+    KNOWLEDGE_HUB_MIGRATION,
+    FINGERPRINT_MIGRATION,
+    HYPOTHESIS_MIGRATION,
+    LEARNING_MIGRATION,
+    INTEL_CONNECTOR_MIGRATION,
+    KNOWLEDGE_SOURCE_REGISTRY_MIGRATION,
+    KNOWLEDGE_AUTO_QUALITY_GATE_MIGRATION,
+    AGENT_CAPABILITIES_MIGRATION,
+    SEMANTIC_CHAIN_REVIEW_QUALITY_MIGRATION,
+    TASK_RUNTIME_STATE_MIGRATION,
+    RUNTIME_LOOP_MIGRATION,
+    APPROVAL_SCOPE_MIGRATION,
+    AGENT_CAPABILITY_SCOPES_MIGRATION,
+    MODEL_HEALTH_MIGRATION,
+    ASSET_LEDGER_MIGRATION,
+    COVERAGE_DOMAIN_MIGRATION,
+    OPERATOR_QUESTION_MIGRATION,
+    UNLIMITED_BUDGET_MIGRATION,
+    AUTH_PROFILE_LOGIN_MIGRATION,
+)
+
+
+def _schema_statements() -> tuple[str, ...]:
+    from .db import SCHEMA
+
+    return tuple(
+        statement.strip()
+        for statement in SCHEMA.split(";")
+        if statement.strip()
+    )
+
+
+def _legacy_columns() -> tuple[tuple[str, str, str], ...]:
+    return (
+        ("tasks", "mode", "TEXT NOT NULL DEFAULT 'web'"),
+        ("tasks", "source_id", "TEXT"),
+        ("tasks", "coverage", "TEXT NOT NULL DEFAULT '{}'"),
+        ("tasks", "parent_task_id", "TEXT"),
+        ("tasks", "task_config", "TEXT NOT NULL DEFAULT '{}'"),
+        ("tasks", "schedule_id", "TEXT"),
+        ("attack_edges", "status", "TEXT NOT NULL DEFAULT 'CONFIRMED'"),
+        ("attack_edges", "reviewer", "TEXT NOT NULL DEFAULT ''"),
+        ("attack_edges", "reviewed_at", "TEXT"),
+        ("settings", "max_http_requests", "INTEGER NOT NULL DEFAULT 30"),
+        ("settings", "max_runtime_seconds", "INTEGER NOT NULL DEFAULT 180"),
+        ("settings", "max_model_calls", "INTEGER NOT NULL DEFAULT 4"),
+        ("settings", "auto_approve_session", "INTEGER NOT NULL DEFAULT 1"),
+        ("mcp_servers", "transport", "TEXT NOT NULL DEFAULT 'streamable_http'"),
+        ("mcp_servers", "bearer_token_env", "TEXT NOT NULL DEFAULT ''"),
+        ("mcp_servers", "headers", "TEXT NOT NULL DEFAULT '{}'"),
+        ("mcp_servers", "env_headers", "TEXT NOT NULL DEFAULT '{}'"),
+        ("mcp_servers", "stdio_command", "TEXT NOT NULL DEFAULT ''"),
+        ("mcp_servers", "stdio_args", "TEXT NOT NULL DEFAULT '[]'"),
+        ("mcp_servers", "stdio_image", "TEXT NOT NULL DEFAULT ''"),
+        ("knowledge_documents", "storage_path", "TEXT NOT NULL DEFAULT ''"),
+        ("knowledge_sources", "metadata_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("knowledge_connectors", "auto_publish", "INTEGER NOT NULL DEFAULT 0"),
+        ("model_profiles", "last_latency_ms", "INTEGER NOT NULL DEFAULT 0"),
+        ("model_profiles", "health_score", "REAL NOT NULL DEFAULT 0"),
+        ("coverage_entries", "domains_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("coverage_entries", "confidence", "TEXT NOT NULL DEFAULT 'medium'"),
+        ("coverage_entries", "requests_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("auth_profiles", "login_path", "TEXT NOT NULL DEFAULT ''"),
+        ("auth_profiles", "login_method", "TEXT NOT NULL DEFAULT 'POST'"),
+        ("auth_profiles", "login_body_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("auth_profiles", "login_content_type", "TEXT NOT NULL DEFAULT 'application/json'"),
+    )
+
+
+def _table_exists(connection: sqlite3.Connection, table: str) -> bool:
+    row = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (table,),
+    ).fetchone()
+    return row is not None
+
+
+def _ensure_legacy_columns(connection: sqlite3.Connection) -> None:
+    from .db import ensure_column
+
+    for table, column, definition in _legacy_columns():
+        if _table_exists(connection, table):
+            ensure_column(connection, table, column, definition)
+
+
+def _backup_path(db_path: Path, target_version: int) -> Path:
+    directory = db_path.parent / "backups"
+    directory.mkdir(parents=True, exist_ok=True)
+    directory.chmod(0o700)
+    timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
+    return directory / f"pre-migration-v{target_version}-{timestamp}.db"
+
+
+def _backup_database(db_path: Path, destination: Path) -> None:
+    source = sqlite3.connect(db_path)
+    target = sqlite3.connect(destination)
+    try:
+        source.backup(target)
+    finally:
+        target.close()
+        source.close()
+    destination.chmod(0o600)
+
+
+def _restore_database(backup: Path, db_path: Path) -> None:
+    source = sqlite3.connect(backup)
+    target = sqlite3.connect(db_path)
+    try:
+        source.backup(target)
+    finally:
+        target.close()
+        source.close()
+
+
+def migrate_database(
+    db_path: Path,
+    *,
+    extra_migrations: Iterable[Migration] | None = None,
+) -> dict[str, object]:
+    connection = sqlite3.connect(db_path)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+          version INTEGER PRIMARY KEY,
+          name TEXT NOT NULL,
+          applied_at TEXT NOT NULL
+        )
+        """
+    )
+    now = datetime.now(UTC).isoformat(timespec="seconds")
+    existing_database = _table_exists(connection, "projects")
+    legacy_backup: Path | None = None
+    has_migration_rows = bool(
+        connection.execute("SELECT 1 FROM schema_migrations LIMIT 1").fetchone()
+    )
+    if existing_database:
+        if not has_migration_rows:
+            legacy_backup = _backup_path(db_path, 1)
+            _backup_database(db_path, legacy_backup)
+        try:
+            _ensure_legacy_columns(connection)
+        except Exception:
+            connection.close()
+            if legacy_backup:
+                _restore_database(legacy_backup, db_path)
+            raise
+    else:
+        for statement in _schema_statements():
+            try:
+                connection.execute(statement)
+            except sqlite3.OperationalError:
+                # PRAGMA statements can fail harmlessly when also configured by connect().
+                if not statement.upper().startswith("PRAGMA"):
+                    raise
+    connection.execute(
+        "INSERT OR IGNORE INTO schema_migrations(version, name, applied_at) VALUES (1, 'baseline', ?)",
+        (now,),
+    )
+    connection.commit()
+    current_version = int(
+        connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
+    )
+    migrations = tuple(extra_migrations if extra_migrations is not None else MIGRATIONS)
+    pending = [migration for migration in migrations if migration.version > current_version]
+    connection.close()
+    if not pending:
+        return {
+            "from_version": current_version,
+            "to_version": current_version,
+            "applied": [],
+            "backup": None,
+        }
+
+    backup = _backup_path(db_path, pending[0].version)
+    _backup_database(db_path, backup)
+    applied: list[int] = []
+    try:
+        for migration in pending:
+            connection = sqlite3.connect(db_path)
+            connection.execute("PRAGMA foreign_keys = ON")
+            try:
+                with connection:
+                    for statement in migration.statements:
+                        connection.execute(statement)
+                    connection.execute(
+                        """
+                        INSERT INTO schema_migrations(version, name, applied_at)
+                        VALUES (?, ?, ?)
+                        """,
+                        (
+                            migration.version,
+                            migration.name,
+                            datetime.now(UTC).isoformat(timespec="seconds"),
+                        ),
+                    )
+                applied.append(migration.version)
+            finally:
+                connection.close()
+    except Exception:
+        _restore_database(backup, db_path)
+        raise
+    return {
+        "from_version": current_version,
+        "to_version": pending[-1].version,
+        "applied": applied,
+        "backup": str(backup),
+    }
+
+
+def schema_version(db_path: Path) -> int:
+    connection = sqlite3.connect(db_path)
+    try:
+        exists = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+        ).fetchone()
+        if not exists:
+            return 0
+        row = connection.execute(
+            "SELECT MAX(version) FROM schema_migrations"
+        ).fetchone()
+        return int(row[0] or 0)
+    finally:
+        connection.close()

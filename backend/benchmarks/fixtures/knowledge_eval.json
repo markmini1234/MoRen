@@ -1,0 +1,58 @@
+{
+  "version": "knowledge-eval-v1",
+  "knowledge_items": [
+    {
+      "id": "eval-nginx",
+      "external_id": "CVE-EVAL-NGINX",
+      "product": "nginx",
+      "version_range": "< 1.25.2",
+      "confidence": 0.9
+    },
+    {
+      "id": "eval-lodash",
+      "external_id": "CVE-EVAL-LODASH",
+      "product": "lodash",
+      "version_range": "< 4.17.21",
+      "confidence": 0.95
+    },
+    {
+      "id": "eval-express",
+      "external_id": "CVE-EVAL-EXPRESS",
+      "product": "express",
+      "version_range": "",
+      "confidence": 0.7
+    }
+  ],
+  "cases": [
+    {
+      "name": "nginx affected",
+      "product": "nginx",
+      "version": "1.25.1",
+      "expected": ["CVE-EVAL-NGINX"]
+    },
+    {
+      "name": "nginx fixed",
+      "product": "nginx",
+      "version": "1.25.2",
+      "expected": []
+    },
+    {
+      "name": "lodash affected",
+      "product": "lodash",
+      "version": "4.17.20",
+      "expected": ["CVE-EVAL-LODASH"]
+    },
+    {
+      "name": "nginx unknown version",
+      "product": "nginx",
+      "version": "",
+      "expected": []
+    },
+    {
+      "name": "express unconstrained version",
+      "product": "express",
+      "version": "4.18.2",
+      "expected": ["CVE-EVAL-EXPRESS"]
+    }
+  ]
+}

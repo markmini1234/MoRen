@@ -1,0 +1,32 @@
+rules:
+  - id: aipentest-django-wildcard-hosts
+    languages: [python]
+    message: ALLOWED_HOSTS accepts every host and can enable host-header attacks.
+    severity: WARNING
+    metadata:
+      cwe: ["CWE-20"]
+    pattern-regex: '(?m)^\s*ALLOWED_HOSTS\s*=\s*\[\s*["'']\*["'']\s*\]'
+
+  - id: aipentest-django-debug-enabled
+    languages: [python]
+    message: DEBUG=True can expose stack traces and configuration in production.
+    severity: WARNING
+    metadata:
+      cwe: ["CWE-489"]
+    pattern-regex: '(?m)^\s*DEBUG\s*=\s*True\s*$'
+
+  - id: aipentest-flask-debug-run
+    languages: [python]
+    message: Flask debug mode can expose an interactive debugger.
+    severity: ERROR
+    metadata:
+      cwe: ["CWE-489"]
+    pattern: $APP.run(..., debug=True, ...)
+
+  - id: aipentest-php-display-errors
+    languages: [php]
+    message: Enabling display_errors can expose implementation details.
+    severity: WARNING
+    metadata:
+      cwe: ["CWE-489"]
+    pattern: ini_set("display_errors", "1")

@@ -1,0 +1,46 @@
+rules:
+  - id: aipentest-javascript-dynamic-eval
+    languages: [javascript, typescript]
+    message: Dynamic eval can turn untrusted input into code execution.
+    severity: WARNING
+    metadata:
+      cwe: ["CWE-95"]
+    patterns:
+      - pattern: eval(...)
+      - pattern-not: eval("...")
+
+  - id: aipentest-javascript-function-constructor
+    languages: [javascript, typescript]
+    message: Function construction can turn untrusted input into code execution.
+    severity: WARNING
+    metadata:
+      cwe: ["CWE-95"]
+    pattern: new Function(...)
+
+  - id: aipentest-javascript-child-process-exec
+    languages: [javascript, typescript]
+    message: Child process exec with a dynamic command can introduce command injection.
+    severity: ERROR
+    metadata:
+      cwe: ["CWE-78"]
+    patterns:
+      - pattern: $CP.exec($CMD, ...)
+      - metavariable-regex:
+          metavariable: $CP
+          regex: ^child_process$
+
+  - id: aipentest-javascript-document-write
+    languages: [javascript, typescript]
+    message: document.write can turn unencoded input into HTML or script injection.
+    severity: WARNING
+    metadata:
+      cwe: ["CWE-79"]
+    pattern: document.write(...)
+
+  - id: aipentest-javascript-disabled-tls
+    languages: [javascript, typescript]
+    message: TLS certificate validation is disabled.
+    severity: WARNING
+    metadata:
+      cwe: ["CWE-295"]
+    pattern: $OPTIONS.rejectUnauthorized = false

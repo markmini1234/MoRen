@@ -1,0 +1,504 @@
+"""Minimal stdio MCP server exposing AIPentest's controlled tools to Codex.
+
+Codex 只能通过这里的工具向目标发包：scope 校验、破坏性拦截、流量记录都在此强制执行。
+Env: AIPENTEST_TASK_ID
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+import time
+from typing import Any
+from urllib.parse import urlsplit
+
+import httpx
+
+from ..agent.request_spec import PlannedProbe
+from ..agent.request_policy import (
+    request_action_level,
+    request_is_destructive_read,
+)
+from ..scope import target_is_authorized
+from ..store import get_settings, get_task, list_findings, upsert_finding
+from ..tool_guard import evaluate_tool_guard
+from ..traffic_store import list_traffic_page, record_traffic_exchange
+from ..finding_dedupe import finding_signature
+import hashlib
+import os
+
+
+def _task() -> dict[str, Any]:
+    task_id = os.environ.get("AIPENTEST_TASK_ID", "").strip()
+    task = get_task(task_id) if task_id else None
+    if not task:
+        raise RuntimeError("AIPENTEST_TASK_ID 未指向有效任务")
+    return task
+
+
+# 会话句柄表：login 成功后在网关进程内保存 Authorization/Cookie，probe 用 session=id
+# 复用，避免模型手抄超长 JWT 导致字符损坏。进程随单次 Codex 任务存活。
+_SESSIONS: dict[str, dict[str, Any]] = {}
+_SESSION_SEQ = [0]
+
+
+def _extract_token(data: Any) -> str:
+    """从登录响应里递归找令牌，兼容 {token} / {authentication:{token}} 等结构。"""
+
+    if not isinstance(data, dict):
+        return ""
+    for key in ("token", "access_token", "auth_token", "jwt", "id_token"):
+        value = data.get(key)
+        if isinstance(value, str) and value:
+            return value
+    for key in ("authentication", "user", "data", "result"):
+        nested = data.get(key)
+        if isinstance(nested, dict):
+            token = _extract_token(nested)
+            if token:
+                return token
+    return ""
+
+
+def _tool_defs() -> list[dict[str, Any]]:
+    return [
+        {
+            "name": "probe",
+            "description": (
+                "向授权目标发送一个受控 HTTP 请求。自动做 scope 校验、破坏性拦截并记录流量。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "method": {"type": "string", "default": "GET"},
+                    "path": {"type": "string"},
+                    "query": {
+                        "type": "object",
+                        "description": "URL 查询参数（GET 注入/反射 XSS/搜索都用它）",
+                    },
+                    "headers": {
+                        "type": "object",
+                        "description": "附加请求头（如 Origin/Referer 做 CSRF 对照、X-Requested-With 等）",
+                    },
+                    "raw_body": {
+                        "type": "string",
+                        "description": "原始请求体文本（配合 content_type 做 XML/JSON 原始注入、XXE 等）",
+                    },
+                    "content_type": {
+                        "type": "string",
+                        "description": "配合 raw_body 的 Content-Type，如 application/xml",
+                    },
+                    "files": {
+                        "type": "array",
+                        "description": "multipart 文件上传：每项 {field,filename,content,content_type}，用于上传/XXE 等场景",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "field": {"type": "string"},
+                                "filename": {"type": "string"},
+                                "content": {"type": "string"},
+                                "content_type": {"type": "string"},
+                            },
+                        },
+                    },
+                    "session": {
+                        "type": "string",
+                        "description": "login 返回的会话句柄，自动带上对应 Authorization/Cookie",
+                    },
+                    "token": {"type": "string"},
+                    "body": {"type": "object"},
+                },
+                "required": ["path"],
+            },
+        },
+        {
+            "name": "login",
+            "description": "用用户名/口令登录（自动尝试常见登录路径），返回可复用的 session 句柄。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "username": {"type": "string"},
+                    "password": {"type": "string"},
+                },
+                "required": ["username", "password"],
+            },
+        },
+        {
+            "name": "report_finding",
+            "description": "登记一条待复核发现（需说明由哪次请求证明）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "severity": {"type": "string"},
+                    "endpoint": {"type": "string"},
+                    "evidence": {"type": "string"},
+                },
+                "required": ["title", "endpoint", "evidence"],
+            },
+        },
+        {
+            "name": "get_state",
+            "description": "读取当前任务已记录的端点与发现摘要。",
+            "inputSchema": {"type": "object", "properties": {}},
+        },
+    ]
+
+
+_PATH_TOKEN = re.compile(r"/[^\s，,、和]+")
+
+
+def _template_matches_path(template: str, path: str) -> bool:
+    tseg = [s for s in template.strip("/").split("/") if s]
+    pseg = [s for s in path.strip("/").split("/") if s]
+    if len(tseg) != len(pseg):
+        return False
+    for piece, actual in zip(tseg, pseg):
+        if piece.startswith("{") and piece.endswith("}"):
+            continue
+        if piece != actual:
+            return False
+    return True
+
+
+def _codex_traffic(task_id: str) -> list[dict[str, Any]]:
+    rows, _ = list_traffic_page(task_id=task_id, limit=500)
+    return [row for row in rows if row.get("tool_id") == "codex"]
+
+
+def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    task = _task()
+    task_id = task["id"]
+    target = str(task["target"]).rstrip("/")
+    scopes = task["scope_snapshot"]
+    if name == "probe":
+        method = str(args.get("method", "GET")).upper()
+        if method not in {"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"}:
+            method = "GET"
+        path = str(args.get("path", "/"))
+        probe = PlannedProbe(method=method, path=path, purpose="codex tool call")
+        if request_is_destructive_read(probe):
+            return {"blocked": True, "reason": "破坏性只读端点被拦截"}
+        url = f"{target}/{path.lstrip('/')}"
+        if not target_is_authorized(url, scopes):
+            return {"error": "越界，拒绝"}
+        action_level = request_action_level(probe)
+        auto_approve = bool(
+            get_settings(include_secret=True).get("auto_approve_session", 1)
+        )
+        decision = evaluate_tool_guard(
+            tool_id="http-probe",
+            action_level=action_level,
+            target=url,
+            arguments_text=json.dumps(args, ensure_ascii=False),
+            approval_granted=auto_approve,
+        )
+        if decision.decision == "deny":
+            return {
+                "blocked": True,
+                "rule": decision.rule,
+                "reason": decision.reason,
+            }
+        if decision.decision == "ask":
+            return {
+                "blocked": True,
+                "approval_required": True,
+                "reason": "需要人工审批（当前未开启会话级自动放行）",
+            }
+        headers: dict[str, str] = {}
+        cookies: dict[str, str] = {}
+        session_id = str(args.get("session") or "").strip()
+        if session_id:
+            session = _SESSIONS.get(session_id)
+            if not session:
+                return {"error": f"未知 session={session_id}，请先 login 取得 session"}
+            headers.update(session.get("headers") or {})
+            cookies.update(session.get("cookies") or {})
+        token = str(args.get("token") or "")
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        extra_headers = args.get("headers")
+        if isinstance(extra_headers, dict):
+            for key, value in extra_headers.items():
+                headers[str(key)] = str(value)
+
+        query = args.get("query")
+        params = query if isinstance(query, dict) else None
+        raw_body = args.get("raw_body")
+        content_type = str(args.get("content_type") or "").strip()
+        json_body: Any = None
+        content: str | None = None
+        if raw_body is not None:
+            content = str(raw_body)
+            if content_type:
+                headers["Content-Type"] = content_type
+        else:
+            body = args.get("body")
+            if isinstance(body, (dict, list)):
+                if method in {"GET", "HEAD", "OPTIONS"}:
+                    if params is None and isinstance(body, dict):
+                        params = body
+                else:
+                    json_body = body
+
+        files_arg = args.get("files")
+        multipart_files: list[tuple[str, tuple[str, bytes, str]]] = []
+        form_data: dict[str, str] = {}
+        if isinstance(files_arg, list) and files_arg:
+            for item in files_arg:
+                if not isinstance(item, dict):
+                    continue
+                field = str(item.get("field") or "file")
+                filename = str(item.get("filename") or "upload.bin")
+                fcontent = str(item.get("content") or "").encode(
+                    "utf-8", "surrogateescape"
+                )
+                fct = str(item.get("content_type") or "application/octet-stream")
+                multipart_files.append((field, (filename, fcontent, fct)))
+            if isinstance(json_body, dict):
+                for key, value in json_body.items():
+                    form_data[str(key)] = str(value)
+                json_body = None
+
+        with httpx.Client(timeout=20.0, follow_redirects=False) as client:
+            request_kwargs: dict[str, Any] = {
+                "headers": headers,
+                "params": params,
+                "cookies": cookies or None,
+            }
+            if multipart_files:
+                request_kwargs["data"] = form_data or None
+                request_kwargs["files"] = multipart_files
+            else:
+                request_kwargs["json"] = json_body
+                request_kwargs["content"] = content
+            resp = client.request(method, url, **request_kwargs)
+        effective_url = str(resp.request.url)
+        request_headers_meta: dict[str, str] = {}
+        if "Authorization" in headers:
+            request_headers_meta["authorization"] = "<redacted>"
+        if cookies:
+            request_headers_meta["cookie"] = "<redacted>"
+        if content is not None:
+            request_headers_meta["_body"] = str(content)[:4000]
+        elif json_body is not None:
+            request_headers_meta["_body"] = json.dumps(json_body, ensure_ascii=False)[:4000]
+        exchange = record_traffic_exchange(
+            task_id=task_id,
+            organization_id=task["organization_id"],
+            tool_id="codex",
+            method=method,
+            url=effective_url,
+            response_status=resp.status_code,
+            response_headers=dict(resp.headers),
+            response_body=resp.content,
+            response_truncated=False,
+            duration_ms=0,
+            content_type=resp.headers.get("content-type", ""),
+            request_headers=request_headers_meta,
+        )
+        return {
+            "status": resp.status_code,
+            "body": resp.text[:4000],
+            "url": effective_url,
+            "exchange_id": exchange["id"],
+        }
+    if name == "login":
+        username = str(args.get("username", "") or "")
+        password = str(args.get("password", "") or "")
+        token = ""
+        used_path = ""
+        cookies: dict[str, str] = {}
+        last_status = 0
+        candidate_paths = (
+            "/rest/user/login",
+            "/users/v1/login",
+            "/api/auth/login",
+            "/api/login",
+            "/auth/login",
+            "/login",
+            "/signin",
+        )
+        with httpx.Client(timeout=10.0, follow_redirects=False) as client:
+            for login_path in candidate_paths:
+                url = f"{target}{login_path}"
+                if not target_is_authorized(url, scopes):
+                    continue
+                for body_variant in (
+                    {"email": username, "password": password},
+                    {"username": username, "password": password},
+                ):
+                    try:
+                        resp = client.post(url, json=body_variant)
+                    except httpx.HTTPError:
+                        continue
+                    last_status = resp.status_code
+                    data: Any = {}
+                    if resp.headers.get("content-type", "").startswith(
+                        "application/json"
+                    ):
+                        try:
+                            data = resp.json()
+                        except ValueError:
+                            data = {}
+                    token = _extract_token(data)
+                    resp_cookies = dict(resp.cookies)
+                    if token or resp_cookies:
+                        used_path = login_path
+                        cookies = resp_cookies
+                        break
+                if token or cookies:
+                    break
+        if not token and not cookies:
+            return {
+                "got_token": False,
+                "session": None,
+                "status": last_status,
+                "reason": "所有候选登录路径均未返回令牌或 Cookie",
+            }
+        _SESSION_SEQ[0] += 1
+        session_id = f"s{_SESSION_SEQ[0]}"
+        headers: dict[str, str] = {}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        _SESSIONS[session_id] = {
+            "headers": headers,
+            "cookies": cookies,
+            "path_used": used_path,
+            "username": username,
+        }
+        return {
+            "got_token": bool(token),
+            "session": session_id,
+            "auth_kind": "bearer" if token else "cookie",
+            "path_used": used_path,
+            "token": token,
+        }
+    if name == "report_finding":
+        endpoint = str(args.get("endpoint", ""))
+        token = _PATH_TOKEN.search(endpoint)
+        template = token.group(0).rstrip("。.;；") if token else ""
+        matched: dict[str, Any] | None = None
+        if template:
+            for row in reversed(_codex_traffic(task_id)):
+                path = urlsplit(str(row.get("url") or "")).path or "/"
+                if _template_matches_path(template, path):
+                    matched = row
+                    break
+        exchange_id = str(matched.get("id") or "") if matched else ""
+        evidence = {
+            "evidence_kind": "web",
+            "method": matched.get("method", "") if matched else "",
+            "url": matched.get("url", endpoint) if matched else endpoint,
+            "status": int(matched.get("response_status") or 0) if matched else 0,
+            "headers": {},
+            "verification": str(args.get("evidence", "")),
+            "traffic_exchange_id": exchange_id,
+            "engine": "codex",
+        }
+        severity = str(args.get("severity", "medium")).upper()
+        signature_path, signature_bucket = finding_signature(
+            str(args.get("title", "")), endpoint
+        )
+        fingerprint = hashlib.sha256(
+            f"codex|{task_id}|{signature_path}|{signature_bucket}".encode()
+        ).hexdigest()[:16]
+        saved = upsert_finding(
+            task_id=task_id,
+            project_id=task["project_id"],
+            organization_id=task["organization_id"],
+            title=str(args.get("title", "Codex 发现"))[:200],
+            severity=severity,
+            status="NEEDS_REVIEW",
+            category="codex",
+            cwe="",
+            cve="",
+            asset=task["target"],
+            endpoint=endpoint,
+            evidence=evidence,
+            impact="由 Codex 主 Agent 提出，待复核。",
+            remediation="按证据复核并修复。",
+            source="Codex Agent",
+            fingerprint=fingerprint,
+        )
+        return {"saved": True, "finding_id": saved["id"], "has_evidence": bool(exchange_id)}
+    if name == "get_state":
+        traffic = _codex_traffic(task_id)
+        findings = [
+            f for f in list_findings(task_id=task_id, limit=200)
+            if str(f.get("source") or "") == "Codex Agent"
+        ]
+        return {
+            "traffic_count": len(traffic),
+            "findings": [
+                {"title": f.get("title"), "endpoint": f.get("endpoint")}
+                for f in findings
+            ],
+        }
+    return {"error": f"未知工具 {name}"}
+
+
+def _write(message: dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(message, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def main() -> None:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            request = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        method = request.get("method")
+        request_id = request.get("id")
+        if method == "initialize":
+            _write({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "aipentest-codex-tools", "version": "0.1.0"},
+                },
+            })
+        elif method == "tools/list":
+            _write({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "result": {"tools": _tool_defs()},
+            })
+        elif method == "tools/call":
+            params = request.get("params") or {}
+            name = params.get("name", "")
+            args = params.get("arguments") or {}
+            try:
+                result = _exec_tool(name, args)
+                text = json.dumps(result, ensure_ascii=False)
+                is_error = False
+            except Exception as exc:  # noqa: BLE001
+                text = f"工具执行失败：{exc}"
+                is_error = True
+            _write({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "result": {
+                    "content": [{"type": "text", "text": text}],
+                    "isError": is_error,
+                },
+            })
+        elif method == "notifications/initialized":
+            continue
+        elif request_id is not None:
+            _write({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "error": {"code": -32601, "message": f"未知方法 {method}"},
+            })
+
+
+if __name__ == "__main__":
+    main()

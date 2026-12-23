@@ -1,0 +1,53 @@
+rules:
+  - id: aipentest-python-dynamic-eval
+    languages: [python]
+    message: Dynamic eval can turn untrusted input into code execution.
+    severity: WARNING
+    metadata:
+      cwe: ["CWE-95"]
+    patterns:
+      - pattern: eval(...)
+      - pattern-not: eval("...")
+
+  - id: aipentest-python-os-command
+    languages: [python]
+    message: os.system executes through a shell and can amplify command injection.
+    severity: ERROR
+    metadata:
+      cwe: ["CWE-78"]
+    pattern: os.system(...)
+
+  - id: aipentest-python-subprocess-shell
+    languages: [python]
+    message: subprocess with shell=True can introduce command injection.
+    severity: ERROR
+    metadata:
+      cwe: ["CWE-78"]
+    pattern: subprocess.$FUNC(..., shell=True, ...)
+
+  - id: aipentest-python-pickle-loads
+    languages: [python]
+    message: pickle.loads on attacker-controlled bytes can execute arbitrary code.
+    severity: ERROR
+    metadata:
+      cwe: ["CWE-502"]
+    pattern: pickle.loads(...)
+
+  - id: aipentest-python-yaml-load
+    languages: [python]
+    message: yaml.load without a safe loader may deserialize arbitrary objects.
+    severity: WARNING
+    metadata:
+      cwe: ["CWE-502"]
+    patterns:
+      - pattern: yaml.load(...)
+      - pattern-not: yaml.load(..., Loader=yaml.SafeLoader, ...)
+      - pattern-not: yaml.load(..., Loader=yaml.safe_load, ...)
+
+  - id: aipentest-python-disabled-tls
+    languages: [python]
+    message: TLS certificate verification is disabled.
+    severity: WARNING
+    metadata:
+      cwe: ["CWE-295"]
+    pattern: requests.$METHOD(..., verify=False, ...)

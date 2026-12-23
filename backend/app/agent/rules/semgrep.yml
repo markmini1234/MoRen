@@ -1,0 +1,56 @@
+rules:
+  - id: aipentest-python-eval
+    languages: [python]
+    message: Dynamic eval can turn untrusted input into code execution.
+    severity: WARNING
+    metadata:
+      cwe: ["CWE-95: Improper Neutralization of Directives in Dynamically Evaluated Code"]
+    patterns:
+      - pattern: eval(...)
+      - pattern-not: eval("...")
+
+  - id: aipentest-python-subprocess-shell
+    languages: [python]
+    message: subprocess with shell=True can introduce command injection.
+    severity: ERROR
+    metadata:
+      cwe: ["CWE-78: Improper Neutralization of Special Elements used in an OS Command"]
+    pattern: subprocess.$FUNC(..., shell=True, ...)
+
+  - id: aipentest-python-disabled-tls
+    languages: [python]
+    message: TLS certificate verification is disabled.
+    severity: WARNING
+    metadata:
+      cwe: ["CWE-295: Improper Certificate Validation"]
+    pattern: requests.$METHOD(..., verify=False, ...)
+
+  - id: aipentest-javascript-eval
+    languages: [javascript, typescript]
+    message: Dynamic eval can turn untrusted input into code execution.
+    severity: WARNING
+    metadata:
+      cwe: ["CWE-95: Improper Neutralization of Directives in Dynamically Evaluated Code"]
+    patterns:
+      - pattern: eval(...)
+      - pattern-not: eval("...")
+
+  - id: aipentest-javascript-child-process-exec
+    languages: [javascript, typescript]
+    message: Child process exec with a dynamic command can introduce command injection.
+    severity: ERROR
+    metadata:
+      cwe: ["CWE-78: Improper Neutralization of Special Elements used in an OS Command"]
+    patterns:
+      - pattern: $CP.exec($CMD, ...)
+      - metavariable-regex:
+          metavariable: $CP
+          regex: ^child_process$
+
+  - id: aipentest-javascript-disabled-tls
+    languages: [javascript, typescript]
+    message: TLS certificate validation is disabled.
+    severity: WARNING
+    metadata:
+      cwe: ["CWE-295: Improper Certificate Validation"]
+    pattern: $OPTIONS.rejectUnauthorized = false

@@ -1,0 +1,263 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+from typing import Any
+
+from ..config import config
+
+
+CODEX_BINARY_ENV = "AIPENTEST_CODEX_BIN"
+ALLOWED_SANDBOX_MODES = {"read-only", "workspace-write"}
+
+
+def resolve_codex_binary() -> str | None:
+    """Resolve the codex CLI: explicit env -> managed toolchain -> PATH -> default toolchain."""
+    configured = os.environ.get(CODEX_BINARY_ENV, "").strip()
+    if configured:
+        candidate = Path(configured).expanduser()
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate.resolve())
+    managed_roots: list[Path] = []
+    explicit_toolchain = os.environ.get("AIPENTEST_TOOLCHAIN_DIR", "").strip()
+    if explicit_toolchain:
+        managed_roots.append(Path(explicit_toolchain).expanduser().resolve() / "bin" / "codex")
+    managed_roots.append((config.data_dir / "toolchain" / "bin" / "codex").resolve())
+    for candidate in managed_roots:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return shutil.which("codex")
+
+
+def _item_to_step(item: dict[str, Any]) -> dict[str, str] | None:
+    kind = item.get("type")
+    if kind == "agent_message":
+        return {"kind": "message", "text": str(item.get("text") or "")}
+    if kind in {"reasoning", "reasoning_summary"}:
+        text = item.get("text") or item.get("summary") or ""
+        if text:
+            return {"kind": "reasoning", "text": str(text)}
+        return None
+    if kind in {"command_execution", "exec", "shell"}:
+        command = item.get("command") or item.get("command_line") or item.get("cmd") or ""
+        output = item.get("output") or item.get("stdout") or ""
+        text = str(command)
+        if output:
+            text += "\n" + str(output)[:2000]
+        return {"kind": "command", "text": text}
+    if kind == "file_change":
+        text = json.dumps(item.get("changes") or item, ensure_ascii=False)[:2000]
+        return {"kind": "file", "text": text}
+    return None
+
+
+def _toml_string(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def resolve_codex_model(configured: str) -> str:
+    """把系统设置的模型名映射为 Codex catalog 里的 slug。
+
+    - 已是 catalog slug（如 group/auto-dfmodel）→ 原样返回
+    - 是 slug 的短名（如 auto-dfmodel）→ 匹配以 /name 结尾的 slug
+    - 找不到 / 未配置 → 原样返回（空则让 Codex 用自己的 config）
+    """
+
+    name = (configured or "").strip()
+    if not name:
+        return ""
+    catalog = Path.home() / ".codex" / "magpie-desktop-models.json"
+    override = os.environ.get("AIPENTEST_CODEX_CATALOG", "").strip()
+    if override:
+        catalog = Path(override).expanduser()
+    if catalog.is_file():
+        try:
+            data = json.loads(catalog.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return name
+        slugs = [
+            str(item.get("slug") or "")
+            for item in (data.get("models") or [])
+            if isinstance(item, dict)
+        ]
+        if name in slugs:
+            return name
+        for slug in slugs:
+            if slug.endswith("/" + name):
+                return slug
+    return name
+def _mcp_config_arg(
+    *,
+    python_bin: str,
+    mcp_env: dict[str, str],
+) -> str:
+    env_pairs = ", ".join(
+        f"{key}={_toml_string(value)}" for key, value in mcp_env.items()
+    )
+    return (
+        "mcp_servers.aipentest={"
+        f"command={_toml_string(python_bin)}, "
+        'args=["-m", "app.agent.codex_mcp_server"], '
+        f"env={{{env_pairs}}}"
+        "}"
+    )
+
+
+async def run_codex_agent(
+    prompt: str,
+    *,
+    cwd: str,
+    sandbox: str = "read-only",
+    model: str | None = None,
+    timeout_seconds: int = 900,
+    mcp_env: dict[str, str] | None = None,
+    python_bin: str | None = None,
+    on_event: Any = None,
+    output_schema: dict[str, Any] | None = None,
+    resume_thread: str | None = None,
+) -> dict[str, Any]:
+    """以 Codex 作为主 Agent 运行时，通过 stdio MCP 工具网关出手。"""
+
+    binary = resolve_codex_binary()
+    if not binary:
+        raise RuntimeError(
+            "未找到 codex CLI：请安装 codex，或设置 AIPENTEST_CODEX_BIN，"
+            "或把可执行文件放到托管工具链 bin/codex。"
+        )
+    if sandbox not in ALLOWED_SANDBOX_MODES:
+        raise ValueError("仅允许 read-only 或 workspace-write 沙箱")
+    workdir = Path(cwd).expanduser().resolve()
+    workdir.mkdir(parents=True, exist_ok=True)
+    backend_dir = str(Path(__file__).resolve().parents[2])
+    interpreter = python_bin or sys.executable
+    common_cfg = [
+        "-c",
+        f'sandbox_mode="{sandbox}"',
+        "-c",
+        "features.shell_tool=false",
+        "-c",
+        "mcp_servers.node_repl.enabled=false",
+        "-c",
+        "mcp_servers.blender.enabled=false",
+        "-c",
+        'mcp_servers.cua_repl={enabled=false, command="/bin/true"}',
+        "-c",
+        'mcp_servers."chrome-devtools"={enabled=false, command="/bin/true"}',
+        "-c",
+        'plugins."codex-app-tools@openai-bundled".enabled=false',
+    ]
+    if resume_thread:
+        args = [
+            binary,
+            "exec",
+            "resume",
+            resume_thread,
+            "--json",
+            "--skip-git-repo-check",
+            "-c",
+            'approval_policy="on-request"',
+            "-c",
+            'approvals_reviewer="auto_review"',
+            *common_cfg,
+        ]
+    else:
+        args = [
+            binary,
+            "exec",
+            "--json",
+            "--skip-git-repo-check",
+            "--approve-for-me",
+            *common_cfg,
+        ]
+    mcp_arg = _mcp_config_arg(
+        python_bin=interpreter,
+        mcp_env={
+            "PYTHONPATH": backend_dir,
+            **(mcp_env or {}),
+        },
+    )
+    if not resume_thread:
+        args += ["-C", str(workdir)]
+    args += ["-c", mcp_arg]
+    if model:
+        args += ["-m", model]
+    if output_schema is not None:
+        schema_path = workdir / "aipentest_output_schema.json"
+        schema_path.write_text(
+            json.dumps(output_schema, ensure_ascii=False), encoding="utf-8"
+        )
+        args += ["--output-schema", str(schema_path)]
+    args.append(prompt)
+    process = await asyncio.create_subprocess_exec(
+        *args,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        cwd=str(workdir),
+    )
+    state: dict[str, Any] = {
+        "steps": [],
+        "final_messages": [],
+        "thread_id": "",
+        "usage": {},
+    }
+
+    async def _consume_stdout() -> None:
+        assert process.stdout is not None
+        while True:
+            raw = await process.stdout.readline()
+            if not raw:
+                break
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if event.get("type") == "thread.started":
+                state["thread_id"] = str(event.get("thread_id") or "")
+            if event.get("type") == "turn.completed":
+                state["usage"] = event.get("usage") or {}
+            if on_event is not None:
+                on_event(event)
+            if event.get("type") != "item.completed":
+                continue
+            item = event.get("item") or {}
+            if item.get("type") == "agent_message":
+                state["final_messages"].append(str(item.get("text") or ""))
+            step = _item_to_step(item)
+            if step:
+                state["steps"].append(step)
+
+    timed_out = False
+    consume_task = asyncio.create_task(_consume_stdout())
+    wait_task = asyncio.create_task(process.wait())
+    _done, pending = await asyncio.wait(
+        {consume_task, wait_task},
+        timeout=timeout_seconds,
+    )
+    if pending:
+        timed_out = True
+        process.kill()
+        await process.wait()
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+    stderr_bytes = await process.stderr.read() if process.stderr else b""
+    stderr = stderr_bytes.decode("utf-8", errors="replace")
+    final_messages = state["final_messages"]
+    reply = final_messages[-1].strip() if final_messages else ""
+    return {
+        "reply": reply,
+        "steps": state["steps"],
+        "thread_id": state["thread_id"],
+        "usage": state["usage"],
+        "timed_out": timed_out,
+        "exit_code": process.returncode,
+        "binary": binary,
+        "stderr_tail": stderr[-1500:] if process.returncode else "",
+    }

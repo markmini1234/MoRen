@@ -1,0 +1,9 @@
+{
+  "expected": [
+    {"cwe": "CWE-89", "file": "repository.py", "label": "cross-file SQL injection"},
+    {"cwe": "CWE-918", "file": "app.py", "label": "SSRF"},
+    {"cwe": "CWE-95", "file": "app.py", "label": "dynamic code execution"},
+    {"cwe": "CWE-798", "file": ".env", "label": "hardcoded credential"},
+    {"cwe": "CWE-489", "file": ".env", "label": "debug mode"}
+  ]
+}

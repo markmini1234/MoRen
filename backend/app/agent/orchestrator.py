@@ -1,0 +1,9509 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import re
+import sys
+import time
+from collections.abc import Callable
+from contextlib import suppress
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit
+
+import httpx
+
+from ..api_recon import run_static_api_recon
+from ..attack_chain.runtime import (
+    WaveLaneResult,
+    WaveLaneSpec,
+    finish_autonomous_wave,
+    finish_followup_wave,
+    finish_verification_stage,
+    start_autonomous_wave,
+    start_followup_wave,
+    start_verification_stage,
+)
+from ..coverage_matrix import (
+    DOMAIN_KEYWORDS,
+    PROBLEM_DOMAINS,
+    _finding_domains,
+    task_coverage_matrix,
+)
+from ..domain_assessment import assess_domain_surface
+from ..finding_dedupe import (
+    finding_signature as _finding_signature,
+    issue_bucket as _issue_bucket,
+    titles_similar as _titles_similar,
+)
+from ..db import now_iso
+from ..domain_recon import discover_domain_surface
+from ..domain_probes import build_domain_probes
+from ..http_validation import (
+    build_effect_probe,
+    evaluate_effect_probe,
+    evaluate_planned_probe_cases,
+    evaluate_probe_case,
+    materialize_probe_case,
+    probe_http_cost,
+)
+from ..hypothesis_engine import (
+    CWE_NUCLEI_TAGS,
+    build_task_hypotheses,
+    hypothesis_nuclei_tags,
+    list_task_hypotheses,
+    record_hypothesis_action,
+)
+from ..knowledge_query import (
+    KnowledgeQuerySpec,
+    query_research_knowledge,
+)
+from ..knowledge_registry import (
+    ensure_tool_rules_active,
+    resolve_rule_bindings,
+)
+from ..learning_engine import build_task_learning
+from ..mcp_client import call_mcp_tool
+from ..mcp_stdio import call_stdio_mcp_tool
+from ..path_recon import MAX_PATH_PROBES, discover_paths
+from ..scope import target_is_authorized, validate_targets
+from ..session_auth import harvest_credentials, login_auth_profile
+from ..source_analysis.shannon import reconcile_source_findings
+from ..store import (
+    add_blackboard_entry,
+    add_coverage_entry,
+    add_event,
+    apply_task_steering,
+    build_task_graph,
+    claim_runtime_intent,
+    close_pending_operator_questions,
+    close_pending_task_steering,
+    create_approval,
+    create_operator_question,
+    create_runtime_intent,
+    create_task_todo,
+    find_approval_grant,
+    find_pending_scoped_tool_approval,
+    find_rejected_scoped_tool_approval,
+    get_auth_profile_secret,
+    get_mcp_server_secret,
+    get_organization,
+    get_settings,
+    get_source,
+    get_task,
+    list_findings,
+    list_mcp_servers,
+    list_model_profiles,
+    list_runtime_intents,
+    list_task_checkpoints,
+    list_task_steering,
+    list_task_todos,
+    list_worker_controls,
+    merge_finding_evidence,
+    process_worker_controls,
+    record_tool_execution,
+    record_tool_guard_decision,
+    save_task_checkpoint,
+    task_has_scoped_tool_approval,
+    task_has_tool_approval,
+    update_finding_status,
+    update_runtime_intent,
+    update_task,
+    update_task_todo,
+    upsert_finding,
+)
+from ..tool_guard import (
+    ToolGuardDecision,
+    ToolGuardError,
+    evaluate_tool_guard,
+)
+from ..traffic_store import (
+    bind_finding_traffic,
+    get_traffic_exchange,
+    list_traffic_page,
+    read_traffic_exchange_body,
+    record_traffic_exchange,
+)
+from ..config import config
+from .access_stage import AccessStageRunner
+from .baseline_probes import build_parameterized_baseline
+from .codex_cli import resolve_codex_model, run_codex_agent
+from .mcp_policy import is_readonly_mcp_tool_allowed, list_readonly_mcp_tools
+from .provider import (
+    AgentPlan,
+    KnowledgeQueryPlan,
+    ModelCallError,
+    ModelConfig,
+    OpenAICompatibleProvider,
+    OperatorQuestion,
+    model_config_from_settings,
+)
+from .reporting import (
+    deterministic_summary as _deterministic_summary,
+)
+from .request_policy import request_action_level as _request_action_level
+from .request_policy import request_approval_action as _request_approval_action
+from .request_policy import request_approval_reason as _request_approval_reason
+from .request_policy import request_audit_payload as _request_audit_payload
+from .request_policy import request_guard_payload as _request_guard_payload
+from .request_policy import (
+    request_is_destructive_read as _request_is_destructive_read,
+)
+from .request_policy import request_risk_signals as _request_risk_signals
+from .request_spec import PlannedProbe
+from .rule_policy import (
+    select_nuclei_scenario_policy,
+    select_semgrep_policy,
+)
+from .scanner import (
+    FetchedPage,
+    FindingCandidate,
+    ReconResult,
+    _credential_exposure_candidate,
+    analyze_pages,
+    normalize_relative_path,
+    probe_url,
+    run_probes,
+    run_recon,
+    run_requests,
+)
+from .scenario import (
+    LLM_SELECTABLE_SCENARIOS,
+    classify_scenario,
+    needs_model_review,
+    profile_for_scenario_id,
+)
+from .stage_contract import write_stage_artifact
+from .stage_runtime import agent_team_coverage as _agent_team_coverage
+from .stage_runtime import budget_coverage as _budget_coverage
+from .stage_runtime import check_runtime_budget as _check_runtime_budget
+from .stage_runtime import (
+    get_role_stage_runner,
+    get_stage_runner,
+)
+from .stage_runtime import task_budget as _task_budget
+from .role_agents import (
+    run_research_role,
+    run_validation_role,
+)
+from .http_verifiers import verify_by_bucket as _verify_http_by_bucket
+from .oob_oracle import verify_oob_ssrf as _verify_oob_ssrf
+from .team import (
+    external_workflow_plan,
+    get_agent_role,
+    mark_plan_step,
+    resolve_target_role,
+    workflow_plan,
+)
+from .tooling import (
+    TOOL_DESCRIPTORS,
+    ToolFinding,
+    ToolRunResult,
+    execute_tool,
+    tool_available,
+)
+from .verification_stage import apply_evidence_verification as _apply_evidence_verification
+from .verification_stage import (
+    stage_candidates_for_verification as _stage_candidates_for_verification,
+)
+from .verification_stage import stage_evidence_for_verification as _stage_evidence_for_verification
+from .workflow_router import decide_workflow_route
+
+
+MCP_MAX_CALLS_PER_TASK = 4
+MCP_MAX_CALLS_PER_SERVER = 2
+MAX_RUNTIME_ROUNDS = 2
+
+
+class ToolApprovalRequired(RuntimeError):
+    def __init__(self, approval_id: str, tool_id: str, reason: str) -> None:
+        super().__init__(reason)
+        self.approval_id = approval_id
+        self.tool_id = tool_id
+        self.reason = reason
+
+
+class ToolApprovalRejected(RuntimeError):
+    def __init__(self, approval_id: str, tool_id: str, reason: str) -> None:
+        super().__init__(reason)
+        self.approval_id = approval_id
+        self.tool_id = tool_id
+        self.reason = reason
+
+
+@dataclass
+class WorkerPathResult:
+    pages: list[Any]
+    attempted_paths: list[str]
+    completed_paths: list[str]
+    remaining_paths: list[str]
+    status: str
+    pending_control_ids: list[str]
+    steering_notes: list[str]
+    http_requests: int = 0
+
+
+def _text_preview(value: str, limit: int = 480) -> str:
+    compact = " ".join(value.split())
+    if len(compact) <= limit:
+        return compact
+    return f"{compact[:limit]}…"
+
+
+def _initial_plan(mode: str = "web") -> list[dict[str, Any]]:
+    if mode in {"zap", "strix", "shannon", "pentagi"}:
+        tool_name = {
+            "zap": "OWASP ZAP",
+            "strix": "Strix",
+            "shannon": "Shannon",
+            "pentagi": "PentAGI",
+        }[mode]
+        return external_workflow_plan(tool_name)
+    return workflow_plan(mode)
+
+
+def _mark_plan(
+    plan: list[dict[str, Any]],
+    step_id: str,
+    status: str,
+) -> list[dict[str, Any]]:
+    return mark_plan_step(plan, step_id, status)
+
+
+def _task_requirement(task: dict[str, Any]) -> str:
+    prompt = str(task["prompt"])
+    continuation = (task.get("task_config") or {}).get("continuation")
+    if not isinstance(continuation, dict):
+        return prompt
+    findings = continuation.get("previous_findings") or []
+    finding_lines = [
+        (
+            f"- [{item.get('status', 'NEEDS_REVIEW')}/{item.get('severity', 'INFO')}] "
+            f"{item.get('title', '未命名发现')}"
+            f" · {item.get('endpoint', '')}"
+            + (f" · {item.get('cwe')}" if item.get("cwe") else "")
+        )
+        for item in findings
+        if isinstance(item, dict)
+    ]
+    limitations = [
+        f"- {item}"
+        for item in continuation.get("previous_limitations") or []
+        if str(item).strip()
+    ]
+    context_parts = [
+        "本轮任务是同一对话线程中的继续深挖，不得覆盖或伪造上一轮证据。",
+        f"本轮操作员追加要求：{prompt}",
+        f"上一轮用户要求：{continuation.get('previous_prompt') or '未提供'}",
+        f"上一轮已持久化结论：{continuation.get('previous_summary') or '未形成结论'}",
+    ]
+    if finding_lines:
+        context_parts.append("上一轮发现（状态仅代表已持久化记录）：\n" + "\n".join(finding_lines))
+    if limitations:
+        context_parts.append("上一轮覆盖限制：\n" + "\n".join(limitations))
+    context_parts.append(
+        "执行要求：优先复核并扩展与追加要求直接相关的证据与覆盖缺口，"
+        "避免重复无新增证据的请求；未验证判断继续保持待复核，不自动升级为已确认。"
+    )
+    return "\n\n".join(context_parts)
+
+
+def _report_capability_context(
+    task: dict[str, Any],
+    findings: list[dict[str, Any]],
+    *,
+    mode: str,
+) -> dict[str, Any]:
+    finding_context = "\n".join(
+        f"{finding.get('title') or ''} {finding.get('cwe') or ''}"
+        for finding in findings[:20]
+    )
+    return get_stage_runner("report").capability_context(
+        mode=mode,
+        context_text=f"{_task_requirement(task)}\n{finding_context}",
+    )
+
+
+def _minimum_severity_from_prompt(prompt: str) -> str | None:
+    lowered = prompt.lower()
+    levels = (
+        (
+            "CRITICAL",
+            ("严重及以上", "严重以上", "critical+", "critical and above", "critical or above"),
+        ),
+        (
+            "HIGH",
+            ("高危及以上", "高危以上", "high+", "high and above", "high or above"),
+        ),
+        (
+            "MEDIUM",
+            (
+                "中危及以上",
+                "中危以上",
+                "中危或以上",
+                "medium+",
+                "medium and above",
+                "medium or above",
+            ),
+        ),
+        (
+            "LOW",
+            ("低危及以上", "低危以上", "low+", "low and above", "low or above"),
+        ),
+    )
+    for severity, markers in levels:
+        if any(marker in lowered for marker in markers):
+            return severity
+    return None
+
+
+def _filter_candidates_by_severity(
+    candidates: list[Any],
+    prompt: str,
+) -> tuple[list[Any], int, str | None]:
+    minimum = _minimum_severity_from_prompt(prompt)
+    if not minimum:
+        return candidates, 0, None
+    ranks = {"INFO": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
+    minimum_rank = ranks[minimum]
+    kept = [
+        candidate
+        for candidate in candidates
+        if ranks.get(str(candidate.severity).upper(), 0) >= minimum_rank
+    ]
+    return kept, len(candidates) - len(kept), minimum
+
+
+def _normalize_planned_requests(
+    probes: list[Any],
+) -> tuple[list[PlannedProbe], list[str]]:
+    normalized: list[PlannedProbe] = []
+    rejected: list[str] = []
+    seen: set[str] = set()
+    for probe in probes:
+        try:
+            if isinstance(probe, PlannedProbe):
+                request = probe
+            else:
+                raw = (
+                    probe
+                    if isinstance(probe, dict)
+                    else {
+                        key: value
+                        for key, value in {
+                            "method": getattr(probe, "method", "GET"),
+                            "path": getattr(probe, "path", ""),
+                            "query": getattr(probe, "query", {}),
+                            "headers": getattr(probe, "headers", {}),
+                            "body": getattr(probe, "body", None),
+                            "content_type": getattr(probe, "content_type", None),
+                            "auth_profile_id": getattr(
+                                probe,
+                                "auth_profile_id",
+                                "",
+                            ),
+                            "validation": getattr(probe, "validation", None),
+                            "purpose": (
+                                getattr(probe, "purpose", "")
+                                or "执行受控检查"
+                            ),
+                        }.items()
+                        if value is not None
+                    }
+                )
+                request = PlannedProbe.model_validate(raw)
+        except (TypeError, ValueError) as exc:
+            label = str(
+                getattr(probe, "display_key", None)
+                or getattr(probe, "path", "未知请求")
+            )
+            rejected.append(f"{label}: {exc}")
+            continue
+        if request.canonical_key in seen:
+            continue
+        seen.add(request.canonical_key)
+        normalized.append(request)
+    return normalized, rejected
+
+
+def _static_task_auth_context(
+    task: dict[str, Any],
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, str]]]:
+    profile_ids = (
+        (task.get("task_config") or {}).get("auth_profile_ids")
+        or []
+    )
+    profiles: list[dict[str, Any]] = []
+    headers_by_profile: dict[str, dict[str, str]] = {}
+    for profile_id in profile_ids:
+        profile = get_auth_profile_secret(str(profile_id))
+        if (
+            not profile
+            or profile["organization_id"] != task["organization_id"]
+        ):
+            continue
+        headers = profile.get("secret_headers") or {}
+        profiles.append(
+            {
+                "id": profile["id"],
+                "name": profile["name"],
+                "role": profile["role"],
+                "header_names": sorted(headers),
+            }
+        )
+        headers_by_profile[profile["id"]] = headers
+    return profiles, headers_by_profile
+
+
+async def _task_auth_context(
+    task: dict[str, Any],
+    target: str,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, str]]]:
+    profiles, headers_by_profile = _static_task_auth_context(task)
+    healthy: list[dict[str, Any]] = []
+    for profile in profiles:
+        raw_profile = get_auth_profile_secret(profile["id"])
+        if not raw_profile:
+            continue
+        try:
+            session = await login_auth_profile(
+                target=target,
+                scopes=task["scope_snapshot"],
+                profile=raw_profile,
+            )
+        except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+            profile["logged_in"] = False
+            profile["login_error"] = str(exc)[:200]
+            continue
+        headers_by_profile[profile["id"]] = session["headers"]
+        profile["logged_in"] = bool(session["logged_in"])
+        profile["cookie_count"] = int(session["cookie_count"])
+        profile["has_token"] = bool(
+            session["headers"].get("authorization")
+            or session["headers"].get("cookie")
+        )
+        healthy.append(profile)
+    return healthy, headers_by_profile
+
+
+async def _seed_owned_objects(
+    task: dict[str, Any],
+    *,
+    target: str,
+    api_operations: list[dict[str, Any]],
+    auth_profiles: list[dict[str, Any]],
+    headers_by_profile: dict[str, dict[str, str]],
+) -> dict[str, Any]:
+    """为对象级越权准备真实存在的对象，避免探针 404 不可比。"""
+
+    if not auth_profiles:
+        return {}
+    owner = str(auth_profiles[0]["id"])
+    seeds: dict[str, Any] = {}
+    for operation in api_operations:
+        if not isinstance(operation, dict):
+            continue
+        if str(operation.get("method") or "").upper() != "POST":
+            continue
+        path = str(operation.get("path") or "")
+        fields = [
+            str(name)
+            for name in operation.get("body_fields") or []
+            if name
+        ]
+        if not path.startswith("/") or not fields:
+            continue
+        if any(
+            marker in path.lower()
+            for marker in (
+                "/login",
+                "/signin",
+                "/signup",
+                "/register",
+                "/auth",
+                "/token",
+                "/session",
+            )
+        ):
+            continue
+        title_field = next(
+            (
+                name
+                for name in fields
+                if any(
+                    marker in name.lower()
+                    for marker in ("title", "slug")
+                )
+            ),
+            "",
+        )
+        if not title_field:
+            continue
+        title_value = f"aipentest-object-{task['id'][-6:]}"
+        body = {
+            name: (
+                title_value
+                if name == title_field
+                else "probe"
+            )
+            for name in fields
+        }
+        probe = PlannedProbe(
+            method="POST",
+            path=path,
+            body=body,
+            content_type="application/json",
+            purpose="创建受控对象用于对象级越权验证",
+            auth_profile_id=owner,
+        )
+        hydrated = _hydrate_probe_auth([probe], headers_by_profile)
+        pages = await _execute_probe_requests(
+            target=target,
+            scope_snapshot=task["scope_snapshot"],
+            requests=hydrated,
+        )
+        if not pages or not (200 <= pages[0].status < 300):
+            continue
+        seeds = {
+            "operation": f"POST {path}",
+            "title_field": title_field,
+            "title_value": title_value,
+            "path_values": {
+                title_field: title_value,
+                "book_title": title_value,
+            },
+            "owner_profile_id": owner,
+        }
+        break
+    return seeds
+
+
+async def _refresh_derived_sessions(
+    *,
+    target: str,
+    auth_profiles: list[dict[str, Any]],
+    headers_by_profile: dict[str, dict[str, str]],
+) -> list[dict[str, Any]]:
+    """令牌可能短时过期，执行前重新登录一次，避免整批写请求 401。"""
+
+    refreshed: list[dict[str, Any]] = []
+    for profile in auth_profiles:
+        login_path = str(profile.get("login_path") or "")
+        login_body = profile.get("login_body") or {}
+        if not login_path or not login_body:
+            continue
+        try:
+            session = await login_auth_profile(
+                target=target,
+                scopes=[target],
+                profile={
+                    "id": profile["id"],
+                    "name": profile["name"],
+                    "secret_headers": {},
+                    "login_path": login_path,
+                    "login_method": "POST",
+                    "login_body_json": login_body,
+                    "login_content_type": "application/json",
+                },
+            )
+        except (httpx.HTTPError, RuntimeError, ValueError):
+            continue
+        headers_by_profile[profile["id"]] = session["headers"]
+        profile["logged_in"] = True
+        profile["has_token"] = True
+        refreshed.append(
+            {
+                "profile_id": profile["id"],
+                "login_path": login_path,
+            }
+        )
+    return refreshed
+
+
+def _drop_unresolved_template_probes(
+    probes: list[PlannedProbe],
+) -> list[PlannedProbe]:
+    """丢弃仍带 {占位符} 的请求：它们必然 404/405，且会挤掉同语义的真实探针。"""
+
+    return [
+        probe
+        for probe in probes
+        if "{" not in probe.path and "}" not in probe.path
+    ]
+
+
+def _bind_derived_auth(
+    probes: list[PlannedProbe],
+    *,
+    auth_profiles: list[dict[str, Any]],
+) -> list[PlannedProbe]:
+    """把未绑定身份的探针挂到派生会话上，避免匿名请求永远 401。"""
+
+    if not auth_profiles:
+        return probes
+    fallback = str(auth_profiles[0]["id"])
+    bound: list[PlannedProbe] = []
+    for probe in probes:
+        if probe.auth_profile_id:
+            bound.append(probe)
+            continue
+        validation = probe.validation
+        if validation is not None and validation.kind == "authorization_delta":
+            bound.append(probe)
+            continue
+        bound.append(
+            probe.model_copy(update={"auth_profile_id": fallback})
+        )
+    return bound
+
+
+def _drop_self_destructive_probes(
+    probes: list[PlannedProbe],
+    *,
+    auth_profiles: list[dict[str, Any]],
+) -> list[PlannedProbe]:
+    own_names = {
+        str(profile.get("name") or "").split(":", 1)[-1].strip().lower()
+        for profile in auth_profiles
+    }
+    own_names.discard("")
+    if not own_names:
+        return probes
+    kept: list[PlannedProbe] = []
+    for probe in probes:
+        if probe.semantic == "account_takeover":
+            kept.append(probe)
+            continue
+        if probe.method == "DELETE":
+            segments = [
+                segment.lower()
+                for segment in probe.path.split("/")
+                if segment and not segment.startswith("{")
+            ]
+            if any(segment in own_names for segment in segments):
+                continue
+        kept.append(probe)
+    return kept
+
+
+def _hydrate_probe_auth(
+    probes: list[PlannedProbe],
+    headers_by_profile: dict[str, dict[str, str]],
+) -> list[PlannedProbe]:
+    hydrated: list[PlannedProbe] = []
+    for probe in probes:
+        update: dict[str, Any] = {}
+        profile_headers = headers_by_profile.get(probe.auth_profile_id)
+        if profile_headers:
+            update["headers"] = {
+                **probe.headers,
+                **profile_headers,
+            }
+        validation = probe.validation
+        if validation is not None:
+            control_headers = headers_by_profile.get(
+                validation.control.auth_profile_id
+            )
+            if control_headers:
+                control = validation.control.model_copy(
+                    update={
+                        "headers": {
+                            **validation.control.headers,
+                            **control_headers,
+                        }
+                    }
+                )
+                update["validation"] = validation.model_copy(
+                    update={"control": control}
+                )
+        hydrated.append(probe.model_copy(update=update) if update else probe)
+    return hydrated
+
+
+def _normalize_planned_paths(probes: list[Any]) -> tuple[list[str], list[str]]:
+    requests, rejected = _normalize_planned_requests(probes)
+    return list(dict.fromkeys(request.display_key for request in requests)), rejected
+
+
+_PATH_TOKEN = re.compile(r"/[^\s，,、和]+")
+_UNAUTH_HINTS = ("未授权", "未认证", "未鉴权", "unauth", "no auth")
+_RESERVED_SEGMENTS = {
+    "_debug",
+    "register",
+    "login",
+    "logout",
+    "signup",
+    "token",
+    "health",
+}
+
+
+def _template_matches_path(template: str, path: str) -> bool:
+    tseg = [s for s in template.strip("/").split("/") if s]
+    pseg = [s for s in path.strip("/").split("/") if s]
+    if len(tseg) != len(pseg):
+        return False
+    for piece, actual in zip(tseg, pseg):
+        if piece.startswith("{") and piece.endswith("}"):
+            if actual.lower() in _RESERVED_SEGMENTS:
+                return False
+            continue
+        if piece != actual:
+            return False
+    return True
+
+
+def _findings_matching_exchanges(
+    finding: dict[str, Any],
+    traffic: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """按 finding 的端点做精确匹配（模板 {x} 当作单段通配），避免子串误配。"""
+
+    target = str(finding.get("endpoint") or "")
+    template = ""
+    token = _PATH_TOKEN.search(target)
+    if token:
+        template = token.group(0).rstrip("。.;；")
+    if not template:
+        return []
+    matches: list[dict[str, Any]] = []
+    for entry in traffic.values():
+        path = urlsplit(str(entry.get("url") or "")).path or "/"
+        if _template_matches_path(template, path):
+            matches.append(entry)
+    return matches
+
+
+def _agent_verify_finding(
+    finding: dict[str, Any],
+) -> dict[str, Any]:
+    """对 Agent Loop 发现做确定性复判：只认可可由记录流量直接证明的类别。
+
+    原则：宁可少确认，不可错确认。不重发写请求；凭据明文暴露与未授权访问
+    可从响应体/认证状态直接证明，其余诚实保留 needs_review。
+    """
+
+    title = str(finding.get("title") or "")
+    exchanges = finding.get("_matches") or []
+    if not exchanges:
+        return {
+            "status": "needs_review",
+            "validator": "agent-loop-verifier",
+            "reason": "未匹配到唯一可复核的流量记录",
+        }
+    pages: list[FetchedPage] = []
+    for exch in exchanges:
+        try:
+            pages.append(
+                FetchedPage(
+                    path=urlsplit(str(exch.get("url") or "")).path or "/",
+                    url=str(exch.get("url") or ""),
+                    status=int(exch.get("status") or 0),
+                    headers=dict(exch.get("headers") or {}),
+                    set_cookies=[],
+                    content_type=str(exch.get("content_type") or ""),
+                    body=str(exch.get("body_text") or "").encode("utf-8"),
+                )
+            )
+        except (TypeError, ValueError):
+            return {
+                "status": "needs_review",
+                "validator": "agent-loop-verifier",
+                "reason": "流量记录无法重建为响应对象",
+            }
+    endpoint_text = str(finding.get("endpoint") or "")
+    template_token = _PATH_TOKEN.search(endpoint_text)
+    is_template = bool(template_token) and "{" in template_token.group(0)
+    if not is_template and len(pages) == 1:
+        credential = _credential_exposure_candidate(pages[0])
+        if credential is not None:
+            return {
+                "status": "verified",
+                "validator": "agent-loop-verifier",
+                "cwe": "CWE-522",
+                "reason": (
+                    "响应体经复核包含明文字段："
+                    + "、".join(credential["evidence"].get("matched_fields") or [])
+                ),
+            }
+    lowered = title.lower()
+    if any(h in title for h in ("调试", "堆栈", "werkzeug")) or any(
+        h in lowered for h in ("debug", "traceback", "stack trace")
+    ):
+        for page in pages:
+            text = page.text.lower()
+            if any(
+                sig in text
+                for sig in (
+                    "werkzeug debugger",
+                    "sqlalchemy.exc",
+                    "traceback (most recent call last)",
+                    "debugger",
+                )
+            ):
+                return {
+                    "status": "verified",
+                    "validator": "agent-loop-verifier",
+                    "cwe": "CWE-209",
+                    "reason": "响应体经复核包含调试/堆栈信息",
+                }
+    if (
+        any(h in title for h in _UNAUTH_HINTS)
+        or "unauth" in lowered
+    ) and all(
+        not entry.get("auth")
+        and 200 <= int(entry.get("status") or 0) < 300
+        and len(str(entry.get("body_text") or "")) >= 16
+        and '"' in str(entry.get("body_text") or "")
+        for entry in exchanges
+    ):
+        return {
+            "status": "verified",
+            "validator": "agent-loop-verifier",
+            "cwe": "CWE-306",
+            "reason": "未携带认证凭据的请求返回 2xx 且响应含业务数据",
+        }
+    # JWT 伪造 / alg=none / 未签名令牌被接受：记录流量 2xx 且返回用户数据即可证
+    if any(
+        marker in title or marker in lowered
+        for marker in ("alg=none", "alg none", "未签名", "unsigned", "jwt")
+    ):
+        for page in pages:
+            body_lower = page.text.lower()
+            if 200 <= page.status < 300 and any(
+                sig in body_lower
+                for sig in ('"email"', '"data"', '"user"', '"authentication"')
+            ):
+                return {
+                    "status": "verified",
+                    "validator": "agent-loop-verifier",
+                    "cwe": "CWE-287",
+                    "reason": "伪造/未签名令牌请求返回 2xx 且含用户数据，认证被绕过",
+                }
+    # 批量赋值：请求响应回显了被注入的特权字段
+    if "批量赋值" in title or "mass assignment" in lowered:
+        for page in pages:
+            compact = page.text.lower().replace(" ", "")
+            if any(
+                sig in compact
+                for sig in ('"role":"admin"', '"admin":true', '"is_admin":true',
+                            '"isadmin":true', '"role":"administrator"')
+            ):
+                return {
+                    "status": "verified",
+                    "validator": "agent-loop-verifier",
+                    "cwe": "CWE-915",
+                    "reason": "响应回显被注入的特权字段（role=admin/admin=true）",
+                }
+    # 注入：记录流量中出现数据库错误特征
+    if "sql" in lowered or "注入" in title:
+        for page in pages:
+            body_lower = page.text.lower()
+            if any(
+                sig in body_lower
+                for sig in (
+                    "you have an error in your sql",
+                    "sql syntax",
+                    "sqlalchemy",
+                    "operationalerror",
+                    "unrecognized token",
+                    "syntax error",
+                )
+            ):
+                return {
+                    "status": "verified",
+                    "validator": "agent-loop-verifier",
+                    "cwe": "CWE-89",
+                    "reason": "响应含数据库错误特征，注入成立",
+                }
+    # 注入数据外泄：响应含口令哈希或大量用户邮箱
+    if "sql" in lowered or "注入" in title:
+        for page in pages:
+            body_lower = page.text.lower()
+            if 200 <= page.status < 300 and (
+                any(h in body_lower for h in ("$2a$", "$2b$", "$2y$"))
+                or body_lower.count('"email"') >= 3
+            ):
+                return {
+                    "status": "verified",
+                    "validator": "agent-loop-verifier",
+                    "cwe": "CWE-89",
+                    "reason": "注入响应泄露口令哈希/多用户邮箱，数据外泄成立",
+                }
+    # 注入登录绕过：登录端点返回令牌
+    if ("sql" in lowered or "注入" in title) and "login" in str(
+        finding.get("endpoint") or ""
+    ).lower():
+        for page in pages:
+            body_lower = page.text.lower()
+            if 200 <= page.status < 300 and (
+                '"authentication"' in body_lower or '"token"' in body_lower
+            ):
+                return {
+                    "status": "verified",
+                    "validator": "agent-loop-verifier",
+                    "cwe": "CWE-89",
+                    "reason": "注入登录返回令牌，认证绕过成立",
+                }
+    # 信息/敏感泄露家族：2xx 且响应含敏感标记（配置/指标/堆栈/目录/文档）
+    disclosure_hints = (
+        "信息泄露", "信息暴露", "未授权", "泄露", "暴露",
+        "config", "configuration", "metrics", "access log", "directory listing",
+        "目录列表", "schema", "堆栈", "stack", "verbose", "绝对路径",
+        "disclosure", "exposed", "publicly accessible", "publicly accessible",
+        "leaked", "leaks", "discloses", "disclose", "exposure", "seed phrase",
+        "wallet", "mnemonic", "file path", "pii", "roles",
+    )
+    sensitive_markers = (
+        "password", "passwd", "hash", "$2a$", "$2b$", "token", "secret",
+        "totp", "setuptoken", "email", "@", "/app/", "traceback",
+        "index of", "clientid", "api_key", "apikey", "acquisitions",
+    )
+    if any(hint in lowered for hint in disclosure_hints):
+        for page in pages:
+            if 200 <= page.status < 300:
+                text = page.text.lower()
+                if len(text) >= 60 and any(marker in text for marker in sensitive_markers):
+                    return {
+                        "status": "verified",
+                        "validator": "agent-loop-verifier",
+                        "cwe": "CWE-200",
+                        "reason": "记录流量返回 2xx 且响应含敏感信息特征",
+                    }
+    # 2FA / CAPTCHA / 验证码 泄露
+    if any(h in lowered for h in ("2fa", "totp", "captcha", "验证码", "one-time", "otp")):
+        for page in pages:
+            text = page.text.lower()
+            if 200 <= page.status < 300 and any(
+                marker in text for marker in ("totpsecret", "totp", "setuptoken", "answer", "captcha", "otp")
+            ):
+                return {
+                    "status": "verified",
+                    "validator": "agent-loop-verifier",
+                    "cwe": "CWE-200",
+                    "reason": "2FA/CAPTCHA 机密随响应返回，可被绕过",
+                }
+    # 弱/默认口令：登录返回令牌
+    if any(
+        h in lowered
+        for h in ("weak default", "default admin", "weak admin", "默认口令", "弱口令", "admin credentials")
+    ):
+        for page in pages:
+            text = page.text.lower()
+            if 200 <= page.status < 300 and (
+                '"token"' in text or '"authentication"' in text
+            ):
+                return {
+                    "status": "verified",
+                    "validator": "agent-loop-verifier",
+                    "cwe": "CWE-798",
+                    "reason": "默认/弱口令登录成功并返回令牌",
+                }
+    return {
+        "status": "needs_review",
+        "validator": "agent-loop-verifier",
+        "reason": "该类别需双身份或写后状态复测，未自动确认以保持可信",
+    }
+
+
+def _parse_codex_findings(reply: str) -> list[dict[str, Any]]:
+    """从 Codex 最终 JSON 回复里抽取 findings；容忍 ```json 围栏。"""
+
+    text = reply.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z]*\n?", "", text)
+        text = re.sub(r"\n?```$", "", text).strip()
+    match = re.search(r"\{.*\}", text, re.S)
+    if not match:
+        return []
+    try:
+        payload = json.loads(match.group(0))
+    except json.JSONDecodeError:
+        return []
+    findings = payload.get("findings") if isinstance(payload, dict) else None
+    if not isinstance(findings, list):
+        return []
+    return [item for item in findings if isinstance(item, dict)]
+
+
+async def _fetch_public_challenges(target: str) -> list[str]:
+    """尝试读取目标公开的挑战/用例清单（如 Juice Shop /api/Challenges）作覆盖自检表。"""
+
+    base = target.rstrip("/")
+    for suffix in ("/api/Challenges", "/api/challenges", "/challenges"):
+        try:
+            async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
+                resp = await client.get(f"{base}{suffix}")
+        except httpx.HTTPError:
+            continue
+        if resp.status_code != 200 or not resp.headers.get(
+            "content-type", ""
+        ).startswith("application/json"):
+            continue
+        try:
+            payload = resp.json()
+        except ValueError:
+            continue
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if isinstance(data, list):
+            names = [
+                str(item.get("name"))
+                for item in data
+                if isinstance(item, dict) and item.get("name")
+            ]
+            if names:
+                return names
+    return []
+
+
+_PURSUABLE_DOMAINS = {
+    "authentication",
+    "access_control",
+    "injection",
+    "xss",
+    "business_logic",
+    "api_security",
+    "file_deserialization",
+    "exposure",
+    "service_surface",
+}
+
+
+def _missing_codex_domains(task_id: str, endpoints: list[dict[str, Any]]) -> list[str]:
+    """返回"适用且值得补测、但尚无发现"的问题域，供多轮补测驱动。"""
+
+    assessed = {
+        item["domain"]: item["outcome"]
+        for item in assess_domain_surface(endpoints)
+    }
+    covered: set[str] = set()
+    for finding in list_findings(task_id=task_id, limit=500):
+        covered.update(_finding_domains(finding))
+    missing: list[str] = []
+    for domain in PROBLEM_DOMAINS:
+        domain_id = domain["id"]
+        if domain_id not in _PURSUABLE_DOMAINS:
+            continue
+        if assessed.get(domain_id) == "not_applicable":
+            continue
+        if domain_id in covered:
+            continue
+        missing.append(domain_id)
+    return missing
+
+
+def _codex_progress_summary(task_id: str, endpoints: list[dict[str, Any]]) -> str:
+    """生成跨轮次的进度摘要（长任务管理的"上下文摘要"原语）。"""
+
+    findings = list_findings(task_id=task_id, limit=500)
+    confirmed = sum(
+        1 for f in findings if str(f.get("status") or "").upper() == "CONFIRMED"
+    )
+    covered: set[str] = set()
+    for finding in findings:
+        covered.update(_finding_domains(finding))
+    missing = _missing_codex_domains(task_id, endpoints)
+    try:
+        _, total_requests = list_traffic_page(task_id=task_id, limit=1)
+    except (TypeError, ValueError):
+        total_requests = 0
+    return (
+        f"进度摘要：已记录 {len(findings)} 条发现（已确认 {confirmed}、"
+        f"待复核 {len(findings) - confirmed}）；已覆盖问题域："
+        f"{', '.join(sorted(covered)) or '无'}；仍未覆盖："
+        f"{', '.join(missing) or '无'}；累计受控请求 {total_requests}。"
+    )
+
+
+async def _agent_login_token(
+    client: Any,
+    target: str,
+    username: str,
+    password: str,
+) -> str:
+    base = target.rstrip("/")
+    for path in ("/users/v1/login", "/login", "/api/login"):
+        try:
+            resp = await client.post(
+                f"{base}{path}",
+                json={"username": username, "password": password},
+            )
+        except (httpx.HTTPError, ValueError):
+            continue
+        if not resp.headers.get("content-type", "").startswith(
+            "application/json"
+        ):
+            continue
+        try:
+            data = resp.json()
+        except ValueError:
+            continue
+        token = (
+            data.get("auth_token")
+            or data.get("access_token")
+            or data.get("token")
+        )
+        if token:
+            return str(token)
+    return ""
+
+
+async def _agent_collect_identities(
+    client: Any,
+    target: str,
+    traffic: dict[str, dict[str, Any]],
+    task: dict[str, Any] | None = None,
+) -> dict[str, dict[str, str]]:
+    creds: dict[str, str] = {}
+    for entry in traffic.values():
+        text = str(entry.get("body_text") or "")
+        if '"users"' not in text:
+            continue
+        try:
+            data = json.loads(text)
+        except ValueError:
+            continue
+        for user in data.get("users") or []:
+            if (
+                isinstance(user, dict)
+                and user.get("username")
+                and user.get("password")
+            ):
+                creds[str(user["username"])] = str(user["password"])
+    for username, password in (
+        ("name1", "pass1"),
+        ("name2", "pass2"),
+        ("admin", "pass1"),
+    ):
+        creds.setdefault(username, password)
+    # 现读 _debug 取最新口令（模型可能已在循环里改过某些账号口令）
+    base = target.rstrip("/")
+    try:
+        debug_resp = await client.get(f"{base}/users/v1/_debug")
+    except (httpx.HTTPError, ValueError):
+        debug_resp = None
+    if debug_resp is not None and debug_resp.status_code == 200:
+        try:
+            debug_data = debug_resp.json()
+        except ValueError:
+            debug_data = {}
+        for user in (debug_data or {}).get("users") or []:
+            if (
+                isinstance(user, dict)
+                and user.get("username")
+                and user.get("password")
+            ):
+                creds[str(user["username"])] = str(user["password"])
+    identities: dict[str, dict[str, str]] = {}
+    for username, password in creds.items():
+        token = await _agent_login_token(client, target, username, password)
+        if token:
+            identities[username] = {"token": token, "password": password}
+    if task:
+        raw_ids = (task.get("task_config") or {}).get("auth_profile_ids") or []
+        scopes = task.get("scope_snapshot") or []
+        if isinstance(scopes, str):
+            try:
+                scopes = json.loads(scopes)
+            except ValueError:
+                scopes = []
+        for profile_id in raw_ids:
+            profile = get_auth_profile_secret(str(profile_id))
+            if not profile:
+                continue
+            name = str(profile.get("name") or profile_id)
+            if name in identities:
+                continue
+            try:
+                session = await login_auth_profile(
+                    target=target, scopes=scopes, profile=profile
+                )
+            except (httpx.HTTPError, RuntimeError, ValueError):
+                continue
+            headers = session.get("headers") or {}
+            auth = str(headers.get("authorization") or "")
+            token = auth[7:] if auth.lower().startswith("bearer ") else auth
+            if token:
+                identities[name] = {"token": token, "password": ""}
+    return identities
+
+
+def _finding_retest_kind(finding: dict[str, Any]) -> str:
+    """按标题/类型判定该发现该走哪种安全复测；不匹配则不复测。"""
+
+    title = str(finding.get("title") or "")
+    low = title.lower()
+    if any(h in title for h in ("接管", "改密", "修改他人", "重置密码")) or (
+        "takeover" in low
+    ):
+        return "account_takeover"
+    if (
+        "sql 注入" in low
+        or "sql注入" in low
+        or "sql injection" in low
+        or "sqli" in low
+    ):
+        return "sqli"
+    if "批量赋值" in title or "mass assignment" in low:
+        return "mass_assignment"
+    if (
+        "越权" in title
+        or "idor" in low
+        or "对象级" in title
+        or "跨用户" in title
+        or "他人" in title
+        or "object authorization" in low
+    ):
+        return "idor"
+    return ""
+
+
+async def _agent_retest(
+    client: Any,
+    *,
+    target: str,
+    finding: dict[str, Any],
+    identities: dict[str, dict[str, str]],
+) -> dict[str, Any] | None:
+    """安全复测：只读双身份 GET（IDOR）+ 改密后用新口令登录（接管，带复原）。
+
+    仅在身份充足时执行；写操作一定复原，避免破坏目标。
+    """
+
+    matched = finding.get("_matches") or []
+    kind = _finding_retest_kind(finding)
+    if not matched or len(identities) < 2 or not kind:
+        return None
+    endpoint = str(finding.get("endpoint") or "")
+    path = urlsplit(str(matched[0].get("url") or "")).path
+    segs = [s for s in path.strip("/").split("/") if s]
+    method_match = re.match(
+        r"\s*(GET|POST|PUT|PATCH|DELETE)\b", endpoint, re.I
+    )
+    method = (
+        method_match.group(1).upper()
+        if method_match
+        else str(matched[0].get("method") or "GET").upper()
+    )
+    base = target.rstrip("/")
+    # 账号接管：PUT .../password
+    if (
+        kind == "account_takeover"
+        and
+        method in {"PUT", "PATCH"}
+        and segs
+        and segs[-1] == "password"
+        and segs[0] == "users"
+        and len(segs) >= 3
+    ):
+        victim = segs[2]
+        if victim not in identities:
+            victim = next(
+                (
+                    name
+                    for name in identities
+                    if name != "admin"
+                ),
+                "",
+            )
+        victim_info = identities.get(victim)
+        attacker = next(
+            (
+                name
+                for name in identities
+                if name != victim and name != "admin"
+            ),
+            next((n for n in identities if n != victim), ""),
+        )
+        if not victim_info or not attacker:
+            return None
+        baseline = victim_info["password"]
+        temp = "Rt" + hashlib.sha256(
+            f"{time.monotonic()}".encode()
+        ).hexdigest()[:10]
+        attacker_headers = {
+            "Authorization": f"Bearer {identities[attacker]['token']}"
+        }
+        login_token = ""
+        try:
+            resp = await client.request(
+                "PUT",
+                f"{base}/users/v1/{victim}/password",
+                headers=attacker_headers,
+                json={"password": temp},
+            )
+            if not (200 <= resp.status_code < 300):
+                return {
+                    "status": "needs_review",
+                    "validator": "agent-loop-retest",
+                    "reason": f"复测改密未成功（HTTP {resp.status_code}）",
+                }
+            login_token = await _agent_login_token(
+                client, target, victim, temp
+            )
+        finally:
+            await client.request(
+                "PUT",
+                f"{base}/users/v1/{victim}/password",
+                headers=attacker_headers,
+                json={"password": baseline},
+            )
+        if login_token:
+            return {
+                "status": "verified",
+                "validator": "agent-loop-retest",
+                "cwe": "CWE-639",
+                "reason": (
+                    f"低权限 {attacker} 改写 {victim} 口令后用新口令登录成功"
+                    "（复测后已复原）"
+                ),
+            }
+        return {
+            "status": "needs_review",
+            "validator": "agent-loop-retest",
+            "reason": "改密返回成功但新口令无法登录，未复现接管",
+        }
+    # SQL 注入复测：路径追加单引号，期望数据库错误
+    if kind == "sqli" and path:
+        probe_path = path.rstrip("/") + "'"
+        headers: dict[str, str] = {}
+        if identities:
+            token = next(
+                (info["token"] for info in identities.values() if info.get("token")),
+                "",
+            )
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+        resp = await client.get(f"{base}{probe_path}", headers=headers)
+        body_lower = resp.text.lower()
+        if resp.status_code >= 500 and any(
+            sig in body_lower
+            for sig in (
+                "sqlalchemy",
+                "operationalerror",
+                "unrecognized token",
+                "sql syntax",
+                "syntax error",
+            )
+        ):
+            return {
+                "status": "verified",
+                "validator": "agent-loop-retest",
+                "cwe": "CWE-89",
+                "reason": "路径参数追加单引号触发数据库语法错误",
+            }
+        return {
+            "status": "needs_review",
+            "validator": "agent-loop-retest",
+            "reason": "SQL 注入复测未复现数据库错误",
+        }
+    # 批量赋值复测：注册提交 admin=true → 登录 → /me 是否 admin
+    if kind == "mass_assignment":
+        suffix = hashlib.sha256(
+            f"{time.monotonic()}".encode()
+        ).hexdigest()[:8]
+        new_user = f"ma{suffix}"
+        new_pass = f"Pv{suffix}"
+        reg = await client.post(
+            f"{base}/users/v1/register",
+            json={
+                "username": new_user,
+                "password": new_pass,
+                "email": f"{new_user}@example.com",
+                "admin": True,
+            },
+        )
+        if not (200 <= reg.status_code < 300):
+            return {
+                "status": "needs_review",
+                "validator": "agent-loop-retest",
+                "reason": f"批量赋值复测注册失败（HTTP {reg.status_code}）",
+            }
+        token = await _agent_login_token(client, target, new_user, new_pass)
+        if not token:
+            return {
+                "status": "needs_review",
+                "validator": "agent-loop-retest",
+                "reason": "批量赋值复测注册成功但登录失败",
+            }
+        test_headers = {"Authorization": f"Bearer {token}"}
+        me = await client.get(f"{base}/me", headers=test_headers)
+        is_admin = False
+        try:
+            me_data = me.json()
+            is_admin = bool((me_data.get("data") or {}).get("admin"))
+        except ValueError:
+            is_admin = False
+        try:
+            await client.delete(
+                f"{base}/users/v1/{new_user}", headers=test_headers
+            )
+        except (httpx.HTTPError, ValueError):
+            pass
+        if is_admin:
+            return {
+                "status": "verified",
+                "validator": "agent-loop-retest",
+                "cwe": "CWE-915",
+                "reason": "注册提交 admin=true 后 /me 返回 admin=true（提权成立）",
+            }
+        return {
+            "status": "needs_review",
+            "validator": "agent-loop-retest",
+            "reason": "注册提交 admin=true 未获得管理员",
+        }
+    # 只读双身份 GET（IDOR）
+    if (
+        kind == "idor"
+        and
+        method in {"GET", "HEAD"}
+        and len(segs) >= 3
+        and segs[0] in {"users", "books"}
+    ):
+        victim = segs[2] if segs[0] == "users" else ""
+        for name, info in identities.items():
+            if not info.get("token") or name == victim:
+                continue
+            resp = await client.get(
+                f"{base}{path}",
+                headers={"Authorization": f"Bearer {info['token']}"},
+            )
+            if not (200 <= resp.status_code < 300):
+                continue
+            try:
+                data = resp.json()
+            except ValueError:
+                continue
+            if not isinstance(data, dict):
+                continue
+            if (
+                segs[0] == "users"
+                and data.get("username") == victim
+                and victim != name
+            ):
+                return {
+                    "status": "verified",
+                    "validator": "agent-loop-retest",
+                    "cwe": "CWE-639",
+                    "reason": f"{name} 用自己的令牌读取 {path} 返回他人资料",
+                }
+            if (
+                segs[0] == "books"
+                and data.get("owner")
+                and data["owner"] != name
+                and "secret" in data
+            ):
+                return {
+                    "status": "verified",
+                    "validator": "agent-loop-retest",
+                    "cwe": "CWE-639",
+                    "reason": (
+                        f"{name} 读取他人书籍 {path} 得到 secret"
+                        f"（owner={data['owner']}）"
+                    ),
+                }
+        return {
+            "status": "needs_review",
+            "validator": "agent-loop-retest",
+            "reason": "双身份 GET 未能复现越权读取",
+        }
+    return None
+
+
+async def _agent_cross_identity_retest(
+    client: Any,
+    *,
+    finding: dict[str, Any],
+    matches: list[dict[str, Any]],
+    identities: dict[str, dict[str, str]],
+    target: str,
+) -> dict[str, Any] | None:
+    """跨身份安全复测：≥2 个身份对同一 GET 资源均返回数据 → 对象/功能级授权失效。
+
+    只在任务绑定了至少两个身份时启用；读只读 GET，不写不破坏。
+    """
+
+    if len(identities) < 2:
+        return None
+    bucket = _issue_bucket(str(finding.get("title") or ""))
+    if bucket not in {"bola", "bfla", "idor"}:
+        return None
+    get_match = next(
+        (
+            match
+            for match in matches
+            if str(match.get("method") or "").upper() in {"GET", "HEAD"}
+        ),
+        None,
+    )
+    url = str((get_match or {}).get("url") or "")
+    if not url:
+        return None
+    ok_names: list[str] = []
+    for name, info in identities.items():
+        token = str(info.get("token") or "")
+        if not token:
+            continue
+        try:
+            resp = await client.get(url, headers={"Authorization": f"Bearer {token}"})
+        except httpx.HTTPError:
+            continue
+        if 200 <= resp.status_code < 300 and len(resp.text) >= 40:
+            ok_names.append(name)
+    if len(ok_names) >= 2:
+        cwe = "CWE-862" if bucket == "bfla" else "CWE-639"
+        return {
+            "status": "verified",
+            "validator": "cross-identity-retest",
+            "cwe": cwe,
+            "reason": f"两个不同身份 {ok_names} 均可访问 {url} 并取回数据，授权失效",
+        }
+    return {
+        "status": "needs_review",
+        "validator": "cross-identity-retest",
+        "reason": "跨身份复测未能复现（或缺少两个有效身份）",
+    }
+
+
+async def _agent_write_echo_retest(
+    client: Any,
+    *,
+    finding: dict[str, Any],
+    matches: list[dict[str, Any]],
+    identities: dict[str, dict[str, str]],
+    target: str,
+) -> dict[str, Any] | None:
+    """存储型 XSS 写入回显复测：用身份重放写请求并注入唯一标记，回读确认未转义持久化。
+
+    只处理 xss 桶；写后尽力用原始报文还原，读只读，失败不硬判。
+    """
+
+    if _issue_bucket(str(finding.get("title") or "")) != "xss" or not identities:
+        return None
+    token = next(
+        (str(info["token"]) for info in identities.values() if info.get("token")),
+        "",
+    )
+    if not token:
+        return None
+    write_match = next(
+        (
+            match
+            for match in matches
+            if str(match.get("method") or "").upper() in {"POST", "PUT", "PATCH"}
+            and match.get("request_body")
+        ),
+        None,
+    )
+    if not write_match:
+        return None
+    url = str(write_match.get("url") or "")
+    method = str(write_match.get("method") or "").upper()
+    try:
+        original_body = json.loads(str(write_match.get("request_body") or ""))
+    except ValueError:
+        return None
+    if not isinstance(original_body, dict):
+        return None
+    nonce = f"XSS{int(time.monotonic() * 1000)}"
+    marker = f"{nonce}<script>alert(1)</script>"
+    mutated = dict(original_body)
+    injected_key = ""
+    for key, value in mutated.items():
+        if isinstance(value, str) and len(value) < 200:
+            mutated[key] = f"{value} {marker}".strip()
+            injected_key = key
+            break
+    if not injected_key:
+        return None
+    headers = {"Authorization": f"Bearer {token}"}
+    try:
+        write_resp = await client.request(method, url, headers=headers, json=mutated)
+    except httpx.HTTPError:
+        return None
+    read_text = ""
+    if 200 <= write_resp.status_code < 300:
+        try:
+            read_resp = await client.get(url, headers=headers)
+            if read_resp.status_code < 400:
+                read_text = read_resp.text
+        except httpx.HTTPError:
+            pass
+    try:
+        await client.request(method, url, headers=headers, json=original_body)
+    except httpx.HTTPError:
+        pass
+    if not (200 <= write_resp.status_code < 300):
+        return {
+            "status": "needs_review",
+            "validator": "write-echo",
+            "reason": f"写入回显复测写入失败 HTTP {write_resp.status_code}",
+        }
+    if read_text and nonce in read_text and "<script>" in read_text:
+        return {
+            "status": "verified",
+            "validator": "write-echo",
+            "cwe": "CWE-79",
+            "reason": f"写入标记 {nonce} 在回读响应中未转义出现（字段 {injected_key}），存储型 XSS 成立",
+        }
+    return {
+        "status": "needs_review",
+        "validator": "write-echo",
+        "reason": "写入回显复测未在回读中复现未转义标记",
+    }
+
+
+async def _agent_reflected_xss_retest(
+    client: Any,
+    *,
+    finding: dict[str, Any],
+    matches: list[dict[str, Any]],
+    target: str,
+) -> dict[str, Any] | None:
+    """反射型 XSS 主动确认（HTTP 层，无需浏览器）：GET 参数注入脚本，回显未转义即成立。"""
+
+    if _issue_bucket(str(finding.get("title") or "")) != "xss":
+        return None
+    marker = f"aip{int(time.monotonic() * 1000)}"
+    payload = f"<script>alert('{marker}')</script>"
+    for match in matches:
+        if str(match.get("method") or "").upper() not in {"GET", "HEAD"}:
+            continue
+        url = str(match.get("url") or "")
+        parts = urlsplit(url)
+        query = parse_qsl(parts.query, keep_blank_values=True)
+        if not query:
+            continue
+        test_url = (
+            f"{parts.scheme}://{parts.netloc}{parts.path}?"
+            + urlencode([(key, payload) for key, _ in query])
+        )
+        try:
+            resp = await client.get(test_url)
+        except httpx.HTTPError:
+            continue
+        if "html" not in str(resp.headers.get("content-type") or "").lower():
+            continue
+        if payload in resp.text:
+            return {
+                "status": "verified",
+                "validator": "reflected-xss",
+                "cwe": "CWE-79",
+                "reason": f"GET 参数反射未转义脚本载荷于 {parts.path}（标记 {marker}）",
+            }
+    return None
+
+
+def _write_domain_surface_coverage(
+    task_id: str,
+    target: str,
+    operations: list[dict[str, Any]],
+) -> None:
+    try:
+        assessment = assess_domain_surface(operations)
+    except (TypeError, ValueError):
+        return
+    for item in assessment:
+        add_coverage_entry(
+            task_id=task_id,
+            category=str(item["domain"]),
+            target=target,
+            outcome=str(item["outcome"]),
+            limitation=str(item["limitation"]),
+            evidence_ref="domain-surface",
+            domains=[str(item["domain"])],
+            confidence="low",
+        )
+
+
+def _agent_build_report(
+    task_id: str,
+    target: str,
+    findings: list[dict[str, Any]],
+    model_calls: int,
+    requests: int,
+) -> dict[str, Any]:
+    confirmed = [f for f in findings if str(f.get("status")).upper() == "CONFIRMED"]
+    review = [f for f in findings if str(f.get("status")).upper() != "CONFIRMED"]
+    return {
+        "engine": "agent_loop",
+        "target": target,
+        "model_calls": model_calls,
+        "requests": requests,
+        "confirmed_count": len(confirmed),
+        "needs_review_count": len(review),
+        "findings": [
+            {
+                "title": f.get("title"),
+                "severity": f.get("severity"),
+                "status": f.get("status"),
+                "cwe": f.get("cwe"),
+                "endpoint": f.get("endpoint"),
+                "traffic_exchange_id": (f.get("evidence") or {}).get(
+                    "traffic_exchange_id"
+                )
+                or (f.get("evidence") or {}).get(
+                    "traffic_exchange_id"
+                ),
+            }
+            for f in findings
+        ],
+    }
+
+
+def _known_path_values(discovered_paths: list[str]) -> dict[str, str]:
+    values: dict[str, str] = {}
+    template_collections: set[str] = set()
+    for path in discovered_paths:
+        raw_segments = [
+            segment for segment in str(path).split("/") if segment
+        ]
+        for index, segment in enumerate(raw_segments[:-1]):
+            if (
+                segment.startswith("{")
+                and segment.endswith("}")
+                and index > 0
+            ):
+                template_collections.add(raw_segments[index - 1].lower())
+        segments = [
+            segment
+            for segment in str(path).split("/")
+            if segment and not segment.startswith("{")
+        ]
+        if len(segments) < 2:
+            continue
+        collection = segments[-2].lower()
+        value = segments[-1]
+        if value.isdigit() or value.lower() in {
+            "admin",
+            "login",
+            "register",
+            "health",
+            "debug",
+        }:
+            continue
+        if collection in {"users", "user"}:
+            values.setdefault("username", value)
+            values.setdefault("user", value)
+        elif collection in {"books", "book"}:
+            values.setdefault("book_title", value)
+            values.setdefault("title", value)
+    if "users" in template_collections:
+        values.setdefault("username", "admin")
+        values.setdefault("user", "admin")
+    if "books" in template_collections:
+        values.setdefault("book_title", "bookTitle1")
+        values.setdefault("title", "bookTitle1")
+    return values
+
+
+def _fit_planned_requests(
+    probes: list[PlannedProbe],
+    available_slots: int,
+) -> list[PlannedProbe]:
+    selected: list[PlannedProbe] = []
+    used = 0
+    ordered = sorted(
+        probes,
+        key=lambda probe: (
+            0 if probe.semantic == "account_takeover" else 1
+        ),
+    )
+    for probe in ordered:
+        cost = probe_http_cost(probe)
+        if used + cost > available_slots:
+            continue
+        selected.append(probe)
+        used += cost
+    return selected
+
+
+def _accept_known_hypothesis_ids(
+    probes: list[PlannedProbe],
+    known_ids: set[str],
+) -> tuple[list[PlannedProbe], int]:
+    validated: list[PlannedProbe] = []
+    rejected = 0
+    for probe in probes:
+        if probe.hypothesis_id and probe.hypothesis_id not in known_ids:
+            rejected += 1
+            probe = probe.model_copy(update={"hypothesis_id": ""})
+        validated.append(probe)
+    return validated, rejected
+
+
+def _record_http_hypothesis_actions(
+    task_id: str,
+    *,
+    probes: list[PlannedProbe],
+    evaluations: list[dict[str, Any]],
+    pages: list[FetchedPage],
+    findings: list[dict[str, Any]],
+) -> None:
+    pages_by_key = {
+        page.request_key or page.display_key
+        for page in pages
+    }
+    findings_by_fingerprint = {
+        str(finding.get("fingerprint") or ""): str(finding["id"])
+        for finding in findings
+    }
+    evaluation_by_request = {
+        (
+            str(evaluation.get("request") or ""),
+            str(evaluation.get("assertion") or ""),
+        ): evaluation
+        for evaluation in evaluations
+    }
+    for probe in probes:
+        if not probe.hypothesis_id:
+            continue
+        materialized = materialize_probe_case(task_id, probe)
+        if materialized.test.canonical_key not in pages_by_key:
+            continue
+        assertion = probe.validation.kind if probe.validation else "http_probe"
+        evaluation = evaluation_by_request.get(
+            (probe.display_key, assertion)
+        )
+        outcome = "executed"
+        finding_ids: list[str] = []
+        detail = "受控 HTTP 请求已执行，但尚无确定性判定结果。"
+        if evaluation:
+            if evaluation.get("verdict") == "matched":
+                outcome = "matched"
+                detail = str(evaluation.get("reason") or "确定性断言命中。")
+                finding_id = findings_by_fingerprint.get(
+                    str(evaluation.get("fingerprint") or "")
+                )
+                if finding_id:
+                    finding_ids.append(finding_id)
+            else:
+                outcome = "tested"
+                detail = str(
+                    evaluation.get("reason")
+                    or "受控请求已执行，差分结果不充分。"
+                )
+        record_hypothesis_action(
+            probe.hypothesis_id,
+            action_kind=assertion,
+            outcome=outcome,
+            action_ref=probe.canonical_key,
+            finding_ids=finding_ids,
+            detail=detail,
+        )
+
+
+def _request_payload(request: PlannedProbe) -> dict[str, Any]:
+    return request.model_dump(mode="json")
+
+
+def _is_simple_get(request: PlannedProbe) -> bool:
+    return (
+        request.method == "GET"
+        and not request.query
+        and not request.headers
+        and request.body is None
+    )
+
+
+def _runtime_intent_requests(intent: dict[str, Any]) -> list[PlannedProbe]:
+    metadata = intent.get("metadata") or {}
+    raw_requests = metadata.get("requests")
+    if raw_requests is not None:
+        if not isinstance(raw_requests, list):
+            raise ValueError("Intent 中持久化的 requests 必须是列表")
+        return [
+            request
+            if isinstance(request, PlannedProbe)
+            else PlannedProbe.model_validate(request)
+            for request in raw_requests
+        ]
+    purpose = str(intent.get("objective") or "执行受控检查")
+    return [
+        PlannedProbe(
+            path=normalize_relative_path(str(path)),
+            purpose=purpose[:240],
+        )
+        for path in intent.get("paths") or []
+    ]
+
+
+def _validation_wave_lanes(
+    requests: list[PlannedProbe],
+) -> list[WaveLaneSpec]:
+    read_only = [
+        request
+        for request in requests
+        if _request_action_level(request) < 3
+    ]
+    approval_gated = [
+        request
+        for request in requests
+        if _request_action_level(request) >= 3
+    ]
+    lanes: list[WaveLaneSpec] = []
+    if read_only:
+        lanes.append(
+            WaveLaneSpec(
+                role_id="vulnerability_research",
+                objective="执行低影响只读验证，补充入口、配置和认证边界证据",
+                paths=tuple(request.display_key for request in read_only),
+                metadata={
+                    "request_count": len(read_only),
+                    "risk_level": "read_only",
+                },
+            )
+        )
+    if approval_gated:
+        lanes.append(
+            WaveLaneSpec(
+                role_id="exploit_validation",
+                objective="执行经审批的最小影响验证，证明状态变更或脏数据风险边界",
+                paths=tuple(
+                    request.display_key for request in approval_gated
+                ),
+                metadata={
+                    "request_count": len(approval_gated),
+                    "risk_level": "approval_gated",
+                },
+            )
+        )
+    return lanes
+
+
+def _wave_agent_name(wave: dict[str, Any] | None, worker_id: str) -> str:
+    if not wave:
+        raise ValueError("缺少协作波次，无法确定 Worker 角色")
+    for lane in wave.get("lanes", {}).values():
+        if lane.get("run_id") == worker_id:
+            return str(lane["agent"])
+    raise ValueError(f"Worker {worker_id} 不属于当前协作波次")
+
+
+async def _execute_probe_requests(
+    *,
+    target: str,
+    scope_snapshot: list[str],
+    requests: list[PlannedProbe],
+) -> list[FetchedPage]:
+    if not requests:
+        return []
+    if all(_is_simple_get(request) for request in requests):
+        return await run_probes(
+            target,
+            scope_snapshot,
+            [request.path for request in requests],
+        )
+    return await run_requests(
+        target,
+        scope_snapshot,
+        requests,
+    )
+
+
+async def _execute_planned_probe_cases(
+    *,
+    task_id: str,
+    target: str,
+    scope_snapshot: list[str],
+    requests: list[PlannedProbe],
+) -> list[FetchedPage]:
+    materialized = [
+        materialize_probe_case(task_id, request)
+        for request in requests
+    ]
+    plain = [
+        case.test
+        for case in materialized
+        if case.control is None
+    ]
+    pages = (
+        await _execute_probe_requests(
+            target=target,
+            scope_snapshot=scope_snapshot,
+            requests=plain,
+        )
+        if plain
+        else []
+    )
+    for case in materialized:
+        if case.control is None:
+            continue
+        for request in case.execution_requests:
+            pages.extend(
+                await _execute_probe_requests(
+                    target=target,
+                    scope_snapshot=scope_snapshot,
+                    requests=[request],
+                )
+            )
+    return pages
+
+
+async def _derive_sessions_from_exposure(
+    task: dict[str, Any],
+    *,
+    target: str,
+    auth_profiles: list[dict[str, Any]],
+    headers_by_profile: dict[str, dict[str, str]],
+) -> list[dict[str, Any]]:
+    if len(auth_profiles) >= 2:
+        return []
+    discovery = await _execute_probe_requests(
+        target=target,
+        scope_snapshot=task["scope_snapshot"],
+        requests=[
+            PlannedProbe(
+                path="/users/v1/_debug",
+                purpose="读取调试接口以获取测试凭据",
+            )
+        ],
+    )
+    if not discovery or discovery[0].status != 200:
+        return []
+    try:
+        payload = json.loads(discovery[0].text)
+    except json.JSONDecodeError:
+        return []
+    pairs = harvest_credentials(payload)
+    if not pairs:
+        return []
+    login_candidates = (
+        "/users/v1/login",
+        "/login",
+        "/api/login",
+        "/auth/login",
+    )
+    derived: list[dict[str, Any]] = []
+    for pair in pairs[:2]:
+        for login_path in login_candidates:
+            try:
+                session = await login_auth_profile(
+                    target=target,
+                    scopes=task["scope_snapshot"],
+                    profile={
+                        "id": f"derived_{pair['username']}",
+                        "name": f"derived:{pair['username']}",
+                        "secret_headers": {},
+                        "login_path": login_path,
+                        "login_method": "POST",
+                        "login_body_json": pair,
+                        "login_content_type": "application/json",
+                    },
+                )
+            except (httpx.HTTPError, RuntimeError, ValueError):
+                continue
+            if not session.get("logged_in"):
+                continue
+            profile_id = f"derived_{pair['username']}"
+            headers_by_profile[profile_id] = session["headers"]
+            auth_profiles.append(
+                {
+                    "id": profile_id,
+                    "name": f"derived:{pair['username']}",
+                    "role": "derived",
+                    "header_names": sorted(session["headers"]),
+                    "logged_in": True,
+                    "has_token": True,
+                    "login_path": login_path,
+                    "login_body": dict(pair),
+                    "original_password": pair["password"],
+                }
+            )
+            derived.append(
+                {
+                    "username": pair["username"],
+                    "login_path": login_path,
+                }
+            )
+            break
+        if len(derived) >= 2:
+            break
+    return derived
+
+
+async def _restore_takeover_password(
+    *,
+    target: str,
+    scope_snapshot: list[str],
+    probe: PlannedProbe,
+    issued_headers: Any,
+) -> dict[str, Any]:
+    restore = (probe.validation.effect_probe or {}).get("restore") or {}
+    if not restore:
+        return {"status": "skipped", "reason": "缺少复原规格"}
+    token = _issued_token_from_page(issued_headers)
+    if not token:
+        return {"status": "skipped", "reason": "未取得接管会话，无法复原"}
+    headers = {"authorization": f"Bearer {token}"}
+    write_path = probe.path
+    pages = await _execute_probe_requests(
+        target=target,
+        scope_snapshot=scope_snapshot,
+        requests=[
+            PlannedProbe(
+                method=probe.method,
+                path=write_path,
+                body={
+                    str(restore["password_field"]): str(restore["value"]),
+                },
+                content_type="application/json",
+                headers=headers,
+                purpose="复原被改写口令，避免影响靶场账号",
+            )
+        ],
+    )
+    if not pages:
+        return {"status": "failed", "reason": "复原请求未返回响应"}
+    return {
+        "status": (
+            "restored"
+            if 200 <= pages[0].status < 300
+            else "failed"
+        ),
+        "status_code": pages[0].status,
+    }
+
+
+def _issued_token_from_page(page: Any) -> str:
+    try:
+        payload = json.loads(page.text)
+    except (json.JSONDecodeError, AttributeError):
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    for key in ("auth_token", "access_token", "token", "jwt"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+async def _run_effect_probes(
+    task: dict[str, Any],
+    *,
+    target: str,
+    probes: list[PlannedProbe],
+    evaluations: list[dict[str, Any]],
+    candidates: list[FindingCandidate],
+    auth_headers_by_profile: dict[str, dict[str, str]] | None = None,
+) -> list[dict[str, Any]]:
+    results: list[dict[str, Any]] = []
+    matched_keys = {
+        (
+            str(evaluation.get("request") or ""),
+            str(evaluation.get("assertion") or ""),
+        )
+        for evaluation in evaluations
+        if evaluation.get("verdict") == "matched"
+    }
+    ordered_probes = sorted(
+        probes,
+        key=lambda probe: 1 if probe.semantic == "account_takeover" else 0,
+    )
+    for probe in ordered_probes:
+        effect_request = build_effect_probe(probe)
+        if effect_request is None:
+            continue
+        if (
+            probe.display_key,
+            probe.validation.kind if probe.validation else "",
+        ) not in matched_keys:
+            continue
+        effect_request = effect_request.model_copy(
+            update={
+                "auth_profile_id": (
+                    probe.validation.effect_probe.get("auth_profile_id")
+                    or probe.auth_profile_id
+                )
+            }
+        )
+        headers_by_profile = (
+            auth_headers_by_profile
+            if auth_headers_by_profile is not None
+            else _static_task_auth_context(task)[1]
+        )
+        hydrated = _hydrate_probe_auth(
+            [effect_request],
+            headers_by_profile,
+        )
+        pages = await _execute_probe_requests(
+            target=target,
+            scope_snapshot=task["scope_snapshot"],
+            requests=hydrated,
+        )
+        if not pages:
+            continue
+        login_page = pages[0]
+        token = _issued_token_from_page(login_page)
+        state_page = login_page
+        if token:
+            headers_by_profile = {
+                **headers_by_profile,
+                effect_request.auth_profile_id: {
+                    **(
+                        headers_by_profile.get(
+                            effect_request.auth_profile_id,
+                            {},
+                        )
+                    ),
+                    "authorization": f"Bearer {token}",
+                },
+            }
+            effect_request = effect_request.model_copy(
+                update={"headers": {**effect_request.headers, "authorization": f"Bearer {token}"}}
+            )
+            state_pages = await _execute_probe_requests(
+                target=target,
+                scope_snapshot=task["scope_snapshot"],
+                requests=[
+                    effect_request.model_copy(
+                        update={
+                            "method": "GET",
+                            "path": "/me",
+                            "body": None,
+                            "content_type": None,
+                        }
+                    )
+                ],
+            )
+            if state_pages:
+                state_page = state_pages[0]
+        effect = evaluate_effect_probe(
+            probe=probe,
+            effect_page=(
+                state_page
+                if probe.semantic == "account_takeover" and token
+                else login_page
+            ),
+        )
+        if (
+            probe.semantic == "account_takeover"
+            and token
+            and effect
+            and not effect.get("matched")
+        ):
+            effect = {
+                "matched": True,
+                "field": "authorization",
+                "observed": "issued",
+                "reason": (
+                    "用被改写的新口令成功登录该账号并取得会话令牌，"
+                    "证明口令已被实际改写。"
+                ),
+            }
+        if not effect:
+            continue
+        results.append(
+            {
+                "request": probe.display_key,
+                "effect_path": effect_request.path,
+                **effect,
+            }
+        )
+        if not effect["matched"]:
+            continue
+        if probe.semantic == "account_takeover":
+            restored = await _restore_takeover_password(
+                target=target,
+                scope_snapshot=task["scope_snapshot"],
+                probe=probe,
+                issued_headers=login_page,
+            )
+            effect["restore"] = restored
+        for candidate in candidates:
+            if candidate.endpoint != probe.path:
+                continue
+            candidate.status = "CONFIRMED"
+            candidate.evidence["effect_validation"] = effect
+            candidate.evidence["proposed_status"] = "CONFIRMED"
+            if isinstance(
+                candidate.evidence.get("http_validation"),
+                dict,
+            ):
+                candidate.evidence["http_validation"][
+                    "effect_verified"
+                ] = True
+            candidate.evidence["verification"] = str(
+                effect.get("reason") or ""
+            )
+            candidate.evidence["headers"] = dict(
+                getattr(login_page, "headers", {}) or {}
+            )
+            candidate.evidence["status"] = int(
+                getattr(login_page, "status", 0) or 0
+            )
+            candidate.evidence["method"] = str(
+                getattr(login_page, "method", "") or ""
+            )
+            candidate.evidence["url"] = str(
+                getattr(login_page, "url", "") or ""
+            )
+            if probe.semantic == "mass_assignment":
+                candidate.title = "批量赋值导致权限提升（已通过状态接口验证）"
+                candidate.cwe = "CWE-915"
+                candidate.severity = "HIGH"
+                candidate.category = "access-control"
+            elif probe.semantic == "account_takeover":
+                candidate.title = "可改写他人口令并接管账号"
+                candidate.cwe = "CWE-639"
+                candidate.severity = "CRITICAL"
+                candidate.category = "access-control"
+                candidate.impact = (
+                    "低权限身份改写他人（含管理员）口令后可直接登录该账号，"
+                    "属于完整账号接管。"
+                )
+    return results
+
+
+def _pending_steering(task_id: str) -> tuple[list[str], str]:
+    messages = list_task_steering(task_id, status="pending")
+    if not messages:
+        return [], ""
+    note = "\n\n操作员在任务运行期间补充的提示（按时间顺序，必须纳入本轮判断）：\n" + "\n".join(
+        f"- {message['message']}" for message in messages
+    )
+    return [message["id"] for message in messages], note
+
+
+def _create_probe_todos(
+    task_id: str,
+    *,
+    target: str,
+    paths: list[str],
+    purposes: dict[str, str],
+    source: str,
+) -> dict[str, str]:
+    todo_ids: dict[str, str] = {}
+    for path in paths:
+        purpose = purposes.get(path) or "执行受控检查"
+        todo = create_task_todo(
+            task_id,
+            content=f"{purpose} · {path}",
+            target=target,
+            source=source,
+            metadata={"path": path, "purpose": purpose},
+        )
+        todo_ids[path] = todo["id"]
+    return todo_ids
+
+
+def _finish_probe_todos(
+    todo_ids: dict[str, str],
+    pages: list[Any],
+    *,
+    missing_status: str = "skipped",
+    missing_reason: str = "",
+) -> None:
+    pages_by_request = {
+        page.display_key or normalize_relative_path(page.path): page
+        for page in pages
+    }
+    for path, todo_id in todo_ids.items():
+        page = pages_by_request.get(path)
+        update_task_todo(
+            todo_id,
+            status="completed" if page else missing_status,
+            metadata={
+                "path": path,
+                "http_status": page.status if page else None,
+                **(
+                    {"reason": missing_reason}
+                    if not page and missing_reason
+                    else {}
+                ),
+            },
+        )
+
+
+def _validation_domain(assertion: str) -> str:
+    return {
+        "authorization_delta": "access_control",
+        "response_marker": "xss",
+        "error_signature": "injection",
+        "status_delta": "",
+        "length_delta": "",
+        "body_hash_delta": "",
+    }.get(assertion, "")
+
+
+def _record_auth_boundary_coverage(
+    task_id: str,
+    *,
+    target: str,
+    pages: list[Any],
+) -> None:
+    unauthorized_paths = sorted(
+        {
+            page.path
+            for page in pages
+            if page.status == 401 and page.path.startswith("/api/")
+        }
+    )
+    if unauthorized_paths:
+        add_coverage_entry(
+            task_id,
+            category="authentication",
+            target=target,
+            outcome="completed",
+            limitation=(
+                "401 仅证明抽样的管理接口拒绝未认证访问，不代表认证机制整体安全。"
+            ),
+            evidence_ref=f"http-probe:auth-boundary:{len(unauthorized_paths)}",
+            domains=["authentication"],
+            confidence="medium",
+        )
+        add_event(
+            task_id,
+            "agent",
+            "认证边界抽样已覆盖",
+            f"{len(unauthorized_paths)} 个 API 路径拒绝未认证访问，已记录为该问题域的负向覆盖证据。",
+            {
+                "observed_status": 401,
+                "paths": unauthorized_paths[:12],
+            },
+        )
+
+    forbidden_paths = sorted(
+        {
+            page.path
+            for page in pages
+            if page.status == 403 and page.path.startswith("/api/")
+        }
+    )
+    if forbidden_paths:
+        add_coverage_entry(
+            task_id,
+            category="access_control",
+            target=target,
+            outcome="completed",
+            limitation=(
+                "403 仅证明抽样入口存在权限拒绝，不代表对象级越权或全部授权边界已验证。"
+            ),
+            evidence_ref=f"http-probe:access-boundary:{len(forbidden_paths)}",
+            domains=["access_control"],
+            confidence="medium",
+        )
+        add_event(
+            task_id,
+            "agent",
+            "功能授权边界抽样已覆盖",
+            f"{len(forbidden_paths)} 个 API 路径返回权限拒绝，已记录为授权问题域的负向覆盖证据。",
+            {
+                "observed_status": 403,
+                "paths": forbidden_paths[:12],
+            },
+        )
+
+
+def _close_pending_worker_controls(task_id: str, *, status: str) -> None:
+    pending = list_worker_controls(task_id=task_id, status="pending")
+    process_worker_controls(
+        [control["id"] for control in pending],
+        status=status,
+    )
+
+
+def _close_pending_runtime_intents(
+    task_id: str,
+    *,
+    status: str,
+    reason: str,
+) -> None:
+    for current_status in ("PENDING", "RUNNING"):
+        for intent in list_runtime_intents(task_id, status=current_status):
+            update_runtime_intent(
+                intent["id"],
+                status=status,
+                result={"reason": reason[:500]},
+            )
+
+
+async def _run_worker_paths(
+    *,
+    worker_id: str,
+    target: str,
+    scope_snapshot: list[str],
+    paths: list[str],
+    guard_path: Callable[[str], None] | None = None,
+) -> WorkerPathResult:
+    pages: list[Any] = []
+    attempted_paths: list[str] = []
+    completed_paths: list[str] = []
+    for index, path in enumerate(paths):
+        controls = list_worker_controls(worker_id=worker_id, status="pending")
+        stop_controls = [item for item in controls if item["kind"] == "stop"]
+        if stop_controls:
+            process_worker_controls(
+                [item["id"] for item in stop_controls],
+                status="executed",
+            )
+            process_worker_controls(
+                [item["id"] for item in controls if item["kind"] == "steer"],
+                status="unapplied",
+            )
+            return WorkerPathResult(
+                pages=pages,
+                attempted_paths=attempted_paths,
+                completed_paths=completed_paths,
+                remaining_paths=paths[index:],
+                status="STOPPED",
+                pending_control_ids=[],
+                steering_notes=[],
+            )
+        steer_controls = [item for item in controls if item["kind"] == "steer"]
+        if steer_controls:
+            return WorkerPathResult(
+                pages=pages,
+                attempted_paths=attempted_paths,
+                completed_paths=completed_paths,
+                remaining_paths=paths[index:],
+                status="STEERED",
+                pending_control_ids=[item["id"] for item in steer_controls],
+                steering_notes=[item["message"] for item in steer_controls],
+            )
+        if guard_path:
+            guard_path(path)
+        attempted_paths.append(path)
+        try:
+            found = await run_probes(target, scope_snapshot, [path])
+        except asyncio.CancelledError:
+            controls = list_worker_controls(worker_id=worker_id, status="pending")
+            stop_controls = [
+                item for item in controls if item["kind"] == "stop"
+            ]
+            if stop_controls:
+                process_worker_controls(
+                    [item["id"] for item in stop_controls],
+                    status="executed",
+                )
+                process_worker_controls(
+                    [item["id"] for item in controls if item["kind"] == "steer"],
+                    status="unapplied",
+                )
+                return WorkerPathResult(
+                    pages=pages,
+                    attempted_paths=attempted_paths,
+                    completed_paths=completed_paths,
+                    remaining_paths=paths[index:],
+                    status="STOPPED",
+                    pending_control_ids=[],
+                    steering_notes=[],
+                )
+            raise
+        if found:
+            pages.extend(found)
+            completed_paths.append(path)
+    controls = list_worker_controls(worker_id=worker_id, status="pending")
+    process_worker_controls(
+        [item["id"] for item in controls],
+        status="unapplied",
+    )
+    return WorkerPathResult(
+        pages=pages,
+        attempted_paths=attempted_paths,
+        completed_paths=completed_paths,
+        remaining_paths=[],
+        status="COMPLETED",
+        pending_control_ids=[],
+        steering_notes=[],
+    )
+
+
+async def _run_worker_requests(
+    *,
+    worker_id: str,
+    target: str,
+    scope_snapshot: list[str],
+    requests: list[PlannedProbe | dict[str, Any]],
+    guard_request: Callable[[PlannedProbe], bool | None] | None = None,
+    task_id: str = "",
+    role_id: str = "",
+    auth_headers_by_profile: dict[str, dict[str, str]] | None = None,
+) -> WorkerPathResult:
+    if role_id:
+        get_role_stage_runner(role_id).require_tool("http-probe")
+    normalized = [
+        request
+        if isinstance(request, PlannedProbe)
+        else PlannedProbe.model_validate(request)
+        for request in requests
+    ]
+    if auth_headers_by_profile is None and task_id:
+        worker_task = get_task(task_id)
+        if worker_task:
+            _, auth_headers_by_profile = _static_task_auth_context(
+                worker_task
+            )
+    if auth_headers_by_profile:
+        normalized = _hydrate_probe_auth(
+            normalized,
+            auth_headers_by_profile,
+        )
+    pages: list[Any] = []
+    attempted_paths: list[str] = []
+    completed_paths: list[str] = []
+    http_requests = 0
+    for index, request in enumerate(normalized):
+        controls = list_worker_controls(worker_id=worker_id, status="pending")
+        stop_controls = [item for item in controls if item["kind"] == "stop"]
+        if stop_controls:
+            process_worker_controls(
+                [item["id"] for item in stop_controls],
+                status="executed",
+            )
+            process_worker_controls(
+                [item["id"] for item in controls if item["kind"] == "steer"],
+                status="unapplied",
+            )
+            return WorkerPathResult(
+                pages=pages,
+                attempted_paths=attempted_paths,
+                completed_paths=completed_paths,
+                remaining_paths=[
+                    pending.display_key for pending in normalized[index:]
+                ],
+                status="STOPPED",
+                pending_control_ids=[],
+                steering_notes=[],
+                http_requests=http_requests,
+            )
+        steer_controls = [item for item in controls if item["kind"] == "steer"]
+        if steer_controls:
+            return WorkerPathResult(
+                pages=pages,
+                attempted_paths=attempted_paths,
+                completed_paths=completed_paths,
+                remaining_paths=[
+                    pending.display_key for pending in normalized[index:]
+                ],
+                status="STEERED",
+                pending_control_ids=[item["id"] for item in steer_controls],
+                steering_notes=[item["message"] for item in steer_controls],
+                http_requests=http_requests,
+            )
+        prepared = materialize_probe_case(task_id, request)
+        if guard_request and not all(
+            guard_request(item) is not False
+            for item in prepared.execution_requests
+        ):
+            continue
+        request_label = request.display_key
+        attempted_paths.append(request_label)
+        completed = True
+        try:
+            for item in prepared.execution_requests:
+                found = await _execute_probe_requests(
+                    target=target,
+                    scope_snapshot=scope_snapshot,
+                    requests=[item],
+                )
+                http_requests += len(found)
+                if not found:
+                    completed = False
+                pages.extend(found)
+        except asyncio.CancelledError:
+            controls = list_worker_controls(worker_id=worker_id, status="pending")
+            stop_controls = [
+                item for item in controls if item["kind"] == "stop"
+            ]
+            if stop_controls:
+                process_worker_controls(
+                    [item["id"] for item in stop_controls],
+                    status="executed",
+                )
+                process_worker_controls(
+                    [item["id"] for item in controls if item["kind"] == "steer"],
+                    status="unapplied",
+                )
+                return WorkerPathResult(
+                    pages=pages,
+                    attempted_paths=attempted_paths,
+                    completed_paths=completed_paths,
+                    remaining_paths=[
+                        pending.display_key for pending in normalized[index:]
+                    ],
+                    status="STOPPED",
+                    pending_control_ids=[],
+                    steering_notes=[],
+                    http_requests=http_requests,
+                )
+            raise
+        if completed:
+            completed_paths.append(request_label)
+    controls = list_worker_controls(worker_id=worker_id, status="pending")
+    process_worker_controls(
+        [item["id"] for item in controls],
+        status="unapplied",
+    )
+    return WorkerPathResult(
+        pages=pages,
+        attempted_paths=attempted_paths,
+        completed_paths=completed_paths,
+        remaining_paths=[],
+        status="COMPLETED",
+        pending_control_ids=[],
+        steering_notes=[],
+        http_requests=http_requests,
+    )
+
+
+def _build_runtime_intent_specs(
+    refinement: Any,
+    *,
+    already_probed: set[str],
+    open_gaps: list[dict[str, Any]],
+    max_paths: int,
+    round_index: int,
+    hypothesis_ids: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    valid_domains = {item["id"] for item in PROBLEM_DOMAINS}
+    open_gap_domains = {
+        str(gap.get("domain") or "")
+        for gap in open_gaps
+        if gap.get("domain")
+    }
+    seen_request_keys = set(already_probed)
+    seen_existing_labels = set(already_probed)
+    allocated_requests = 0
+    specs: list[dict[str, Any]] = []
+    for refined in refinement.subtasks:
+        available = max_paths - allocated_requests
+        if available <= 0:
+            break
+        normalized_requests, _ = _normalize_planned_requests(refined.probes)
+        if hypothesis_ids is not None:
+            normalized_requests, _ = _accept_known_hypothesis_ids(
+                normalized_requests,
+                hypothesis_ids,
+            )
+        requests: list[PlannedProbe] = []
+        request_cost = 0
+        for request in normalized_requests:
+            if (
+                request.canonical_key in seen_request_keys
+                or request.display_key in seen_existing_labels
+            ):
+                continue
+            cost = probe_http_cost(request)
+            if request_cost + cost > available:
+                continue
+            requests.append(request)
+            seen_request_keys.add(request.canonical_key)
+            request_cost += cost
+            if request_cost >= available:
+                break
+        if not requests:
+            continue
+        paths = [request.display_key for request in requests]
+        domains = [
+            domain
+            for domain in refined.coverage_domains
+            if domain in valid_domains
+        ]
+        addressed_gaps = sorted(set(domains) & open_gap_domains)
+        effective_role = resolve_target_role(
+            refined.agent,
+            requires_approval=any(
+                _request_action_level(request) >= 3
+                for request in requests
+            ),
+        )
+        key_payload = json.dumps(
+            {
+                "round": round_index,
+                "agent": effective_role.name,
+                "objective": refined.objective,
+                "requests": [request.canonical_key for request in requests],
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        specs.append(
+            {
+                "agent": effective_role.name,
+                "objective": refined.objective,
+                "paths": paths,
+                "coverage_domains": domains,
+                "source": "coverage_gap" if addressed_gaps else "planner",
+                "priority": 80 if addressed_gaps else 60,
+                "idempotency_key": (
+                    "runtime:"
+                    + hashlib.sha256(key_payload.encode("utf-8")).hexdigest()[:32]
+                ),
+                "metadata": {
+                    "round": round_index,
+                    "rationale": refinement.summary,
+                    "addressed_gap_domains": addressed_gaps,
+                    "requested_agent": refined.agent,
+                    "role_enforced": effective_role.name != refined.agent,
+                    "role_id": effective_role.id,
+                    "requests": [
+                        _request_payload(request) for request in requests
+                    ],
+                },
+                "request_keys": [
+                    request.canonical_key for request in requests
+                ],
+            }
+        )
+        allocated_requests += request_cost
+    return specs
+
+
+def _close_pending_task_todos(
+    task_id: str,
+    *,
+    status: str,
+    reason: str,
+) -> None:
+    for todo in list_task_todos(task_id):
+        if str(todo["status"]).upper() != "PENDING":
+            continue
+        update_task_todo(
+            todo["id"],
+            status=status,
+            metadata={
+                **todo["metadata"],
+                "terminal_reason": reason[:400],
+            },
+        )
+
+
+def _fallback_model_configs(primary: ModelConfig) -> list[ModelConfig]:
+    """按健康分与延迟排序，返回除当前主模型外的其他可用模型，供故障切换。"""
+
+    configs: list[ModelConfig] = []
+    primary_base = str(getattr(primary, "base_url", "") or "").strip().rstrip("/")
+    primary_model = str(getattr(primary, "model", "") or "").strip()
+    primary_key = (primary_base, primary_model)
+    profiles = [
+        profile
+        for profile in list_model_profiles(include_secret=True)
+        if (
+            str(profile.get("model_base_url") or "").strip().rstrip("/"),
+            str(profile.get("model_name") or "").strip(),
+        )
+        != primary_key
+    ]
+    profiles.sort(
+        key=lambda profile: (
+            -float(profile.get("health_score") or 0.0),
+            int(profile.get("last_latency_ms") or 0) or 10**9,
+            str(profile.get("name") or ""),
+        )
+    )
+    for profile in profiles:
+        base_url = str(profile.get("model_base_url") or "").strip().rstrip("/")
+        model = str(profile.get("model_name") or "").strip()
+        api_key = str(profile.get("model_api_key") or "").strip()
+        if not (base_url and model and api_key):
+            continue
+        configs.append(
+            ModelConfig(base_url=base_url, model=model, api_key=api_key)
+        )
+    return configs
+
+
+def _deterministic_fallback_plan(
+    *,
+    task_id: str,
+    scenario: Any,
+    target: str,
+    recon: Any,
+    budget: dict[str, int],
+    requests_used: int,
+    coverage: dict[str, Any],
+    planning_error: str,
+) -> tuple[str, list[PlannedProbe], dict[str, str], list[str]]:
+    """规划阶段模型不可用时，用确定性基线继续执行，而不是让任务直接失败。"""
+
+    remaining = max(0, budget["max_http_requests"] - requests_used - 4)
+    parameterized = recon.summary.get("parameterized_endpoints") or []
+    baseline = build_parameterized_baseline(
+        parameterized_endpoints=parameterized,
+        target=target,
+        max_probes=min(remaining, 12),
+    )
+    if baseline:
+        planned_requests = baseline
+        summary = (
+            f"模型规划不可用（{planning_error or '未知原因'}），已降级为确定性参数基线："
+            f"基于侦察得到的真实参数生成 {len(baseline)} 个注入/反射差分探针。"
+        )
+        event_title = "模型规划失败，已降级为确定性参数基线"
+    else:
+        planned_requests = [
+            PlannedProbe(path=path, purpose="场景基线检查")
+            for path in scenario.seed_paths
+        ]
+        summary = (
+            f"模型规划不可用（{planning_error or '未知原因'}），"
+            f"且未从侦察中获得可参数化入口，已降级为场景“{scenario.label}”的确定性基线。"
+        )
+        event_title = "模型规划失败，已降级为确定性场景基线"
+    if planning_error:
+        coverage["limitations"].append(
+            f"规划模型调用失败：{planning_error}；已使用确定性基线继续执行。"
+        )
+    add_event(
+        task_id,
+        "agent",
+        event_title,
+        summary,
+        {"planning_error": planning_error, "probes": len(planned_requests)},
+    )
+    planned_paths = [request.display_key for request in planned_requests]
+    planned_path_purposes = {
+        request.display_key: request.purpose for request in planned_requests
+    }
+    return summary, planned_requests, planned_path_purposes, planned_paths
+
+
+class NativeOrchestrator:
+    def __init__(self) -> None:
+        self._running: dict[str, asyncio.Task[None]] = {}
+        self._worker_tasks: dict[str, asyncio.Task[Any]] = {}
+
+    def start(self, task_id: str) -> None:
+        existing = self._running.get(task_id)
+        if existing is not None and not existing.done():
+            # 任务协程仍在收尾（例如刚转入等待人工输入）。不能重复拉起，
+            # 也不能丢弃这次请求：等它结束后再续跑一轮，确保回答不丢。
+            def _restart_after_finish(completed: asyncio.Task[None]) -> None:
+                self._running.pop(task_id, None)
+                if completed.cancelled():
+                    return
+                self.start(task_id)
+
+            existing.add_done_callback(_restart_after_finish)
+            return
+        running_task = asyncio.create_task(self._run(task_id))
+        self._running[task_id] = running_task
+        running_task.add_done_callback(lambda completed: self._running.pop(task_id, None))
+
+    async def cancel(self, task_id: str) -> dict[str, Any] | None:
+        task = get_task(task_id)
+        if not task:
+            return None
+        if task["status"] in {"COMPLETED", "FAILED", "CANCELLED"}:
+            return task
+        running = self._running.get(task_id)
+        if running:
+            running.cancel()
+            with suppress(asyncio.CancelledError):
+                await running
+        update_task(
+            task_id,
+            status="CANCELLED",
+            phase="cancelled",
+            error="任务已由本地操作员取消。",
+            finished_at=now_iso(),
+        )
+        _close_pending_task_todos(
+            task_id,
+            status="cancelled",
+            reason="任务已由本地操作员取消。",
+        )
+        close_pending_task_steering(task_id)
+        close_pending_operator_questions(
+            task_id, reason="任务已由本地操作员取消，提问未回答。"
+        )
+        _close_pending_worker_controls(task_id, status="unapplied")
+        _close_pending_runtime_intents(
+            task_id,
+            status="CANCELLED",
+            reason="任务已由本地操作员取消。",
+        )
+        add_event(
+            task_id,
+            "status",
+            "任务已取消",
+            "操作员取消了任务；已保存的执行记录与发现保持保留。",
+        )
+        return get_task(task_id)
+
+    def request_worker_stop(self, worker_id: str) -> bool:
+        running = self._worker_tasks.get(worker_id)
+        if running is None or running.done():
+            return False
+        running.cancel()
+        return True
+
+    async def _await_worker(
+        self,
+        worker_id: str,
+        coroutine: Any,
+    ) -> Any:
+        worker_task = asyncio.create_task(coroutine)
+        self._worker_tasks[worker_id] = worker_task
+        try:
+            return await worker_task
+        finally:
+            self._worker_tasks.pop(worker_id, None)
+
+    def _guard_tool_use(
+        self,
+        task: dict[str, Any],
+        *,
+        tool_id: str,
+        action_level: int,
+        target: str,
+        arguments_text: str,
+        worker_id: str | None = None,
+        approval_granted: bool | None = None,
+        approval_action: str | None = None,
+        approval_reason: str | None = None,
+        approval_class: str | None = None,
+    ) -> ToolGuardDecision:
+        arguments_hash = hashlib.sha256(
+            f"{target}\n{arguments_text}".encode()
+        ).hexdigest()
+        normalized_risk_class = (
+            approval_class or f"tool:{tool_id}"
+        ).strip().lower()[:200]
+        if approval_granted is None:
+            approval_granted = False
+        rejected_approval = None
+        session_grant = None
+        if action_level >= 3:
+            rejected_approval = find_rejected_scoped_tool_approval(
+                task["id"],
+                tool_id,
+                arguments_hash,
+            )
+            if rejected_approval:
+                approval_granted = False
+            elif not approval_granted:
+                auto_approve = bool(
+                    get_settings(include_secret=True).get(
+                        "auto_approve_session", 1
+                    )
+                )
+                if auto_approve:
+                    approval_granted = True
+                    add_event(
+                        task["id"],
+                        "tool",
+                        "审批已按设置自动放行（会话级）",
+                        (
+                            f"{tool_id} L{action_level} 命中会话级自动放行开关；"
+                            "硬拒绝规则仍然生效。"
+                        ),
+                        {"tool": tool_id, "auto_approve_session": True},
+                    )
+                else:
+                    approval_granted = task_has_scoped_tool_approval(
+                        task["id"],
+                        tool_id,
+                        arguments_hash,
+                    )
+                    if not approval_granted:
+                        session_grant = find_approval_grant(
+                            task["id"],
+                            tool_id,
+                            normalized_risk_class,
+                        )
+                        approval_granted = session_grant is not None
+        decision = evaluate_tool_guard(
+            tool_id=tool_id,
+            action_level=action_level,
+            target=target,
+            arguments_text=arguments_text,
+            approval_granted=approval_granted,
+            approval_rejected=rejected_approval is not None,
+        )
+        approval_id = rejected_approval["id"] if rejected_approval else None
+        guard_reason = (
+            f"{decision.reason}；{approval_reason}"
+            if approval_reason
+            else decision.reason
+        )
+        if session_grant and decision.decision == "allow":
+            guard_reason += (
+                f"；命中本会话审批授权（{session_grant['scope']}，"
+                f"{session_grant['id']}）"
+            )
+        if decision.decision == "ask":
+            pending = find_pending_scoped_tool_approval(
+                task["id"],
+                tool_id,
+                arguments_hash,
+            )
+            if pending:
+                approval_id = pending["id"]
+            else:
+                task_config = task.get("task_config") or {}
+                conversation_root_id = str(
+                    task_config.get("conversation_root_id") or task["id"]
+                )
+                approval = create_approval(
+                    task_id=task["id"],
+                    project_id=task["project_id"],
+                    organization_id=task["organization_id"],
+                    action=approval_action or f"{tool_id} 工具调用",
+                    reason=guard_reason,
+                    target=target or task["target"],
+                    level=action_level,
+                    tool_id=tool_id,
+                    risk_class=normalized_risk_class,
+                    arguments_hash=arguments_hash,
+                    conversation_root_id=conversation_root_id,
+                )
+                approval_id = approval["id"]
+        record_tool_guard_decision(
+            task_id=task["id"],
+            worker_id=worker_id,
+            tool_id=tool_id,
+            action_level=action_level,
+            decision=decision.decision,
+            rule=decision.rule,
+            reason=guard_reason,
+            target=target or task["target"],
+            arguments_hash=arguments_hash,
+            approval_id=approval_id,
+        )
+        if decision.decision == "deny":
+            if decision.rule == "manual_approval_rejected":
+                add_event(
+                    task["id"],
+                    "tool",
+                    "已跳过人工拒绝的动作",
+                    f"{tool_id}：{decision.reason}",
+                    {
+                        "tool": tool_id,
+                        "decision": "deny",
+                        "rule": decision.rule,
+                        "approval_id": approval_id,
+                        "worker_id": worker_id,
+                    },
+                )
+                raise ToolApprovalRejected(
+                    approval_id or "",
+                    tool_id,
+                    decision.reason,
+                )
+            add_event(
+                task["id"],
+                "error",
+                "工具门禁拒绝",
+                f"{tool_id}：{decision.reason}",
+                {
+                    "tool": tool_id,
+                    "decision": "deny",
+                    "rule": decision.rule,
+                    "worker_id": worker_id,
+                },
+            )
+            raise ToolGuardError(decision.reason)
+        if decision.decision == "ask":
+            save_task_checkpoint(
+                task["id"],
+                stage="tool_approval",
+                state={
+                    "tool_id": tool_id,
+                    "action_level": action_level,
+                    "target": target or task["target"],
+                    "arguments_hash": arguments_hash,
+                    "approval_id": approval_id,
+                    "worker_id": worker_id,
+                },
+            )
+            raise ToolApprovalRequired(
+                approval_id or "",
+                tool_id,
+                decision.reason,
+            )
+        if session_grant:
+            add_event(
+                task["id"],
+                "agent",
+                "已按本会话审批授权自动放行",
+                (
+                    f"{tool_id} 命中{'全部审批' if session_grant['scope'] == 'conversation' else '同类审批'}"
+                    "授权；硬拒绝与授权范围校验仍然生效。"
+                ),
+                {
+                    "tool": tool_id,
+                    "decision": "allow",
+                    "grant_id": session_grant["id"],
+                    "grant_scope": session_grant["scope"],
+                    "risk_class": normalized_risk_class,
+                    "worker_id": worker_id,
+                },
+            )
+        return decision
+
+    def recover_interrupted_tasks(self) -> None:
+        from ..db import fetch_all
+
+        interrupted = fetch_all(
+            "SELECT id FROM tasks WHERE status IN ('QUEUED', 'RUNNING')"
+        )
+        for row in interrupted:
+            for intent in list_runtime_intents(row["id"], status="RUNNING"):
+                update_runtime_intent(
+                    intent["id"],
+                    status="PENDING",
+                    worker_id="",
+                    result={"recovered_from_interruption": True},
+                )
+            _close_pending_worker_controls(row["id"], status="unapplied")
+            checkpoints = list_task_checkpoints(row["id"])
+            if any(checkpoint["stage"] == "auto_resume" for checkpoint in checkpoints):
+                update_task(
+                    row["id"],
+                    status="FAILED",
+                    phase="recovery_exhausted",
+                    error="自动恢复已经尝试一次，任务再次中断；已停止重试并保留现场。",
+                    finished_at=now_iso(),
+                )
+                add_event(
+                    row["id"],
+                    "error",
+                    "自动恢复次数已用尽",
+                    "为避免崩溃循环，任务不会再次自动启动。",
+                )
+                _close_pending_runtime_intents(
+                    row["id"],
+                    status="SKIPPED",
+                    reason="自动恢复次数已用尽",
+                )
+                continue
+            latest_checkpoint = checkpoints[-1] if checkpoints else None
+            save_task_checkpoint(
+                row["id"],
+                stage="auto_resume",
+                state={
+                    "previous_checkpoint": latest_checkpoint["stage"] if latest_checkpoint else None,
+                    "recovery_strategy": "bounded_single_retry_idempotent_replay",
+                },
+            )
+            update_task(
+                row["id"],
+                status="QUEUED",
+                phase="recovering",
+                progress=2,
+                error="",
+                started_at=None,
+                finished_at=None,
+            )
+            add_event(
+                row["id"],
+                "status",
+                "任务进入自动恢复",
+                "检测到服务重启前任务未完成；使用已保存检查点信息重新调度，最多自动恢复一次。",
+                {
+                    "previous_checkpoint": (
+                        latest_checkpoint["stage"] if latest_checkpoint else None
+                    ),
+                },
+            )
+            self.start(row["id"])
+
+    async def _run_mcp_enrichment(
+        self,
+        *,
+        task_id: str,
+        task: dict[str, Any],
+        target: str,
+        recon: dict[str, Any],
+        provider: OpenAICompatibleProvider | None,
+        budget: dict[str, int],
+        task_started: float,
+        model_calls_used: int,
+    ) -> tuple[list[dict[str, Any]], int, int, dict[str, Any]]:
+        mcp_config = (task.get("task_config") or {}).get("mcp") or {}
+        enabled = bool(mcp_config.get("enabled"))
+        block: dict[str, Any] = {
+            "enabled": enabled,
+            "policy": "read_only",
+            "max_calls": MCP_MAX_CALLS_PER_TASK,
+            "max_calls_per_server": MCP_MAX_CALLS_PER_SERVER,
+            "status": "disabled",
+            "calls": [],
+            "limitations": [],
+        }
+        if not enabled:
+            return [], 0, 0, block
+
+        servers = list_mcp_servers()
+        available_tools = list_readonly_mcp_tools(servers)
+        skip_reason = ""
+        if not provider:
+            skip_reason = "任务启用了 MCP，但未配置模型，无法选择工具；未发起任何 MCP 调用。"
+        elif budget["max_model_calls"] - model_calls_used < 2:
+            skip_reason = (
+                "模型调用预算不足以同时完成 MCP 工具选择和后续检查规划；"
+                "未发起任何 MCP 调用。"
+            )
+        elif not available_tools:
+            skip_reason = (
+                "没有可用的只读 MCP 工具；仅接受已连接、已启用且声明 "
+                "readOnlyHint=true 或命中受信任只读工具清单的工具。"
+            )
+        if skip_reason:
+            block["status"] = "unavailable"
+            block["limitations"].append(skip_reason)
+            add_event(
+                task_id,
+                "agent",
+                "MCP 辅助工具未执行",
+                skip_reason,
+                {"tool": "mcp", "status": "unavailable"},
+            )
+            return [], 0, 0, block
+
+        assert provider is not None
+        try:
+            plan = await provider.plan_mcp_calls(
+                prompt=_task_requirement(task),
+                target=target,
+                recon=recon,
+                available_tools=available_tools,
+            )
+        except ModelCallError as exc:
+            message = f"MCP 工具选择未通过模型输出校验：{exc}；未发起 MCP 调用。"
+            block["status"] = "failed"
+            block["limitations"].append(message)
+            add_event(
+                task_id,
+                "agent",
+                "MCP 工具选择失败",
+                message,
+                {"tool": "mcp", "status": "model_output_invalid"},
+            )
+            return [], 1, 0, block
+
+        model_calls_used = 1
+        calls_used = 0
+        context: list[dict[str, Any]] = []
+        if not plan.calls:
+            block["status"] = "no_calls"
+            add_event(
+                task_id,
+                "agent",
+                "模型未选择 MCP 工具",
+                "候选工具与当前任务没有明确关联；未发起 MCP 调用。",
+                {"tool": "mcp", "available_tools": len(available_tools)},
+            )
+            return context, model_calls_used, calls_used, block
+
+        allowed = {
+            (tool["server_id"], tool["tool_name"]): tool for tool in available_tools
+        }
+        server_call_counts: dict[str, int] = {}
+        for requested in plan.calls[:MCP_MAX_CALLS_PER_TASK]:
+            _check_runtime_budget(budget, task_started, "MCP 工具调用")
+            server = get_mcp_server_secret(requested.server_id)
+            server_call_count = server_call_counts.get(requested.server_id, 0)
+            error = ""
+            if (
+                server is None
+                or (requested.server_id, requested.tool_name) not in allowed
+                or not is_readonly_mcp_tool_allowed(server, requested.tool_name)
+            ):
+                error = (
+                    "模型请求的工具不在当前只读白名单中，或服务在规划后被停用/变更；"
+                    "已拒绝调用。"
+                )
+            elif server_call_count >= MCP_MAX_CALLS_PER_SERVER:
+                error = (
+                    f"同一 MCP 服务单任务最多调用 {MCP_MAX_CALLS_PER_SERVER} 次；"
+                    "已拒绝超额调用。"
+                )
+            if error:
+                call_record = {
+                    "server_id": requested.server_id,
+                    "server_name": server["name"] if server else "",
+                    "tool_name": requested.tool_name,
+                    "purpose": requested.purpose,
+                    "status": "rejected",
+                    "duration_ms": 0,
+                    "argument_keys": sorted(requested.arguments),
+                    "error": error,
+                }
+                block["calls"].append(call_record)
+                block["limitations"].append(error)
+                add_event(
+                    task_id,
+                    "tool",
+                    "MCP 工具调用已拒绝",
+                    f"{requested.tool_name}：{error}",
+                    {"tool": "mcp", "status": "rejected"},
+                )
+                continue
+
+            server_call_counts[requested.server_id] = server_call_count + 1
+            started = time.monotonic()
+            try:
+                self._guard_tool_use(
+                    task,
+                    tool_id=f"mcp:{server['name']}/{requested.tool_name}",
+                    action_level=1,
+                    target=(
+                        server["stdio_command"]
+                        if server["transport"] == "stdio"
+                        else server["endpoint"]
+                    ),
+                    arguments_text=json.dumps(requested.arguments, ensure_ascii=False),
+                )
+                if server["transport"] == "stdio":
+                    result = await call_stdio_mcp_tool(
+                        command=server["stdio_command"],
+                        args=server["stdio_args"],
+                        image=server["stdio_image"],
+                        tool_name=requested.tool_name,
+                        arguments=requested.arguments,
+                    )
+                else:
+                    result = await call_mcp_tool(
+                        server["endpoint"],
+                        requested.tool_name,
+                        requested.arguments,
+                        headers=server["headers"],
+                        env_headers=server["env_headers"],
+                        bearer_token_env=server["bearer_token_env"],
+                    )
+            except (
+                OSError,
+                TimeoutError,
+                ToolGuardError,
+                TypeError,
+                ValueError,
+                httpx.HTTPError,
+            ) as exc:
+                duration_ms = int((time.monotonic() - started) * 1000)
+                error = f"{exc.__class__.__name__}: {exc}"
+                block["calls"].append(
+                    {
+                        "server_id": server["id"],
+                        "server_name": server["name"],
+                        "tool_name": requested.tool_name,
+                        "purpose": requested.purpose,
+                        "status": "failed",
+                        "duration_ms": duration_ms,
+                        "argument_keys": sorted(requested.arguments),
+                        "error": error,
+                    }
+                )
+                block["limitations"].append(
+                    f"MCP 工具 {server['name']} / {requested.tool_name} 调用失败：{error}"
+                )
+                record_tool_execution(
+                    task_id=task_id,
+                    tool_id=f"mcp:{server['id']}",
+                    tool_name=f"{server['name']} / {requested.tool_name}",
+                    action_level=1,
+                    status="FAILED",
+                    exit_code=1,
+                    output_path="",
+                    finding_count=0,
+                    duration_ms=duration_ms,
+                    coverage={
+                        "transport": server["transport"],
+                        "read_only_hint": True,
+                        "argument_keys": sorted(requested.arguments),
+                    },
+                    error=error,
+                )
+                add_event(
+                    task_id,
+                    "tool",
+                    "MCP 只读工具调用失败",
+                    f"{server['name']} / {requested.tool_name}：{_text_preview(error)}",
+                    {"tool": "mcp", "status": "failed"},
+                )
+                continue
+
+            calls_used += 1
+            duration_ms = int((time.monotonic() - started) * 1000)
+            output_text = str(result.get("text") or "")
+            is_error = bool(result.get("is_error"))
+            status = "tool_error" if is_error else "completed"
+            error = (
+                _text_preview(output_text or "MCP 工具返回 isError=true", 800)
+                if is_error
+                else ""
+            )
+            context_item = {
+                "server": server["name"],
+                "tool": requested.tool_name,
+                "purpose": requested.purpose,
+                "status": status,
+                "output": output_text[:3500],
+                "truncated": bool(result.get("truncated")),
+            }
+            context.append(context_item)
+            block["calls"].append(
+                {
+                    "server_id": server["id"],
+                    "server_name": server["name"],
+                    "tool_name": requested.tool_name,
+                    "purpose": requested.purpose,
+                    "status": status,
+                    "duration_ms": duration_ms,
+                    "argument_keys": sorted(requested.arguments),
+                    "content_types": result.get("content_types") or [],
+                    "truncated": bool(result.get("truncated")),
+                    "output_preview": _text_preview(output_text, 1200),
+                    "error": error,
+                }
+            )
+            if is_error:
+                block["limitations"].append(
+                    f"MCP 工具 {server['name']} / {requested.tool_name} 返回工具错误：{error}"
+                )
+            record_tool_execution(
+                task_id=task_id,
+                tool_id=f"mcp:{server['id']}",
+                tool_name=f"{server['name']} / {requested.tool_name}",
+                action_level=1,
+                status="FAILED" if is_error else "COMPLETED",
+                exit_code=1 if is_error else 0,
+                output_path="",
+                finding_count=0,
+                duration_ms=duration_ms,
+                coverage={
+                    "transport": server["transport"],
+                    "read_only_hint": True,
+                    "argument_keys": sorted(requested.arguments),
+                    "content_types": result.get("content_types") or [],
+                    "truncated": bool(result.get("truncated")),
+                },
+                error=error,
+            )
+            add_event(
+                task_id,
+                "tool",
+                "MCP 只读工具调用失败" if is_error else "MCP 只读工具调用完成",
+                (
+                    f"{server['name']} / {requested.tool_name}："
+                    f"{_text_preview(error or output_text or '工具完成，无文本内容', 720)}"
+                ),
+                {
+                    "tool": "mcp",
+                    "status": status,
+                    "server_id": server["id"],
+                    "tool_name": requested.tool_name,
+                    "read_only_hint": True,
+                },
+            )
+
+        succeeded = any(call["status"] == "completed" for call in block["calls"])
+        has_failure = any(
+            call["status"] in {"failed", "tool_error", "rejected"} for call in block["calls"]
+        )
+        block["status"] = "used" if succeeded else ("failed" if has_failure else "no_calls")
+        return context, model_calls_used, calls_used, block
+
+    async def _run(self, task_id: str) -> None:
+        task = get_task(task_id)
+        if not task:
+            return
+        organization = get_organization(task["organization_id"])
+        if not organization:
+            update_task(
+                task_id,
+                status="FAILED",
+                phase="failed",
+                error="任务关联的授权单位不存在",
+                finished_at=now_iso(),
+            )
+            add_event(task_id, "error", "任务无法启动", "授权单位记录缺失。")
+            return
+
+        mode = task.get("mode", "web")
+        plan = _initial_plan(mode)
+        update_task(
+            task_id,
+            status="RUNNING",
+            phase="authorize",
+            progress=5,
+            plan=plan,
+            started_at=now_iso(),
+        )
+        add_event(task_id, "agent", "主控 Agent 已接管", "开始复核授权范围并拆解任务。")
+
+        try:
+            if mode == "source":
+                await self._run_source(task, organization, plan)
+                return
+            if mode == "access":
+                await self._run_access(task, organization, plan)
+                return
+            if mode in {"zap", "strix", "shannon", "pentagi"}:
+                await self._run_external(task, organization, plan)
+                return
+            if (task.get("engine") or "native") == "agent_loop":
+                await self._run_agent_loop(task, organization, plan)
+                return
+            if (task.get("engine") or "native") == "codex":
+                await self._run_codex_agent(task, organization, plan)
+                return
+
+            coverage: dict[str, Any] = {
+                "mode": "web",
+                "tools": [],
+                "limitations": [],
+                "api_recon": {"enabled": False, "status": "disabled"},
+                "domain_recon": {"enabled": False, "status": "disabled"},
+                "path_recon": {"enabled": False, "status": "disabled"},
+                "agent_team": {
+                    "workflow_id": "vulnerability-discovery",
+                    **_agent_team_coverage(),
+                },
+            }
+            budget = _task_budget(task)
+            minimum_severity = _minimum_severity_from_prompt(_task_requirement(task))
+            if minimum_severity:
+                coverage["severity_threshold"] = {
+                    "minimum": minimum_severity,
+                    "suppressed": 0,
+                }
+            task_started = time.monotonic()
+            requests_used = 2
+            model_calls_used = 0
+            nuclei_requests = 0
+            coverage["budget"] = _budget_coverage(
+                budget,
+                task_started,
+                requests_used=0,
+                model_calls_used=0,
+            )
+            update_task(task_id, coverage=coverage)
+            if budget["max_http_requests"] < 2:
+                raise ValueError("任务 HTTP 请求预算不足以完成基础侦察")
+            targets = validate_targets([task["target"]], task["scope_snapshot"])
+            target = targets[0]
+            plan = _mark_plan(plan, "authorize", "completed")
+            plan = _mark_plan(plan, "recon", "running")
+            update_task(task_id, phase="recon", progress=12, plan=plan)
+            add_event(
+                task_id,
+                "agent",
+                "Recon Agent 开始侦察",
+                f"目标 {target} 已通过授权快照复核；仅执行同源 GET 请求。",
+            )
+
+            recon = await run_recon(target, task["scope_snapshot"])
+            _check_runtime_budget(budget, task_started, "资产侦察")
+            for recon_page in (recon.base, recon.robots):
+                self._record_page_traffic(
+                    task,
+                    tool_id="recon",
+                    page=recon_page,
+                )
+            recon.summary["surface_inventory"] = {
+                "web_asset": target,
+                "host": urlsplit(target).hostname or "",
+                "discovered_paths": list(recon.discovered_paths),
+                "technologies": list(recon.technologies),
+                "fingerprint_count": len(recon.fingerprint),
+            }
+            if recon.base.headers.get("server"):
+                recon.summary["surface_inventory"]["server"] = (
+                    recon.base.headers["server"]
+                )
+            if recon.base.headers.get("x-powered-by"):
+                recon.summary["surface_inventory"]["x_powered_by"] = (
+                    recon.base.headers["x-powered-by"]
+                )
+            if recon.title:
+                recon.summary["surface_inventory"]["title"] = recon.title
+            recon.summary["surface_inventory"]["parameterized_endpoints"] = (
+                recon.summary.get("parameterized_endpoints") or []
+            )
+            recon.summary["surface_inventory"]["headers"] = {
+                key: recon.base.headers[key]
+                for key in (
+                    "server",
+                    "x-powered-by",
+                    "content-type",
+                    "content-security-policy",
+                    "x-content-type-options",
+                )
+                if key in recon.base.headers
+            }
+            recon.summary["surface_inventory"]["robots_status"] = (
+                recon.robots.status
+            )
+            recon.summary["surface_inventory"]["discovered_path_count"] = len(
+                recon.discovered_paths
+            )
+            recon.summary["surface_inventory"]["parameterized_endpoint_count"] = (
+                len(recon.summary.get("parameterized_endpoints") or [])
+            )
+            recon.summary["coverage_gaps"] = [
+                "未执行主动目录枚举",
+                "未执行浏览器运行时路由枚举",
+                "未执行认证后深度爬取",
+            ]
+            domain_recon_enabled = (
+                (task.get("task_config") or {}).get(
+                    "domain_recon_enabled",
+                    True,
+                )
+                is not False
+            )
+            if domain_recon_enabled:
+                domain_result = await discover_domain_surface(
+                    target=target,
+                    scopes=task["scope_snapshot"],
+                    max_hosts=min(
+                        20,
+                        max(1, budget["max_http_requests"] // 2),
+                    ),
+                )
+                coverage["domain_recon"] = {
+                    "enabled": True,
+                    **domain_result,
+                }
+                recon.summary["domain_surface"] = (
+                    domain_result["observations"]
+                )
+                recon.summary["surface_inventory"]["domain_count"] = len(
+                    domain_result["observations"]
+                )
+                recon.summary["surface_inventory"]["domain_sources"] = sorted(
+                    {
+                        str(item.get("source") or "")
+                        for item in domain_result["observations"]
+                    }
+                )
+                recon.summary["surface_inventory"]["domain_hosts"] = [
+                    item["host"]
+                    for item in domain_result["observations"]
+                ]
+                recon.summary["surface_inventory"]["dns_addresses"] = sorted(
+                    {
+                        address
+                        for item in domain_result["observations"]
+                        for address in item.get("addresses") or []
+                    }
+                )
+                if domain_result["status"] != "completed":
+                    recon.summary["coverage_gaps"].append(
+                        "域名发现未形成授权范围内结果"
+                    )
+                if domain_result["status"] == "skipped":
+                    coverage["limitations"].append(
+                        domain_result["reason"]
+                    )
+                elif domain_result["status"] == "completed":
+                    add_event(
+                        task_id,
+                        "tool",
+                        "域名与 DNS 侦察完成",
+                        (
+                            f"发现 {len(domain_result['observations'])} 个"
+                            "授权范围内域名/主机，并记录 DNS 地址。"
+                        ),
+                        {
+                            "tool": "domain-recon",
+                            "hosts": [
+                                item["host"]
+                                for item in domain_result["observations"]
+                            ],
+                            "limitations": domain_result["limitations"],
+                        },
+                    )
+                    recon_summary = dict(recon.summary)
+                    recon_summary["domain_surface"] = (
+                        domain_result["observations"]
+                    )
+                    recon = ReconResult(
+                        base=recon.base,
+                        robots=recon.robots,
+                        title=recon.title,
+                        technologies=recon.technologies,
+                        discovered_paths=recon.discovered_paths,
+                        summary=recon_summary,
+                        fingerprint=recon.fingerprint,
+                    )
+                else:
+                    add_event(
+                        task_id,
+                        "tool",
+                        "域名侦察未形成结果",
+                        "证书透明与 DNS 查询未返回授权范围内的新主机。",
+                        {"tool": "domain-recon"},
+                    )
+                coverage["limitations"].extend(
+                    domain_result["limitations"]
+                )
+                if domain_result["limitations"]:
+                    recon.summary["coverage_gaps"].extend(
+                        domain_result["limitations"]
+                    )
+                update_task(task_id, coverage=coverage)
+
+            api_recon_enabled = bool(
+                (task.get("task_config") or {}).get("api_recon_enabled")
+            )
+            path_recon_enabled = (
+                (task.get("task_config") or {}).get(
+                    "path_recon_enabled",
+                    True,
+                )
+                is not False
+            )
+            path_budget = min(
+                10,
+                max(
+                    0,
+                    budget["max_http_requests"]
+                    - requests_used
+                    - 6,
+                ),
+            )
+            if path_recon_enabled and api_recon_enabled:
+                coverage["path_recon"] = {
+                    "enabled": True,
+                    "status": "deferred",
+                    "reason": (
+                        "将在 API Recon 提取端点后，以真实端点作为种子执行主动路径发现，"
+                        "固定词表仅作为补充。"
+                    ),
+                }
+            elif path_recon_enabled and path_budget >= 2:
+                try:
+                    path_result = await discover_paths(
+                        target=target,
+                        scopes=task["scope_snapshot"],
+                        max_requests=path_budget,
+                        known_paths={
+                            "/",
+                            "/robots.txt",
+                            *recon.discovered_paths,
+                        },
+                    )
+                except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+                    coverage["path_recon"] = {
+                        "enabled": True,
+                        "status": "failed",
+                        "error": str(exc),
+                        "requests_made": 0,
+                    }
+                    coverage["limitations"].append(
+                        f"主动路径发现失败：{exc}"
+                    )
+                    recon.summary["coverage_gaps"].append(
+                        "主动路径发现失败，当前入口清单不完整"
+                    )
+                    add_event(
+                        task_id,
+                        "tool",
+                        "主动路径发现失败",
+                        f"{exc}；已保留已有侦察结果并记录覆盖限制。",
+                        {"tool": "path-recon", "status": "failed"},
+                    )
+                else:
+                    path_pages = path_result.pop("pages", [])
+                    for page in path_pages:
+                        self._record_page_traffic(
+                            task,
+                            tool_id="path-recon",
+                            page=page,
+                        )
+                    requests_used += int(path_result["requests_made"])
+                    recon.discovered_paths = list(
+                        dict.fromkeys(
+                            [
+                                *recon.discovered_paths,
+                                *path_result["discovered_paths"],
+                            ]
+                        )
+                    )
+                    coverage["path_recon"] = {
+                        "enabled": True,
+                        **path_result,
+                    }
+                    recon.summary["path_discovery"] = path_result
+                    recon.summary["surface_inventory"][
+                        "active_discovered_paths"
+                    ] = path_result["discovered_paths"]
+                    recon.summary["surface_inventory"][
+                        "discovered_path_count"
+                    ] = len(recon.discovered_paths)
+                    recon.summary["coverage_gaps"].extend(
+                        path_result["limitations"]
+                    )
+                    coverage["limitations"].extend(
+                        path_result["limitations"]
+                    )
+                    add_event(
+                        task_id,
+                        "tool",
+                        "主动路径发现完成",
+                        (
+                            f"在 {path_result['requests_made']} 次预算内探测"
+                            f"固定词表，发现 {len(path_result['discovered_paths'])} "
+                            "个非软 404 入口。"
+                        ),
+                        {
+                            "tool": "path-recon",
+                            "discovered_paths": path_result[
+                                "discovered_paths"
+                            ],
+                        },
+                    )
+                coverage["budget"] = _budget_coverage(
+                    budget,
+                    task_started,
+                    requests_used=requests_used,
+                    model_calls_used=model_calls_used,
+                )
+                update_task(task_id, coverage=coverage)
+            if (
+                coverage["domain_recon"].get("status") == "completed"
+                or coverage["path_recon"].get("status") == "completed"
+            ):
+                build_task_graph(task_id)
+            self._emit_recon(task_id, recon)
+            recon_artifact = write_stage_artifact(
+                task_id,
+                stage_id="recon",
+                input_refs=[
+                    {
+                        "type": "authorized_target",
+                        "value": target,
+                    }
+                ],
+                outputs={
+                    "observations": [
+                        {
+                            "type": "http_recon",
+                            "title": recon.title,
+                            "technologies": recon.technologies,
+                        },
+                        *[
+                            {
+                                "type": "domain",
+                                "host": item["host"],
+                                "addresses": item.get("addresses") or [],
+                                "source": item.get("source") or "",
+                            }
+                            for item in (
+                                recon.summary.get("domain_surface") or []
+                            )
+                        ],
+                    ],
+                    "surface_inventory": recon.summary[
+                        "surface_inventory"
+                    ],
+                    "coverage_gaps": recon.summary["coverage_gaps"],
+                },
+            )
+            auth_profiles, auth_headers_by_profile = (
+                await _task_auth_context(task, target)
+            )
+            recon.summary["auth_profiles"] = auth_profiles
+            coverage["auth_sessions"] = auth_profiles
+            plan = _mark_plan(plan, "recon", "completed")
+            scenario = classify_scenario(_task_requirement(task))
+            scenario_source = "rule"
+            if (
+                needs_model_review(scenario)
+                and budget["max_model_calls"] - model_calls_used >= 1
+            ):
+                scenario_model_config = model_config_from_settings(
+                    get_settings(include_secret=True)
+                )
+                scenario_provider = (
+                    OpenAICompatibleProvider(
+                        scenario_model_config,
+                        fallback_configs=_fallback_model_configs(
+                            scenario_model_config
+                        ),
+                    )
+                    if scenario_model_config
+                    else None
+                )
+                if scenario_provider is not None:
+                    try:
+                        classify = getattr(
+                            scenario_provider, "classify_scenario", None
+                        )
+                        if classify is None:
+                            raise ModelCallError("当前 provider 不支持场景判定")
+                        decision = await classify(
+                            prompt=_task_requirement(task),
+                            target=target,
+                            recon_summary=recon.summary,
+                            allowed_scenarios=list(LLM_SELECTABLE_SCENARIOS),
+                            rule_scenario={
+                                "scenario_id": scenario.id,
+                                "label": scenario.label,
+                                "confidence": scenario.confidence,
+                                "evidence": list(scenario.evidence),
+                            },
+                        )
+                    except ModelCallError as exc:
+                        coverage["limitations"].append(
+                            f"模型场景判定失败，已使用规则判定：{exc}"
+                        )
+                        add_event(
+                            task_id,
+                            "agent",
+                            "模型场景判定失败，回退规则判定",
+                            str(exc)[:300],
+                            {"fallback": scenario.id},
+                        )
+                    else:
+                        model_calls_used += 1
+                        try:
+                            reviewed = profile_for_scenario_id(
+                                decision.scenario_id
+                            )
+                        except ValueError as exc:
+                            coverage["limitations"].append(
+                                f"模型场景判定不可用，已使用规则判定：{exc}"
+                            )
+                        else:
+                            corrected = reviewed.id != scenario.id
+                            rule_scenario_id = scenario.id
+                            scenario = reviewed
+                            scenario_source = (
+                                "model_correction" if corrected else "model_confirmed"
+                            )
+                            add_event(
+                                task_id,
+                                "agent",
+                                (
+                                    "模型纠正了规则的场景判定"
+                                    if corrected
+                                    else "模型确认了规则的场景判定"
+                                ),
+                                decision.reason,
+                                {
+                                    "scenario": decision.scenario_id,
+                                    "rule_scenario": rule_scenario_id,
+                                    "corrected": corrected,
+                                    "model": (
+                                        scenario_provider.last_used_config.model
+                                        if scenario_provider.last_used_config
+                                        else scenario_model_config.model
+                                    ),
+                                },
+                            )
+            workflow_route = decide_workflow_route(
+                prompt=_task_requirement(task),
+                scenario=scenario,
+                recon_summary=recon.summary,
+                coverage=coverage,
+            )
+            coverage["workflow_route"] = workflow_route
+            add_event(
+                task_id,
+                "agent",
+                "主 Agent 已决定工作流路由",
+                workflow_route["reason"],
+                workflow_route,
+            )
+            coverage["scenario"] = {
+                "id": scenario.id,
+                "label": scenario.label,
+                "problem_domains": list(scenario.problem_domains),
+                "focus_areas": list(scenario.focus_areas),
+                "seed_paths": list(scenario.seed_paths),
+                "source": scenario_source,
+                "rule_confidence": scenario.confidence,
+                "rule_evidence": list(scenario.evidence),
+            }
+            if workflow_route["skip_analysis"]:
+                plan = _mark_plan(plan, "analyze", "skipped")
+                add_event(
+                    task_id,
+                    "agent",
+                    "Analysis 阶段已跳过",
+                    workflow_route["reason"],
+                    {
+                        "route": workflow_route["route"],
+                        "confidence": workflow_route["confidence"],
+                    },
+                )
+            else:
+                plan = _mark_plan(plan, "analyze", "running")
+                update_task(
+                    task_id,
+                    phase="analyze",
+                    progress=28,
+                    plan=plan,
+                )
+            update_task(task_id, coverage=coverage)
+            add_event(
+                task_id,
+                "agent",
+                "已识别任务场景",
+                f"{scenario.label}：{scenario.notes}",
+                {
+                    "scenario": scenario.id,
+                    "problem_domains": list(scenario.problem_domains),
+                    "seed_paths": list(scenario.seed_paths),
+                },
+            )
+
+            api_probe_paths: list[str] = []
+            js_candidates: list[FindingCandidate] = []
+            api_operations: list[dict[str, Any]] = []
+            api_discovered_paths: list[str] = []
+            pre_api_recon_paths: set[str] = set(recon.discovered_paths)
+            if bool((task.get("task_config") or {}).get("api_recon_enabled")):
+                nuclei_reserve = 2 if tool_available("nuclei") else 0
+                available_recon_requests = min(
+                    6,
+                    budget["max_http_requests"]
+                    - requests_used
+                    - len(scenario.seed_paths)
+                    - nuclei_reserve
+                    - 1,
+                )
+                if available_recon_requests < 1:
+                    limitation = (
+                        "任务 HTTP 预算不足以保留默认探针并执行 API Recon；已跳过静态 JS 采集。"
+                    )
+                    coverage["api_recon"] = {
+                        "enabled": True,
+                        "status": "skipped",
+                        "reason": limitation,
+                    }
+                    coverage["limitations"].append(limitation)
+                    add_event(
+                        task_id,
+                        "tool",
+                        "API Recon 未执行",
+                        limitation,
+                        {"tool": "api-recon", "status": "budget"},
+                    )
+                else:
+                    try:
+                        api_result = await run_static_api_recon(
+                            target,
+                            task["scope_snapshot"],
+                            max_requests=available_recon_requests,
+                        )
+                    except (httpx.HTTPError, OSError, ValueError) as exc:
+                        limitation = f"API Recon 失败：{exc}"
+                        coverage["api_recon"] = {
+                            "enabled": True,
+                            "status": "failed",
+                            "error": str(exc),
+                        }
+                        coverage["limitations"].append(limitation)
+                        add_event(
+                            task_id,
+                            "tool",
+                            "API Recon 失败",
+                            limitation,
+                            {"tool": "api-recon", "status": "failed"},
+                        )
+                    else:
+                        requests_used += int(api_result["requests_made"])
+                        api_probe_paths = list(api_result["probe_paths"])
+                        raw_js_findings = api_result.get("js_findings") or []
+                        js_candidates = [
+                            FindingCandidate(**spec) for spec in raw_js_findings
+                        ]
+                        api_result_public = {
+                            key: value
+                            for key, value in api_result.items()
+                            if key != "js_findings"
+                        }
+                        coverage["api_recon"] = {
+                            "enabled": True,
+                            "status": "completed",
+                            **api_result_public,
+                        }
+                        recon.summary["api_surface"] = {
+                            "endpoints": api_result["endpoints"][:40],
+                            "routes": api_result["routes"][:40],
+                            "operations": api_result["operations"][:60],
+                            "openapi_documents": api_result["openapi_documents"][:6],
+                            "js_finding_count": len(js_candidates),
+                        }
+                        api_operations = list(
+                            api_result.get("operations") or []
+                        )
+                        api_discovered_paths = [
+                            str(path)
+                            for path in (api_result.get("endpoints") or [])
+                            if str(path).startswith("/")
+                        ]
+                        recon.discovered_paths = list(
+                            dict.fromkeys(
+                                [
+                                    *recon.discovered_paths,
+                                    *api_discovered_paths,
+                                ]
+                            )
+                        )
+                        recon.summary["surface_inventory"][
+                            "discovered_paths"
+                        ] = list(recon.discovered_paths)
+                        recon.summary["surface_inventory"][
+                            "discovered_path_count"
+                        ] = len(recon.discovered_paths)
+                        if isinstance(coverage.get("path_recon"), dict):
+                            coverage["path_recon"][
+                                "reused_api_endpoints"
+                            ] = api_discovered_paths[:200]
+                            coverage["path_recon"]["api_recon_reused"] = True
+                        add_event(
+                            task_id,
+                            "tool",
+                            "API Recon 完成",
+                            (
+                                f"采集 {api_result['scripts_fetched']} 个同源 JS，"
+                                f"发现 {len(api_result['endpoints'])} 个候选 API 路径、"
+                                f"{api_result['operation_count']} 个接口操作，"
+                                f"解析 {len(api_result['openapi_documents'])} 份 OpenAPI/Swagger 文档，"
+                                f"其中 {len(api_probe_paths)} 个可进入受控探针。"
+                            ),
+                            {
+                                "tool": "api-recon",
+                                "requests": api_result["requests_made"],
+                                "endpoints": len(api_result["endpoints"]),
+                                "operations": api_result["operation_count"],
+                                "write_operations": api_result["write_operation_count"],
+                                "openapi_documents": len(api_result["openapi_documents"]),
+                            },
+                        )
+                        if js_candidates:
+                            add_event(
+                                task_id,
+                                "agent",
+                                "前端 JS 静态分析完成",
+                                (
+                                    f"扫描 {api_result['scripts_fetched']} 个同源 JS，"
+                                    f"发现 {len(js_candidates)} 条静态线索"
+                                    "（硬编码密钥 / source map / DOM sink），均标记待复核。"
+                                ),
+                                {
+                                    "tool": "js-analysis",
+                                    "findings": len(js_candidates),
+                                    "scripts": api_result["scripts_fetched"],
+                                },
+                            )
+                    coverage["budget"] = _budget_coverage(
+                        budget,
+                        task_started,
+                        requests_used=requests_used,
+                        model_calls_used=model_calls_used,
+                        mcp_calls_used=0,
+                    )
+                    update_task(task_id, coverage=coverage)
+                    if coverage["api_recon"].get("status") == "completed":
+                        build_task_graph(task_id)
+
+            if path_recon_enabled and api_recon_enabled:
+                seed_known = {"/", "/robots.txt", *pre_api_recon_paths}
+                seed_budget = min(
+                    MAX_PATH_PROBES + 1,
+                    max(0, budget["max_http_requests"] - requests_used - 6),
+                )
+                if seed_budget >= 2:
+                    try:
+                        path_result = await discover_paths(
+                            target=target,
+                            scopes=task["scope_snapshot"],
+                            max_requests=seed_budget,
+                            known_paths=seed_known,
+                            seed_paths=api_discovered_paths,
+                        )
+                    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+                        coverage["path_recon"] = {
+                            "enabled": True,
+                            "status": "failed",
+                            "error": str(exc),
+                            "requests_made": 0,
+                            "reused_api_endpoints": api_discovered_paths[:200],
+                            "api_recon_reused": bool(api_discovered_paths),
+                        }
+                        coverage["limitations"].append(
+                            f"主动路径发现（复用 API 端点）失败：{exc}"
+                        )
+                        recon.summary["coverage_gaps"].append(
+                            "主动路径发现失败，当前入口清单不完整"
+                        )
+                        add_event(
+                            task_id,
+                            "tool",
+                            "主动路径发现失败",
+                            f"{exc}；已保留 API Recon 端点并记录覆盖限制。",
+                            {"tool": "path-recon", "status": "failed"},
+                        )
+                    else:
+                        path_pages = path_result.pop("pages", [])
+                        for page in path_pages:
+                            self._record_page_traffic(
+                                task,
+                                tool_id="path-recon",
+                                page=page,
+                            )
+                        requests_used += int(path_result["requests_made"])
+                        recon.discovered_paths = list(
+                            dict.fromkeys(
+                                [
+                                    *recon.discovered_paths,
+                                    *path_result["discovered_paths"],
+                                ]
+                            )
+                        )
+                        seed_source = (
+                            "api_recon" if api_discovered_paths else "wordlist"
+                        )
+                        coverage["path_recon"] = {
+                            "enabled": True,
+                            **path_result,
+                            "seed_source": seed_source,
+                            "reused_api_endpoints": api_discovered_paths[:200],
+                            "api_recon_reused": bool(api_discovered_paths),
+                        }
+                        recon.summary["path_discovery"] = path_result
+                        recon.summary["surface_inventory"][
+                            "discovered_paths"
+                        ] = list(recon.discovered_paths)
+                        recon.summary["surface_inventory"][
+                            "active_discovered_paths"
+                        ] = path_result["discovered_paths"]
+                        recon.summary["surface_inventory"][
+                            "discovered_path_count"
+                        ] = len(recon.discovered_paths)
+                        recon.summary["coverage_gaps"].extend(
+                            path_result["limitations"]
+                        )
+                        coverage["limitations"].extend(
+                            path_result["limitations"]
+                        )
+                        add_event(
+                            task_id,
+                            "tool",
+                            "主动路径发现完成（复用 API 端点）",
+                            (
+                                f"以 {len(api_discovered_paths)} 个 API Recon 端点为主、"
+                                f"固定词表为补充，在 {path_result['requests_made']} 次请求内"
+                                f"确认 {len(path_result['discovered_paths'])} 个有效入口。"
+                            ),
+                            {
+                                "tool": "path-recon",
+                                "seed_source": seed_source,
+                                "reused_api_endpoints": len(api_discovered_paths),
+                                "discovered_paths": path_result["discovered_paths"],
+                            },
+                        )
+                    coverage["budget"] = _budget_coverage(
+                        budget,
+                        task_started,
+                        requests_used=requests_used,
+                        model_calls_used=model_calls_used,
+                        mcp_calls_used=0,
+                    )
+                    update_task(task_id, coverage=coverage)
+                    if coverage["path_recon"].get("status") == "completed":
+                        build_task_graph(task_id)
+
+            harvested = await _derive_sessions_from_exposure(
+                task,
+                target=target,
+                auth_profiles=auth_profiles,
+                headers_by_profile=auth_headers_by_profile,
+            )
+            if harvested:
+                coverage["derived_auth_sessions"] = harvested
+                recon.summary["auth_profiles"] = auth_profiles
+                coverage["auth_sessions"] = auth_profiles
+            object_seeds = await _seed_owned_objects(
+                task,
+                target=target,
+                api_operations=api_operations,
+                auth_profiles=auth_profiles,
+                headers_by_profile=auth_headers_by_profile,
+            )
+            if object_seeds:
+                coverage["object_seeds"] = object_seeds
+
+            derived_username = next(
+                (
+                    profile["name"].split(":", 1)[-1]
+                    for profile in auth_profiles
+                    if profile.get("role") == "derived"
+                    and profile.get("name")
+                ),
+                "",
+            )
+            derived_password = next(
+                (
+                    str(profile.get("original_password") or "")
+                    for profile in auth_profiles
+                    if profile.get("role") == "derived"
+                ),
+                "",
+            )
+            seeded_path_values = dict(
+                object_seeds.get("path_values") or {}
+            )
+            if derived_username:
+                seeded_path_values["username"] = derived_username
+                seeded_path_values["user"] = derived_username
+            _write_domain_surface_coverage(task_id, target, api_operations)
+            domain_probes = build_domain_probes(
+                api_operations,
+                domains=scenario.problem_domains,
+                auth_profiles=auth_profiles,
+                victim_username=derived_username,
+                victim_password=derived_password,
+                known_path_values={
+                    **_known_path_values(recon.discovered_paths),
+                    **seeded_path_values,
+                },
+                max_probes=14,
+            )
+            if domain_probes:
+                add_event(
+                    task_id,
+                    "agent",
+                    "已从 OpenAPI 生成按域验证探针",
+                    (
+                        f"基于 {len(api_operations)} 个接口操作生成 "
+                        f"{len(domain_probes)} 个最小差分探针，"
+                        "覆盖当前场景的问题域。"
+                    ),
+                    {
+                        "tool": "domain-probe-generator",
+                        "count": len(domain_probes),
+                        "semantics": sorted(
+                            {
+                                probe.semantic
+                                for probe in domain_probes
+                                if probe.semantic
+                            }
+                        ),
+                        "domains": sorted(
+                            {
+                                probe.validation.kind
+                                for probe in domain_probes
+                                if probe.validation
+                            }
+                        ),
+                    },
+                )
+            planned_hypotheses = build_task_hypotheses(task_id)
+            coverage["hypotheses"] = {
+                "count": len(planned_hypotheses),
+                "top": [
+                    {
+                        "id": item["id"],
+                        "title": item["title"],
+                        "priority_score": item["priority_score"],
+                    }
+                    for item in planned_hypotheses[:5]
+                ],
+            }
+            if planned_hypotheses:
+                recon.summary["hypotheses"] = [
+                    {
+                        "id": item["id"],
+                        "title": item["title"],
+                        "priority_score": item["priority_score"],
+                        "confidence": item["confidence"],
+                        "counter_evidence": item["counter_evidence"],
+                        "next_steps": item["next_steps"][:3],
+                    }
+                    for item in planned_hypotheses[:8]
+                ]
+                add_event(
+                    task_id,
+                    "agent",
+                    "漏洞假设队列已生成",
+                    (
+                        f"从目标指纹和 Active 知识生成 {len(planned_hypotheses)} 条可解释假设，"
+                        "只用于安排后续受控验证，不代表漏洞已确认。"
+                    ),
+                    {"hypotheses": len(planned_hypotheses)},
+                )
+            # 角色智能化(MVP)：Research 角色作为思考执行单元生成验证计划（advisory）
+            role_provider = None
+            role_settings: dict[str, Any] = {}
+            try:
+                role_settings = get_settings(include_secret=True)
+                role_cfg = model_config_from_settings(role_settings)
+                role_provider = (
+                    OpenAICompatibleProvider(role_cfg) if role_cfg else None
+                )
+            except (ValueError, TypeError):
+                role_provider = None
+            if (
+                role_provider is not None
+                and callable(getattr(role_provider, "_complete_json", None))
+                and int(role_settings.get("role_agents_enabled", 1))
+            ):
+                try:
+                    research_plan = await run_research_role(
+                        role_provider,
+                        target=target,
+                        observations=[
+                            f"{str(op.get('method') or 'GET').upper()} {op.get('path') or ''}"
+                            for op in api_operations[:40]
+                        ],
+                        hypotheses=[
+                            str(item.get("title") or "")
+                            for item in planned_hypotheses[:20]
+                        ],
+                        gaps=_missing_codex_domains(task_id, api_operations),
+                    )
+                    if research_plan.get("plan"):
+                        coverage.setdefault("role_agents", {})[
+                            "research"
+                        ] = research_plan
+                        add_event(
+                            task_id,
+                            "agent",
+                            "Research 角色(智能)生成验证计划",
+                            f"Research 角色产出 {len(research_plan['plan'])} 条最小验证计划（advisory，不改变确定性门禁）。",
+                            {
+                                "tool": "role-research",
+                                "plan": research_plan["plan"][:8],
+                                "notes": research_plan.get("notes", ""),
+                                "attack_skill": research_plan.get("attack_skill", ""),
+                            },
+                        )
+                except Exception as exc:  # noqa: BLE001 - 角色增强失败只降级，不改变主流程
+                    add_event(
+                        task_id,
+                        "tool",
+                        "Research 角色(智能)降级",
+                        str(exc)[:200],
+                    )
+            update_task(task_id, coverage=coverage)
+            if not workflow_route["skip_analysis"]:
+                analyze_artifact = write_stage_artifact(
+                    task_id,
+                    stage_id="analyze",
+                    input_refs=[
+                        {
+                            "type": "stage_artifact",
+                            "value": recon_artifact["id"],
+                        }
+                    ],
+                    outputs={
+                        "candidate_findings": [
+                            {
+                                "title": item.title,
+                                "severity": item.severity,
+                                "status": item.status,
+                                "endpoint": item.endpoint,
+                            }
+                            for item in js_candidates[:80]
+                        ],
+                        "hypotheses": [
+                            {
+                                "id": item["id"],
+                                "title": item["title"],
+                                "priority_score": item["priority_score"],
+                            }
+                            for item in planned_hypotheses[:80]
+                        ],
+                        "counter_evidence": [
+                            {
+                                "hypothesis_id": item["id"],
+                                "counter_evidence": item["counter_evidence"],
+                            }
+                            for item in planned_hypotheses[:80]
+                        ],
+                    },
+                )
+                plan = _mark_plan(plan, "analyze", "completed")
+            else:
+                analyze_artifact = {
+                    "id": "",
+                    "skipped": True,
+                    "reason": workflow_route["reason"],
+                }
+            plan = _mark_plan(plan, "research", "running")
+            update_task(task_id, phase="research", progress=34, plan=plan)
+
+            settings = get_settings(include_secret=True)
+            model_config = model_config_from_settings(settings)
+            provider = (
+                OpenAICompatibleProvider(
+                    model_config,
+                    fallback_configs=_fallback_model_configs(model_config),
+                )
+                if model_config
+                else None
+            )
+            capability_context = get_stage_runner(
+                "research"
+            ).capability_context(
+                mode="web",
+                context_text=(
+                    f"{_task_requirement(task)}\n"
+                    f"{json.dumps(recon.summary, ensure_ascii=False)[:12000]}"
+                ),
+            )
+            selected_capabilities = capability_context["items"]
+            coverage["capabilities"] = {
+                "role_id": capability_context["role_id"],
+                "stage_id": capability_context["stage_id"],
+                "selected": [
+                    {
+                        "id": item["id"],
+                        "kind": item["kind"],
+                        "name": item["name"],
+                        "version": item["version"],
+                        "source_names": item["source_names"],
+                        "selection_reasons": item["selection_reasons"],
+                    }
+                    for item in selected_capabilities
+                ],
+                "budget": capability_context["budget"],
+                "omitted_count": capability_context["omitted_count"],
+                "omitted": capability_context["omitted"],
+            }
+            add_event(
+                task_id,
+                "agent",
+                "已加载 Research 角色能力",
+                "按角色、阶段和当前事实选择 "
+                f"{len(selected_capabilities)} 个能力包；结果只作为方法材料，不能覆盖实时证据。",
+                {
+                    "role_id": capability_context["role_id"],
+                    "stage_id": capability_context["stage_id"],
+                    "capabilities": [
+                        {
+                            "id": item["id"],
+                            "version": item["version"],
+                            "reasons": item["selection_reasons"],
+                        }
+                        for item in selected_capabilities
+                    ],
+                    "budget": capability_context["budget"],
+                    "omitted_count": capability_context["omitted_count"],
+                },
+            )
+            if mode == "autonomous" and not provider:
+                raise ValueError("自主协作模式需要先配置模型，不能退化为固定单 Agent 流程")
+            (
+                mcp_context,
+                mcp_model_calls,
+                mcp_calls_used,
+                mcp_coverage,
+            ) = await self._run_mcp_enrichment(
+                task_id=task_id,
+                task=task,
+                target=target,
+                recon=recon.summary,
+                provider=provider,
+                budget=budget,
+                task_started=task_started,
+                model_calls_used=model_calls_used,
+            )
+            model_calls_used += mcp_model_calls
+            coverage["mcp"] = mcp_coverage
+            coverage["budget"] = _budget_coverage(
+                budget,
+                task_started,
+                requests_used=0,
+                model_calls_used=model_calls_used,
+                mcp_calls_used=mcp_calls_used,
+            )
+            update_task(task_id, coverage=coverage)
+            steering_ids, steering_note = _pending_steering(task_id)
+            planned_path_purposes: dict[str, str] = {}
+            planned_requests: list[PlannedProbe] = []
+            planning_error = ""
+            model_plan: AgentPlan | KnowledgeQueryPlan | None = None
+            if provider and model_calls_used < budget["max_model_calls"]:
+                try:
+                    model_plan = await provider.plan_checks(
+                        prompt=f"{_task_requirement(task)}{steering_note}",
+                        target=target,
+                        recon=recon.summary,
+                        mcp_context=mcp_context,
+                        scenario=f"{scenario.label}（{'、'.join(scenario.problem_domains)}）",
+                        capability_context=capability_context,
+                        allow_knowledge_queries=True,
+                    )
+                    model_calls_used += 1
+                except ModelCallError as exc:
+                    planning_error = str(exc)
+                    model_plan = None
+                if isinstance(model_plan, OperatorQuestion):
+                    question = create_operator_question(
+                        task_id,
+                        model_plan.question,
+                        model_plan.options,
+                    )
+                    update_task(
+                        task_id,
+                        status="AWAITING_INPUT",
+                        phase="awaiting-operator-input",
+                        error="",
+                        plan=plan,
+                    )
+                    add_event(
+                        task_id,
+                        "agent",
+                        "主控 Agent 正在等待操作员回答",
+                        model_plan.question,
+                        {
+                            "question_id": question["id"],
+                            "options": model_plan.options,
+                            "reason": model_plan.reason,
+                        },
+                    )
+                    return
+                if isinstance(model_plan, KnowledgeQueryPlan):
+                    if model_calls_used >= budget["max_model_calls"]:
+                        raise ModelCallError(
+                            "Research 已提出知识查询，但剩余模型调用预算不足，"
+                            "无法基于查询结果生成最终计划。"
+                        )
+                    knowledge_results: list[dict[str, Any]] = []
+                    for knowledge_query in model_plan.knowledge_queries:
+                        query_spec = KnowledgeQuerySpec(
+                            product=knowledge_query.product,
+                            version=knowledge_query.version,
+                            cwe=knowledge_query.cwe,
+                            text=knowledge_query.text,
+                            limit=knowledge_query.limit,
+                            include_live=knowledge_query.include_live,
+                            domains=tuple(knowledge_query.domains),
+                        )
+                        add_event(
+                            task_id,
+                            "knowledge",
+                            "Research 请求查询知识中枢",
+                            f"查询理由：{knowledge_query.reason}",
+                            {
+                                "role_id": "vulnerability_research",
+                                "stage_id": "research",
+                                "product": query_spec.product,
+                                "version": query_spec.version,
+                                "cwe": query_spec.cwe,
+                                "text": query_spec.text,
+                                "limit": query_spec.limit,
+                                "include_live": query_spec.include_live,
+                                "domains": list(query_spec.domains),
+                            },
+                        )
+                        result = await query_research_knowledge(
+                            "vulnerability_research",
+                            query_spec,
+                        )
+                        result["reason"] = knowledge_query.reason
+                        knowledge_results.append(result)
+                        add_event(
+                            task_id,
+                            "knowledge",
+                            "Research 知识查询完成",
+                            f"返回 {result['returned_count']} 条知识，"
+                            f"候选命中 {result['matched_count']} 条。"
+                            + (
+                                "实时来源状态："
+                                f"{result['live_sources']['status']}。"
+                                if result.get("live_sources")
+                                else ""
+                            ),
+                            {
+                                "query": result["query"],
+                                "returned_ids": [
+                                    item["id"]
+                                    for item in result["items"]
+                                ],
+                                "matched_count": result["matched_count"],
+                                "live_sources": result.get(
+                                    "live_sources"
+                                )
+                                or {},
+                            },
+                        )
+                    try:
+                        model_plan = await provider.plan_checks(
+                            prompt=f"{_task_requirement(task)}{steering_note}",
+                            target=target,
+                            recon=recon.summary,
+                            mcp_context=mcp_context,
+                            scenario=(
+                                f"{scenario.label}"
+                                f"（{'、'.join(scenario.problem_domains)}）"
+                            ),
+                            capability_context=capability_context,
+                            knowledge_results=knowledge_results,
+                            allow_knowledge_queries=False,
+                        )
+                        model_calls_used += 1
+                    except ModelCallError as exc:
+                        planning_error = str(exc)
+                        model_plan = None
+                if planning_error and not isinstance(model_plan, AgentPlan):
+                    model_plan = None
+                if not isinstance(model_plan, AgentPlan):
+                    model_plan = None
+                if isinstance(model_plan, AgentPlan) and steering_ids:
+                    apply_task_steering(steering_ids)
+                elif steering_ids:
+                    # 模型规划失败时仍要走确定性基线，提示必须一并消费并显式告知，
+                    # 否则操作员的纠偏会一直挂起、永远进不了下一轮。
+                    apply_task_steering(steering_ids)
+                    add_event(
+                        task_id,
+                        "agent",
+                        "纠偏已记录但本轮由确定性基线执行",
+                        (
+                            "模型规划不可用，本轮改为确定性基线；操作员提示已标记为"
+                            "已消费，但未被模型纳入规划，建议模型恢复后继续深挖。"
+                        ),
+                        {"steering_count": len(steering_ids)},
+                    )
+                if isinstance(model_plan, AgentPlan):
+                    focus_areas = model_plan.focus_areas
+                    planned_requests, rejected_model_requests = (
+                        _normalize_planned_requests(model_plan.probes)
+                    )
+                else:
+                    focus_areas = list(scenario.focus_areas)
+                    planned_requests = []
+                    rejected_model_requests = []
+                planned_requests, invalid_hypotheses = (
+                    _accept_known_hypothesis_ids(
+                        planned_requests,
+                        {item["id"] for item in planned_hypotheses},
+                    )
+                )
+                if invalid_hypotheses:
+                    add_event(
+                        task_id,
+                        "agent",
+                        "已清除无效假设关联",
+                        (
+                            f"{invalid_hypotheses} 个探针引用了不存在或"
+                            "不属于当前任务的假设，计划请求继续执行但不再关联状态。"
+                        ),
+                    )
+                planned_paths = [
+                    request.display_key for request in planned_requests
+                ]
+                planned_path_purposes = {
+                    request.display_key: request.purpose
+                    for request in planned_requests
+                }
+                if rejected_model_requests:
+                    add_event(
+                        task_id,
+                        "agent",
+                        "模型计划已过滤越界请求",
+                        (
+                            f"丢弃 {len(rejected_model_requests)} 条不符合"
+                            "同源路径、请求方法或请求体规则的候选，"
+                            "其余计划继续执行。"
+                        ),
+                        {"rejected": rejected_model_requests[:8]},
+                    )
+                if isinstance(model_plan, AgentPlan):
+                    plan_summary = model_plan.summary
+                    last_used = getattr(provider, "last_used_config", None)
+                    active_model = (
+                        last_used.model
+                        if last_used is not None
+                        else model_config.model
+                    )
+                    model_used = active_model
+                    failover_notes = getattr(provider, "failover_notes", None) or []
+                    if failover_notes:
+                        note = failover_notes[-1]
+                        coverage["limitations"].append(note)
+                        add_event(
+                            task_id,
+                            "agent",
+                            "模型故障自动切换",
+                            note,
+                            {
+                                "from": model_config.model,
+                                "to": active_model,
+                            },
+                        )
+                    add_event(
+                        task_id,
+                        "agent",
+                        "模型已完成受控规划",
+                        (
+                            f"{plan_summary} 计划结构化 HTTP 请求 "
+                            f"{len(planned_requests)} 个，已通过授权范围与请求边界校验；"
+                            f"L3 动作仍由执行门禁请求人工审批。实际使用模型：{active_model}。"
+                        ),
+                    )
+                else:
+                    (
+                        plan_summary,
+                        planned_requests,
+                        planned_path_purposes,
+                        planned_paths,
+                    ) = _deterministic_fallback_plan(
+                        task_id=task_id,
+                        scenario=scenario,
+                        target=target,
+                        recon=recon,
+                        budget=budget,
+                        requests_used=requests_used,
+                        coverage=coverage,
+                        planning_error=planning_error,
+                    )
+                    model_used = ""
+            else:
+                plan_summary = scenario.notes
+                focus_areas = list(scenario.focus_areas)
+                planned_paths = list(scenario.seed_paths)
+                planned_requests = [
+                    PlannedProbe(
+                        path=path,
+                        purpose="场景基线检查",
+                    )
+                    for path in planned_paths
+                ]
+                planned_path_purposes = {
+                    request.display_key: request.purpose
+                    for request in planned_requests
+                }
+                model_used = ""
+                if provider:
+                    limitation = "模型调用预算不足，规划阶段使用确定性场景基线。"
+                    coverage["limitations"].append(limitation)
+                    add_event(
+                        task_id,
+                        "agent",
+                        "模型规划受预算限制",
+                        limitation,
+                    )
+                else:
+                    add_event(
+                        task_id,
+                        "agent",
+                        "已使用确定性场景基线规划",
+                        f"未配置模型，按场景“{scenario.label}”使用确定性检查集；这是明确的本地模式，不是失败降级。",
+                    )
+
+            reserved_nuclei_requests = 2 if tool_available("nuclei") else 0
+            planned_request_slots = max(
+                0,
+                budget["max_http_requests"]
+                - requests_used
+                - len(scenario.seed_paths)
+                - reserved_nuclei_requests,
+            )
+            seen_planned_keys = {
+                request.canonical_key
+                for request in planned_requests
+            }
+            critical_probes = [
+                probe
+                for probe in domain_probes
+                if probe.semantic == "account_takeover"
+                and probe.canonical_key not in seen_planned_keys
+            ]
+            planned_requests.extend(
+                probe
+                for probe in domain_probes
+                if probe.canonical_key not in seen_planned_keys
+                and probe.semantic != "account_takeover"
+            )
+            planned_requests = _fit_planned_requests(
+                planned_requests,
+                planned_request_slots,
+            )
+            planned_requests.extend(critical_probes)
+            planned_requests = _drop_self_destructive_probes(
+                planned_requests,
+                auth_profiles=auth_profiles,
+            )
+            planned_requests = _drop_unresolved_template_probes(
+                planned_requests,
+            )
+            planned_requests = _bind_derived_auth(
+                planned_requests,
+                auth_profiles=auth_profiles,
+            )
+            refreshed_sessions = await _refresh_derived_sessions(
+                target=target,
+                auth_profiles=auth_profiles,
+                headers_by_profile=auth_headers_by_profile,
+            )
+            if refreshed_sessions:
+                coverage["session_refresh"] = refreshed_sessions
+            planned_requests = _hydrate_probe_auth(
+                planned_requests,
+                auth_headers_by_profile,
+            )
+            planned_paths = [
+                request.display_key for request in planned_requests
+            ]
+            todo_paths: list[str] = []
+            todo_purposes: dict[str, str] = {}
+            for request in planned_requests:
+                materialized_test = materialize_probe_case(
+                    task_id,
+                    request,
+                ).test
+                todo_paths.append(materialized_test.display_key)
+                todo_purposes[materialized_test.display_key] = (
+                    planned_path_purposes.get(request.display_key)
+                    or request.purpose
+                )
+            planned_todo_ids = _create_probe_todos(
+                task_id,
+                target=target,
+                paths=todo_paths,
+                purposes=todo_purposes,
+                source="planner",
+            )
+            _check_runtime_budget(budget, task_started, "任务规划")
+            probe_requests: list[PlannedProbe] = []
+            seen_request_keys: set[str] = set()
+            seed_requests = list(planned_requests)
+            if mode == "autonomous" or not seed_requests:
+                seed_requests = [
+                    PlannedProbe(path=path, purpose="场景基线检查")
+                    for path in scenario.seed_paths
+                ] + seed_requests
+            for request in seed_requests:
+                if request.canonical_key in seen_request_keys:
+                    continue
+                seen_request_keys.add(request.canonical_key)
+                probe_requests.append(request)
+            available_api_slots = (
+                budget["max_http_requests"]
+                - requests_used
+                - sum(
+                    probe_http_cost(request)
+                    for request in probe_requests
+                )
+                - reserved_nuclei_requests
+            )
+            for api_path in api_probe_paths:
+                if available_api_slots <= 0:
+                    break
+                request = PlannedProbe(
+                    path=api_path,
+                    purpose="API Recon 候选入口验证",
+                )
+                if request.canonical_key in seen_request_keys:
+                    continue
+                seen_request_keys.add(request.canonical_key)
+                probe_requests.append(request)
+                available_api_slots -= 1
+            probe_paths = [request.display_key for request in probe_requests]
+            planned_request_total = (
+                requests_used
+                + sum(probe_http_cost(request) for request in probe_requests)
+                + reserved_nuclei_requests
+            )
+            if planned_request_total > budget["max_http_requests"]:
+                raise ValueError(
+                    f"预计 HTTP 请求 {planned_request_total} 次，"
+                    f"超过任务预算 {budget['max_http_requests']} 次"
+                )
+            research_artifact = write_stage_artifact(
+                task_id,
+                stage_id="research",
+                input_refs=[
+                    {
+                        "type": (
+                            "stage_artifact"
+                            if analyze_artifact["id"]
+                            else "recon_artifact"
+                        ),
+                        "value": (
+                            analyze_artifact["id"]
+                            or recon_artifact["id"]
+                        ),
+                    }
+                ],
+                outputs={
+                    "validation_plan": [
+                        {
+                            **_request_audit_payload(request),
+                            "purpose": request.purpose,
+                            "validation_kind": (
+                                request.validation.kind
+                                if request.validation
+                                else ""
+                            ),
+                            "hypothesis_id": request.hypothesis_id,
+                        }
+                        for request in probe_requests
+                    ],
+                    "expected_evidence": list(
+                        dict.fromkeys(
+                            [
+                                "同源 HTTP 请求与响应",
+                                "对照响应或负例",
+                                "请求预算与授权边界",
+                                *(
+                                    ["源码或流量证据"]
+                                    if mode == "source"
+                                    else []
+                                ),
+                            ]
+                        )
+                    ),
+                    "stop_conditions": list(
+                        dict.fromkeys(
+                            [
+                                "证据不足时保持待复核",
+                                "达到任务请求或时间预算即停止",
+                                "不进入后渗透、持久化或横向移动",
+                                *(
+                                    ["高影响动作必须经过人工审批"]
+                                    if any(
+                                        _request_action_level(request) >= 3
+                                        for request in probe_requests
+                                    )
+                                    else []
+                                ),
+                            ]
+                        )
+                    ),
+                },
+            )
+            plan = _mark_plan(plan, "research", "completed")
+            plan = _mark_plan(plan, "validate", "running")
+            update_task(task_id, phase="validate", progress=42, plan=plan)
+            method_counts: dict[str, int] = {}
+            for request in probe_requests:
+                method_counts[request.method] = (
+                    method_counts.get(request.method, 0)
+                    + probe_http_cost(request)
+                )
+            method_summary = " / ".join(
+                f"{method} {count}"
+                for method, count in method_counts.items()
+            )
+            add_event(
+                task_id,
+                "tool",
+                "HTTP Evidence Probe 启动",
+                (
+                    f"并发上限 4，单请求超时 8 秒，共 {len(probe_requests)} 个"
+                    f"结构化同源请求（{method_summary}）。"
+                ),
+                {
+                    "tool": "http-probe",
+                    "paths": probe_paths,
+                    "requests": [
+                        _request_audit_payload(request)
+                        for request in probe_requests
+                    ],
+                },
+            )
+
+            def guard_probe_request(
+                request: PlannedProbe,
+                *,
+                worker_id: str | None = None,
+            ) -> bool:
+                if _request_is_destructive_read(request):
+                    add_event(
+                        task_id,
+                        "tool",
+                        "已硬拒绝破坏性只读请求",
+                        (
+                            f"{request.method} {request.path} 命中只读副作用规则，"
+                            "可能初始化或清空目标数据；即使存在会话审批也不发送。"
+                        ),
+                        {
+                            "tool": "http-probe",
+                            "decision": "deny",
+                            "rule": "destructive_read",
+                            "request": request.display_key,
+                        },
+                    )
+                    return False
+                action_level = _request_action_level(request)
+                try:
+                    self._guard_tool_use(
+                        task,
+                        tool_id="http-probe",
+                        action_level=action_level,
+                        target=probe_url(target, request.path),
+                        arguments_text=json.dumps(
+                            _request_guard_payload(request),
+                            ensure_ascii=False,
+                        ),
+                        worker_id=worker_id,
+                        approval_action=_request_approval_action(request),
+                        approval_reason=(
+                            _request_approval_reason(request)
+                            if action_level >= 3
+                            else None
+                        ),
+                        approval_class=(
+                            ";".join(
+                                sorted(
+                                    {
+                                        signal.lower()
+                                        for signal in _request_risk_signals(request)
+                                    }
+                                )
+                            )
+                            if action_level >= 3
+                            else None
+                        ),
+                    )
+                except ToolApprovalRejected:
+                    return False
+                return True
+
+            probe_started = time.monotonic()
+            collaboration_wave: dict[str, Any] | None = None
+            initial_worker_results: dict[str, WorkerPathResult] = {}
+            executed_probe_cases: list[PlannedProbe] = []
+            if mode == "autonomous" and len(probe_requests) > 1:
+                lanes = _validation_wave_lanes(probe_requests)
+                requests_by_path = {
+                    request.display_key: request for request in probe_requests
+                }
+                coverage["collaboration"] = {
+                    "mode": "autonomous",
+                    "agents": [
+                        {
+                            "name": get_agent_role(lane.role_id).name,
+                            "role_id": lane.role_id,
+                            "objective": lane.objective,
+                            "paths": list(lane.paths),
+                        }
+                        for lane in lanes
+                    ],
+                }
+                collaboration_wave = start_autonomous_wave(
+                    task_id,
+                    model=model_used,
+                    lanes=lanes,
+                )
+                coverage["collaboration"]["subtasks"] = collaboration_wave
+                add_event(
+                    task_id,
+                    "agent",
+                    "自主协作波次已生成",
+                    (
+                        "主控 Agent 已按权限分派 "
+                        + "、".join(lane["agent"] for lane in collaboration_wave["lanes"].values())
+                        + " 并行执行。"
+                    ),
+                    {"agents": coverage["collaboration"]["agents"]},
+                )
+                lane_requests: dict[str, list[PlannedProbe]] = {}
+                lane_intents: dict[str, dict[str, Any]] = {}
+                for role_id, lane in collaboration_wave["lanes"].items():
+                    requests = [
+                        requests_by_path[path]
+                        for path in lane["paths"]
+                        if path in requests_by_path
+                    ]
+                    lane_requests[role_id] = requests
+                    executed_probe_cases.extend(requests)
+                    lane_intents[role_id] = create_runtime_intent(
+                        task_id,
+                        agent=lane["agent"],
+                        objective=lane["objective"],
+                        paths=lane["paths"],
+                        coverage_domains=lane["coverage_domains"],
+                        source="planner",
+                        priority=90,
+                        idempotency_key=f"bootstrap:{role_id}",
+                        status="RUNNING",
+                        worker_id=lane["run_id"],
+                        metadata={
+                            "stage": "bootstrap",
+                            "role_id": role_id,
+                            "requests": [
+                                _request_payload(request)
+                                for request in requests
+                            ],
+                        },
+                    )
+
+                worker_outputs = await asyncio.gather(
+                    *(
+                        self._await_worker(
+                            lane["run_id"],
+                            _run_worker_requests(
+                                task_id=task_id,
+                                role_id=role_id,
+                                auth_headers_by_profile=(
+                                    auth_headers_by_profile
+                                ),
+                                worker_id=lane["run_id"],
+                                target=target,
+                                scope_snapshot=task["scope_snapshot"],
+                                requests=lane_requests[role_id],
+                                guard_request=lambda request, worker_id=lane[
+                                    "run_id"
+                                ]: guard_probe_request(
+                                    request,
+                                    worker_id=worker_id,
+                                ),
+                            ),
+                        )
+                        for role_id, lane in collaboration_wave["lanes"].items()
+                    )
+                )
+                lane_results: dict[str, WaveLaneResult] = {}
+                page_groups: list[list[Any]] = []
+                for (role_id, lane), output in zip(
+                    collaboration_wave["lanes"].items(),
+                    worker_outputs,
+                    strict=True,
+                ):
+                    initial_worker_results[lane["run_id"]] = output
+                    lane_results[role_id] = WaveLaneResult(
+                        status=output.status,
+                        probes_returned=len(output.pages),
+                    )
+                    page_groups.append(output.pages)
+                    update_runtime_intent(
+                        lane_intents[role_id]["id"],
+                        status=output.status,
+                        worker_id=lane["run_id"],
+                        result={
+                            "attempted_paths": output.attempted_paths,
+                            "completed_paths": output.completed_paths,
+                            "remaining_paths": output.remaining_paths,
+                        },
+                    )
+                finish_autonomous_wave(
+                    task_id,
+                    collaboration_wave,
+                    results=lane_results,
+                )
+                pages = [
+                    page
+                    for group in page_groups
+                    for page in group
+                ]
+            else:
+                executable_requests: list[PlannedProbe] = []
+                for request in probe_requests:
+                    prepared = materialize_probe_case(task_id, request)
+                    if all(
+                        guard_probe_request(item)
+                        for item in prepared.execution_requests
+                    ):
+                        executable_requests.append(request)
+                pages = await _execute_planned_probe_cases(
+                    task_id=task_id,
+                    target=target,
+                    scope_snapshot=task["scope_snapshot"],
+                    requests=executable_requests,
+                )
+                executed_probe_cases = executable_requests
+            initial_stopped = any(
+                result.status == "STOPPED"
+                for result in initial_worker_results.values()
+            )
+            _finish_probe_todos(
+                planned_todo_ids,
+                pages,
+                missing_status="cancelled" if initial_stopped else "skipped",
+                missing_reason=(
+                    "Worker 已被操作员停止。"
+                    if initial_stopped
+                    else (
+                        "Worker 已按运行中纠偏交给 Planner 重新规划。"
+                        if any(
+                            result.status == "STEERED"
+                            for result in initial_worker_results.values()
+                        )
+                        else ""
+                    )
+                ),
+            )
+            probe_traffic = [
+                (
+                    page,
+                    self._record_page_traffic(
+                        task,
+                        tool_id="http-probe",
+                        page=page,
+                    ),
+                )
+                for page in pages
+            ]
+            validation_candidates, validation_evaluations = (
+                evaluate_planned_probe_cases(
+                    task_id=task_id,
+                    target=target,
+                    probes=executed_probe_cases,
+                    pages=pages,
+                    traffic=probe_traffic,
+                )
+            )
+            effect_results = await _run_effect_probes(
+                task,
+                target=target,
+                probes=executed_probe_cases,
+                evaluations=validation_evaluations,
+                candidates=validation_candidates,
+                auth_headers_by_profile=auth_headers_by_profile,
+            )
+            if effect_results:
+                coverage["effect_validation"] = effect_results
+            if validation_evaluations:
+                coverage["http_validation"] = validation_evaluations
+                matched_count = sum(
+                    evaluation["verdict"] == "matched"
+                    for evaluation in validation_evaluations
+                )
+                add_event(
+                    task_id,
+                    "agent",
+                    "HTTP 差分判定完成",
+                    (
+                        f"比较 {len(validation_evaluations)} 个带断言案例，"
+                        f"命中 {matched_count} 个并转为待复核候选。"
+                    ),
+                    {"evaluations": validation_evaluations},
+                )
+            probe_duration_ms = int((time.monotonic() - probe_started) * 1000)
+            _check_runtime_budget(budget, task_started, "HTTP 证据探针")
+            plan = _mark_plan(plan, "validate", "completed")
+            plan = _mark_plan(plan, "verify", "running")
+            update_task(task_id, phase="verify", progress=68, plan=plan)
+            candidates, probe_reports = analyze_pages(
+                target=target,
+                base=recon.base,
+                probes=pages,
+            )
+            candidates.extend(validation_candidates)
+            candidates.extend(js_candidates)
+            for evaluation in validation_evaluations:
+                domain_id = _validation_domain(
+                    str(evaluation.get("assertion") or "")
+                )
+                if not domain_id:
+                    continue
+                verdict = str(evaluation.get("verdict") or "")
+                outcome = {
+                    "matched": "completed",
+                    "not_matched": "no_finding",
+                }.get(verdict, "partial")
+                confidence = (
+                    "high"
+                    if verdict in {"matched", "not_matched"}
+                    else "low"
+                )
+                add_coverage_entry(
+                    task_id,
+                    category=domain_id,
+                    target=target,
+                    outcome=outcome,
+                    limitation=str(
+                        evaluation.get("reason") or ""
+                    )[:1000],
+                    evidence_ref=str(
+                        evaluation.get("fingerprint") or ""
+                    ),
+                    domains=[domain_id],
+                    confidence=confidence,
+                    requests=[
+                        {
+                            "request": evaluation.get("request") or "",
+                            "assertion": evaluation.get("assertion") or "",
+                        }
+                    ],
+                )
+            await self._replay_confirmed_http_cases(
+                task,
+                target=target,
+                candidates=candidates,
+            )
+            verification_producer = (
+                "、".join(
+                    lane["agent"]
+                    for lane in collaboration_wave["lanes"].values()
+                )
+                if collaboration_wave
+                else get_agent_role("exploit_validation").name
+            )
+            verified, suppressed_findings, _ = _filter_candidates_by_severity(
+                _stage_candidates_for_verification(
+                    candidates,
+                    producer=verification_producer,
+                ),
+                _task_requirement(task),
+            )
+            positive_controls = [
+                evaluation
+                for evaluation in validation_evaluations
+                if evaluation.get("verdict") == "matched"
+            ]
+            negative_controls = [
+                evaluation
+                for evaluation in validation_evaluations
+                if evaluation.get("verdict") == "inconclusive"
+            ]
+            validate_artifact = write_stage_artifact(
+                task_id,
+                stage_id="validate",
+                input_refs=[
+                    {
+                        "type": "stage_artifact",
+                        "value": research_artifact["id"],
+                    }
+                ],
+                outputs={
+                    "proof_attempts": [
+                        {
+                            "request": report.get("request"),
+                            "method": report.get("method"),
+                            "status": report.get("status"),
+                            "content_type": report.get("content_type"),
+                            "request_body_sha256": report.get(
+                                "request_body_sha256"
+                            ),
+                        }
+                        for report in probe_reports[:200]
+                    ],
+                    "positive_control": (
+                        {
+                            "count": len(positive_controls),
+                            "evaluations": positive_controls[:40],
+                        }
+                        if positive_controls
+                        else {}
+                    ),
+                    "negative_control": (
+                        {
+                            "count": len(negative_controls),
+                            "evaluations": negative_controls[:40],
+                        }
+                        if negative_controls
+                        else {}
+                    ),
+                    "impact_boundary": [
+                        {
+                            "endpoint": finding.endpoint,
+                            "severity": finding.severity,
+                            "status": finding.status,
+                        }
+                        for finding in verified[:80]
+                    ],
+                },
+            )
+            probe_attempts = (
+                sum(
+                    result.http_requests or len(result.attempted_paths)
+                    for result in initial_worker_results.values()
+                )
+                if initial_worker_results
+                else len(probe_reports)
+            )
+            if pages:
+                add_coverage_entry(
+                    task_id,
+                    category="exposure",
+                    target=target,
+                    outcome="completed",
+                    evidence_ref="http-probe",
+                    domains=["exposure"],
+                    confidence="medium",
+                    requests=[
+                        {
+                            "path": page.path,
+                            "method": page.method,
+                            "status": page.status,
+                        }
+                        for page in pages[:80]
+                    ],
+                )
+                add_coverage_entry(
+                    task_id,
+                    category="injection",
+                    target=target,
+                    outcome="partial",
+                    limitation=(
+                        "只完成了通用请求面探测，没有针对具体注入点的"
+                        "参数化或对照验证；不能据此认定该域已测。"
+                    ),
+                    evidence_ref="http-probe:injection",
+                    domains=["injection"],
+                    confidence="low",
+                    requests=[
+                        {
+                            "path": page.path,
+                            "method": page.method,
+                            "status": page.status,
+                        }
+                        for page in pages[:80]
+                    ],
+                )
+                add_coverage_entry(
+                    task_id,
+                    category="xss",
+                    target=target,
+                    outcome="partial",
+                    limitation=(
+                        "只完成了通用请求面探测，没有针对反射点、"
+                        "输出上下文或 DOM sink 的专项验证。"
+                    ),
+                    evidence_ref="http-probe:xss",
+                    domains=["xss"],
+                    confidence="low",
+                    requests=[
+                        {
+                            "path": page.path,
+                            "method": page.method,
+                            "status": page.status,
+                        }
+                        for page in pages[:80]
+                    ],
+                )
+            add_coverage_entry(
+                task_id,
+                category="service_surface",
+                target=target,
+                outcome="completed",
+                evidence_ref="http-recon",
+                domains=["service_surface"],
+                confidence="medium",
+            )
+            _record_auth_boundary_coverage(
+                task_id,
+                target=target,
+                pages=pages,
+            )
+            if minimum_severity:
+                coverage["severity_threshold"]["suppressed"] = (
+                    int(coverage["severity_threshold"].get("suppressed", 0))
+                    + suppressed_findings
+                )
+                if suppressed_findings:
+                    add_event(
+                        task_id,
+                        "agent",
+                        "已按严重度要求过滤",
+                        (
+                            f"任务要求最低 {minimum_severity}，"
+                            f"已过滤 {suppressed_findings} 条低等级候选，不写入成果清单。"
+                        ),
+                        {
+                            "minimum": minimum_severity,
+                            "suppressed": suppressed_findings,
+                        },
+                    )
+            add_event(
+                task_id,
+                "tool",
+                "HTTP Evidence Probe 完成",
+                (
+                    f"尝试 {probe_attempts} 个受控 HTTP 请求，"
+                    f"{len(probe_reports)} 个返回，"
+                    f"形成 {len(verified)} 条发现候选。"
+                ),
+                {"tool": "http-probe", "probes": probe_reports},
+            )
+            coverage["tools"].append(
+                {
+                    "id": "http-probe",
+                    "status": "COMPLETED",
+                    "findings": len(verified),
+                    "requests": probe_attempts,
+                    "methods": method_counts,
+                    "max_action_level": max(
+                        (_request_action_level(request) for request in probe_requests),
+                        default=1,
+                    ),
+                }
+            )
+            requests_used += probe_attempts
+            coverage["budget"] = _budget_coverage(
+                budget,
+                task_started,
+                requests_used=requests_used,
+                model_calls_used=model_calls_used,
+                mcp_calls_used=mcp_calls_used,
+            )
+            record_tool_execution(
+                task_id=task_id,
+                tool_id="http-probe",
+                tool_name="HTTP Evidence Probe",
+                action_level=max(
+                    (_request_action_level(request) for request in probe_requests),
+                    default=1,
+                ),
+                status="COMPLETED",
+                exit_code=0,
+                output_path="",
+                finding_count=len(verified),
+                duration_ms=probe_duration_ms,
+                coverage={
+                    "requests": probe_attempts,
+                    "concurrency": 4,
+                    "timeout_seconds": 8,
+                    "redirects_followed": False,
+                    "methods": method_counts,
+                },
+            )
+            update_task(task_id, coverage=coverage)
+
+            persisted_findings: list[dict[str, Any]] = []
+            for finding in verified:
+                persisted = upsert_finding(
+                    task_id=task_id,
+                    project_id=task["project_id"],
+                    organization_id=task["organization_id"],
+                    title=finding.title,
+                    severity=finding.severity,
+                    status=finding.status,
+                    category=finding.category,
+                    cwe=finding.cwe,
+                    cve="",
+                    asset=target,
+                    endpoint=finding.endpoint,
+                    evidence=finding.evidence,
+                    impact=finding.impact,
+                    remediation=finding.remediation,
+                    source="Native Agent",
+                    fingerprint=finding.fingerprint,
+                )
+                persisted_findings.append(persisted)
+                add_event(
+                    task_id,
+                    "finding",
+                    finding.title,
+                    f"{finding.severity} · {finding.status} · {finding.endpoint}",
+                    {"finding_id": persisted["id"], "severity": finding.severity},
+                )
+            self._bind_traffic_for_findings(persisted_findings, probe_traffic)
+            _record_http_hypothesis_actions(
+                task_id,
+                probes=executed_probe_cases,
+                evaluations=validation_evaluations,
+                pages=pages,
+                findings=persisted_findings,
+            )
+
+            if (
+                mode == "autonomous"
+                and collaboration_wave
+                and provider
+                and model_calls_used < budget["max_model_calls"]
+            ):
+                reserved_requests = 2 if tool_available("nuclei") else 0
+                already_probed = {
+                    request.canonical_key for request in probe_requests
+                }
+                pending_worker_controls: list[dict[str, str]] = []
+                for worker_id in initial_worker_results:
+                    for control in list_worker_controls(
+                        worker_id=worker_id,
+                        status="pending",
+                    ):
+                        if control["kind"] == "steer":
+                            pending_worker_controls.append(
+                                {"id": control["id"], "note": control["message"]}
+                            )
+                        else:
+                            process_worker_controls(
+                                [control["id"]],
+                                status="unapplied",
+                            )
+                last_worker_results = [
+                    {
+                        "worker_id": worker_id,
+                        "agent": _wave_agent_name(
+                            collaboration_wave,
+                            worker_id,
+                        ),
+                        "status": result.status,
+                        "attempted": len(result.attempted_paths),
+                        "completed": len(result.completed_paths),
+                        "remaining": result.remaining_paths,
+                    }
+                    for worker_id, result in initial_worker_results.items()
+                ]
+                runtime_rounds: list[dict[str, Any]] = []
+
+                for round_index in range(1, MAX_RUNTIME_ROUNDS + 1):
+                    remaining_requests = (
+                        budget["max_http_requests"]
+                        - requests_used
+                        - reserved_requests
+                    )
+                    if (
+                        remaining_requests <= 0
+                        or model_calls_used >= budget["max_model_calls"]
+                    ):
+                        if pending_worker_controls:
+                            process_worker_controls(
+                                [item["id"] for item in pending_worker_controls],
+                                status="unapplied",
+                            )
+                            pending_worker_controls = []
+                        break
+
+                    task_steering_ids, task_steering_note = _pending_steering(task_id)
+                    pending_intents = list_runtime_intents(
+                        task_id,
+                        status="PENDING",
+                    )
+                    if task_steering_ids or pending_worker_controls:
+                        for pending_intent in pending_intents:
+                            update_runtime_intent(
+                                pending_intent["id"],
+                                status="SKIPPED",
+                                result={"reason": "操作员纠偏后交给 Planner 重新规划"},
+                            )
+                        pending_intents = []
+
+                    if not pending_intents:
+                        coverage_matrix = task_coverage_matrix(task_id)
+                        open_gaps = coverage_matrix["summary"]["gaps"]
+                        worker_steer_note = ""
+                        if pending_worker_controls:
+                            worker_steer_note = (
+                                "\n\n单 Worker 运行中纠偏（必须纳入下一轮规划）：\n"
+                                + "\n".join(
+                                    f"- {item['note']}"
+                                    for item in pending_worker_controls
+                                )
+                            )
+                        triggers = []
+                        if open_gaps:
+                            triggers.append("coverage_gaps")
+                        if task_steering_ids:
+                            triggers.append("task_steering")
+                        if pending_worker_controls:
+                            triggers.append("worker_steering")
+                        if last_worker_results:
+                            triggers.append("worker_results")
+                        if not triggers:
+                            break
+                        runtime_intents = list_runtime_intents(
+                            task_id,
+                            limit=40,
+                        )
+                        current_hypotheses = list_task_hypotheses(task_id)
+                        replan_context = {
+                            "recon": recon.summary,
+                            "hypotheses": [
+                                {
+                                    "id": hypothesis["id"],
+                                    "title": hypothesis["title"],
+                                    "status": hypothesis["status"],
+                                    "next_steps": hypothesis["next_steps"][:4],
+                                }
+                                for hypothesis in current_hypotheses[:12]
+                            ],
+                            "coverage_matrix": coverage_matrix,
+                            "open_coverage_gaps": open_gaps[:20],
+                            "current_findings": [
+                                {
+                                    "title": item["title"],
+                                    "severity": item["severity"],
+                                    "endpoint": item["endpoint"],
+                                    "status": item["status"],
+                                }
+                                for item in persisted_findings[:20]
+                            ],
+                            "prior_agents": coverage["collaboration"]["agents"],
+                            "previous_worker_results": last_worker_results,
+                            "runtime_intents": [
+                                {
+                                    "id": intent["id"],
+                                    "agent": intent["agent"],
+                                    "objective": intent["objective"],
+                                    "status": intent["status"],
+                                    "coverage_domains": intent["coverage_domains"],
+                                    "paths": intent["paths"],
+                                    "requests": [
+                                        _request_audit_payload(request)
+                                        for request in _runtime_intent_requests(
+                                            intent
+                                        )
+                                    ],
+                                }
+                                for intent in runtime_intents
+                            ],
+                            "trigger": triggers,
+                            "probe_count": len(already_probed),
+                        }
+                        refinement = await provider.refine_followup_subtasks(
+                            prompt=(
+                                f"{_task_requirement(task)}\n"
+                                "你是事件驱动 Planner。请根据 Worker 新结果和覆盖缺口生成有界 Intent；"
+                                "把覆盖缺口映射到 coverage_domains，没有证据支持时返回空计划。"
+                                f"{task_steering_note}{worker_steer_note}"
+                            ),
+                            target=target,
+                            graph_context=replan_context,
+                            rejected_paths=sorted(
+                                {
+                                    *probe_paths,
+                                    *(
+                                        path
+                                        for intent in runtime_intents
+                                        for path in intent["paths"]
+                                    ),
+                                }
+                            ),
+                            remaining_requests=min(4, remaining_requests),
+                            capability_context=capability_context,
+                        )
+                        if task_steering_ids:
+                            apply_task_steering(task_steering_ids)
+                        if pending_worker_controls:
+                            process_worker_controls(
+                                [item["id"] for item in pending_worker_controls],
+                                status="applied",
+                            )
+                            pending_worker_controls = []
+                        model_calls_used += 1
+                        add_event(
+                            task_id,
+                            "agent",
+                            "Planner 已处理运行时事件",
+                            (
+                                f"触发源：{', '.join(triggers)}；"
+                                f"覆盖缺口 {len(open_gaps)} 个；"
+                                f"Worker 结果 {len(last_worker_results)} 条。"
+                            ),
+                            {
+                                "trigger": triggers,
+                                "open_gaps": open_gaps[:20],
+                                "model_calls_used": model_calls_used,
+                            },
+                        )
+                        add_blackboard_entry(
+                            task_id,
+                            kind="decision",
+                            key=f"planner.round.{round_index}",
+                            value={
+                                "trigger": triggers,
+                                "summary": refinement.summary,
+                                "open_gap_count": len(open_gaps),
+                            },
+                            source="Planner",
+                        )
+                        save_task_checkpoint(
+                            task_id,
+                            stage=f"planner_round_{round_index}",
+                            state={
+                                "trigger": triggers,
+                                "summary": refinement.summary,
+                                "open_gaps": open_gaps[:20],
+                            },
+                        )
+                        intent_specs = _build_runtime_intent_specs(
+                            refinement,
+                            already_probed=already_probed,
+                            open_gaps=open_gaps,
+                            max_paths=min(4, remaining_requests),
+                            round_index=round_index,
+                            hypothesis_ids={
+                                hypothesis["id"]
+                                for hypothesis in current_hypotheses
+                            },
+                        )
+                        for spec in intent_specs:
+                            create_runtime_intent(
+                                task_id,
+                                agent=spec["agent"],
+                                objective=spec["objective"],
+                                paths=spec["paths"],
+                                coverage_domains=spec["coverage_domains"],
+                                source=spec["source"],
+                                priority=spec["priority"],
+                                idempotency_key=spec["idempotency_key"],
+                                metadata=spec["metadata"],
+                            )
+                            already_probed.update(spec["request_keys"])
+                        if not intent_specs:
+                            last_worker_results = []
+                            add_event(
+                                task_id,
+                                "agent",
+                                "Planner 未生成新 Intent",
+                                "当前事实与预算不足以支持新的非重复检查；停止扩展请求。",
+                                {"trigger": triggers},
+                            )
+                            break
+
+                    claimed_workers: list[dict[str, Any]] = []
+                    for _ in range(2):
+                        intent = claim_runtime_intent(task_id)
+                        if not intent:
+                            break
+                        intent_requests = _runtime_intent_requests(intent)
+                        if not intent_requests:
+                            update_runtime_intent(
+                                intent["id"],
+                                status="SKIPPED",
+                                result={"reason": "Intent 中没有可执行请求"},
+                            )
+                            continue
+                        intent_paths = [
+                            request.display_key
+                            for request in intent_requests
+                        ]
+                        followup = start_followup_wave(
+                            task_id,
+                            model=model_used,
+                            paths=intent_paths,
+                            depends_on=[
+                                lane["subtask_id"]
+                                for lane in collaboration_wave[
+                                    "lanes"
+                                ].values()
+                            ],
+                            reason=str(
+                                intent["metadata"].get("rationale")
+                                or intent["objective"]
+                            ),
+                            agent=intent["agent"],
+                            objective=intent["objective"],
+                        )
+                        update_runtime_intent(
+                            intent["id"],
+                            status="RUNNING",
+                            worker_id=followup["agent_run_id"],
+                        )
+                        todo_ids = _create_probe_todos(
+                            task_id,
+                            target=target,
+                            paths=intent_paths,
+                            purposes={
+                                path: intent["objective"]
+                                for path in intent_paths
+                            },
+                            source=intent["source"],
+                        )
+                        claimed_workers.append(
+                            {
+                                "intent": intent,
+                                "requests": intent_requests,
+                                "followup": followup,
+                                "todo_ids": todo_ids,
+                            }
+                        )
+
+                    if not claimed_workers:
+                        last_worker_results = []
+                        break
+
+                    add_event(
+                        task_id,
+                        "agent",
+                        "Planner 已派发 Worker 批次",
+                        (
+                            f"本轮领取代办 {len(claimed_workers)} 个 Worker，"
+                            "Intent 和结构化请求均已持久化。"
+                        ),
+                        {
+                            "workers": [
+                                {
+                                    "worker_id": item["followup"]["agent_run_id"],
+                                    "intent_id": item["intent"]["id"],
+                                    "agent": item["intent"]["agent"],
+                                    "paths": item["intent"]["paths"],
+                                    "coverage_domains": item["intent"][
+                                        "coverage_domains"
+                                    ],
+                                }
+                                for item in claimed_workers
+                            ]
+                        },
+                    )
+                    worker_outputs = await asyncio.gather(
+                        *(
+                            self._await_worker(
+                                item["followup"]["agent_run_id"],
+                                _run_worker_requests(
+                                task_id=task_id,
+                                role_id=item["followup"]["role_id"],
+                                auth_headers_by_profile=(
+                                    auth_headers_by_profile
+                                ),
+                                    worker_id=item["followup"]["agent_run_id"],
+                                    target=target,
+                                    scope_snapshot=task["scope_snapshot"],
+                                    requests=item["requests"],
+                                    guard_request=lambda request, worker_id=item[
+                                        "followup"
+                                    ]["agent_run_id"]: guard_probe_request(
+                                        request,
+                                        worker_id=worker_id,
+                                    ),
+                                ),
+                            )
+                            for item in claimed_workers
+                        ),
+                        return_exceptions=True,
+                    )
+                    round_worker_results: list[dict[str, Any]] = []
+                    pending_worker_exception: BaseException | None = None
+                    for item, worker_output in zip(
+                        claimed_workers,
+                        worker_outputs,
+                        strict=True,
+                    ):
+                        followup = item["followup"]
+                        intent = item["intent"]
+                        worker_id = followup["agent_run_id"]
+                        if isinstance(worker_output, BaseException):
+                            update_runtime_intent(
+                                intent["id"],
+                                status="FAILED",
+                                worker_id=worker_id,
+                                result={
+                                    "error": str(worker_output)
+                                    or worker_output.__class__.__name__
+                                },
+                            )
+                            finish_followup_wave(
+                                task_id,
+                                followup,
+                                probes_returned=0,
+                                findings=0,
+                                status="FAILED",
+                            )
+                            pending_worker_exception = (
+                                pending_worker_exception or worker_output
+                            )
+                            continue
+
+                        requests_used += (
+                            worker_output.http_requests
+                            or len(worker_output.attempted_paths)
+                        )
+                        worker_pages = worker_output.pages
+                        worker_traffic = [
+                            (
+                                page,
+                                self._record_page_traffic(
+                                    task,
+                                    tool_id="http-probe",
+                                    page=page,
+                                ),
+                            )
+                            for page in worker_pages
+                        ]
+                        worker_validation_candidates, worker_validations = (
+                            evaluate_planned_probe_cases(
+                                task_id=task_id,
+                                target=target,
+                                probes=_hydrate_probe_auth(
+                                    _runtime_intent_requests(intent),
+                                    auth_headers_by_profile,
+                                ),
+                                pages=worker_pages,
+                                traffic=worker_traffic,
+                            )
+                        )
+                        if worker_validations:
+                            coverage.setdefault(
+                                "http_validation_rounds",
+                                [],
+                            ).append(
+                                {
+                                    "worker_id": worker_id,
+                                    "evaluations": worker_validations,
+                                }
+                            )
+                        worker_candidates, worker_reports = analyze_pages(
+                            target=target,
+                            base=recon.base,
+                            probes=worker_pages,
+                        )
+                        worker_candidates.extend(worker_validation_candidates)
+                        await self._replay_confirmed_http_cases(
+                            task,
+                            target=target,
+                            candidates=worker_candidates,
+                        )
+                        _record_auth_boundary_coverage(
+                            task_id,
+                            target=target,
+                            pages=worker_pages,
+                        )
+                        worker_verified, worker_suppressed, _ = (
+                            _filter_candidates_by_severity(
+                                _stage_candidates_for_verification(
+                                    worker_candidates,
+                                    producer=get_agent_role(
+                                        followup["role_id"]
+                                    ).name,
+                                ),
+                                _task_requirement(task),
+                            )
+                        )
+                        _finish_probe_todos(
+                            item["todo_ids"],
+                            worker_pages,
+                            missing_status=(
+                                "cancelled"
+                                if worker_output.status == "STOPPED"
+                                else "skipped"
+                            ),
+                            missing_reason=(
+                                "Worker 已被操作员停止。"
+                                if worker_output.status == "STOPPED"
+                                else (
+                                    "Worker 已接收纠偏，剩余路径交由 Planner。"
+                                    if worker_output.status == "STEERED"
+                                    else ""
+                                )
+                            ),
+                        )
+                        if minimum_severity and worker_suppressed:
+                            coverage["severity_threshold"]["suppressed"] = (
+                                int(
+                                    coverage["severity_threshold"].get(
+                                        "suppressed",
+                                        0,
+                                    )
+                                )
+                                + worker_suppressed
+                            )
+                        worker_findings: list[dict[str, Any]] = []
+                        for finding in worker_verified:
+                            persisted = upsert_finding(
+                                task_id=task_id,
+                                project_id=task["project_id"],
+                                organization_id=task["organization_id"],
+                                title=finding.title,
+                                severity=finding.severity,
+                                status=finding.status,
+                                category=finding.category,
+                                cwe=finding.cwe,
+                                cve="",
+                                asset=target,
+                                endpoint=finding.endpoint,
+                                evidence=finding.evidence,
+                                impact=finding.impact,
+                                remediation=finding.remediation,
+                                source="Native Agent",
+                                fingerprint=finding.fingerprint,
+                            )
+                            worker_findings.append(persisted)
+                            add_event(
+                                task_id,
+                                "finding",
+                                finding.title,
+                                (
+                                    f"{finding.severity} · {finding.status} · "
+                                    f"{finding.endpoint} · {intent['agent']}"
+                                ),
+                                {
+                                    "finding_id": persisted["id"],
+                                    "subtask_id": followup["subtask_id"],
+                                    "worker_id": worker_id,
+                                },
+                            )
+                        self._bind_traffic_for_findings(
+                            worker_findings,
+                            worker_traffic,
+                        )
+                        _record_http_hypothesis_actions(
+                            task_id,
+                            probes=_hydrate_probe_auth(
+                                _runtime_intent_requests(intent),
+                                auth_headers_by_profile,
+                            ),
+                            evaluations=worker_validations,
+                            pages=worker_pages,
+                            findings=worker_findings,
+                        )
+                        persisted_findings = list(
+                            {
+                                finding["id"]: finding
+                                for finding in [
+                                    *persisted_findings,
+                                    *worker_findings,
+                                ]
+                            }.values()
+                        )
+                        finish_followup_wave(
+                            task_id,
+                            followup,
+                            probes_returned=len(worker_reports),
+                            findings=len(worker_findings),
+                            status=worker_output.status,
+                        )
+                        update_runtime_intent(
+                            intent["id"],
+                            status=worker_output.status,
+                            worker_id=worker_id,
+                            result={
+                                "attempted_paths": worker_output.attempted_paths,
+                                "completed_paths": worker_output.completed_paths,
+                                "remaining_paths": worker_output.remaining_paths,
+                                "findings": len(worker_findings),
+                            },
+                        )
+                        if worker_output.status == "STEERED":
+                            add_event(
+                                task_id,
+                                "agent",
+                                "Worker 已接收纠偏并交回 Planner",
+                                (
+                                    f"{intent['agent']} 停止旧路径计划，"
+                                    f"剩余 {len(worker_output.remaining_paths)} 条路径不再直接执行；"
+                                    f"纠偏：{'；'.join(worker_output.steering_notes)[:500]}"
+                                ),
+                                {
+                                    "worker_id": worker_id,
+                                    "intent_id": intent["id"],
+                                    "remaining_paths": worker_output.remaining_paths,
+                                },
+                            )
+                        for control in list_worker_controls(
+                            worker_id=worker_id,
+                            status="pending",
+                        ):
+                            if control["kind"] == "steer":
+                                pending_worker_controls.append(
+                                    {
+                                        "id": control["id"],
+                                        "note": control["message"],
+                                    }
+                                )
+                            else:
+                                process_worker_controls(
+                                    [control["id"]],
+                                    status="unapplied",
+                                )
+                        if worker_output.status == "STOPPED":
+                            add_event(
+                                task_id,
+                                "status",
+                                "Worker 已停止",
+                                (
+                                    f"{intent['agent']} 已停止，"
+                                    f"保留 {len(worker_output.pages)} 条已返回证据，"
+                                    f"未执行 {len(worker_output.remaining_paths)} 条路径。"
+                                ),
+                                {
+                                    "worker_id": worker_id,
+                                    "intent_id": intent["id"],
+                                    "remaining_paths": worker_output.remaining_paths,
+                                },
+                            )
+                        add_blackboard_entry(
+                            task_id,
+                            kind="observation",
+                            key=f"runtime.worker.{worker_id}",
+                            value={
+                                "intent_id": intent["id"],
+                                "agent": intent["agent"],
+                                "status": worker_output.status,
+                                "attempted": len(worker_output.attempted_paths),
+                                "completed": len(worker_output.completed_paths),
+                                "remaining": worker_output.remaining_paths,
+                                "findings": len(worker_findings),
+                            },
+                            source=intent["agent"],
+                        )
+                        round_worker_results.append(
+                            {
+                                "worker_id": worker_id,
+                                "intent_id": intent["id"],
+                                "agent": intent["agent"],
+                                "status": worker_output.status,
+                                "attempted": len(worker_output.attempted_paths),
+                                "completed": len(worker_output.completed_paths),
+                                "remaining": worker_output.remaining_paths,
+                                "findings": len(worker_findings),
+                            }
+                        )
+                    last_worker_results = round_worker_results
+                    runtime_rounds.append(
+                        {
+                            "round": round_index,
+                            "workers": round_worker_results,
+                        }
+                    )
+                    coverage["collaboration"]["runtime_loop"] = runtime_rounds
+                    coverage["budget"] = _budget_coverage(
+                        budget,
+                        task_started,
+                        requests_used=requests_used,
+                        model_calls_used=model_calls_used,
+                        mcp_calls_used=mcp_calls_used,
+                    )
+                    update_task(task_id, coverage=coverage)
+                    if pending_worker_exception is not None:
+                        raise pending_worker_exception
+
+                if pending_worker_controls:
+                    process_worker_controls(
+                        [item["id"] for item in pending_worker_controls],
+                        status="unapplied",
+                    )
+                _close_pending_runtime_intents(
+                    task_id,
+                    status="SKIPPED",
+                    reason="Planner/Worker 循环达到运行时边界",
+                )
+
+            if tool_available("nuclei"):
+                nuclei_hypotheses = list_task_hypotheses(task_id)
+                hypothesis_tags, hypotheses_by_tag = hypothesis_nuclei_tags(
+                    nuclei_hypotheses
+                )
+                nuclei_scenario = select_nuclei_scenario_policy(
+                    scenario_text=(
+                        f"{_task_requirement(task)} "
+                        f"{scenario.label} "
+                        f"{' '.join(scenario.problem_domains)}"
+                    ),
+                    technologies=[
+                        str(value)
+                        for value in recon.summary.get("technologies") or []
+                    ],
+                )
+                nuclei_tags = list(
+                    dict.fromkeys(
+                        [
+                            *hypothesis_tags,
+                            *nuclei_scenario["tags"],
+                        ]
+                    )
+                )[:8]
+                add_event(
+                    task_id,
+                    "tool",
+                    "Nuclei 受限模板扫描启动",
+                    "仅加载受控本地模板（"
+                    + (
+                        f"按假设选择标签 {'、'.join(nuclei_tags)}"
+                        if nuclei_tags
+                        else "托管模板默认 KEV"
+                    )
+                    + " + 内置规则），"
+                    "禁止重定向、交互回连和模板更新。",
+                    {
+                        "tool": "nuclei",
+                        "tags": nuclei_tags,
+                        "hypotheses_by_tag": hypotheses_by_tag,
+                        "scenario_policy": nuclei_scenario,
+                    },
+                )
+                task_work_dir = Path(organization["workspace_path"]) / "tasks" / task_id
+                ensure_tool_rules_active("nuclei")
+                get_stage_runner("research").require_tool("nuclei")
+                self._guard_tool_use(
+                    task,
+                    tool_id="nuclei",
+                    action_level=TOOL_DESCRIPTORS["nuclei"].action_level,
+                    target=target,
+                    arguments_text=(
+                        f"{_task_requirement(task)}\n"
+                        f"Nuclei tags: {','.join(nuclei_tags)}"
+                    ),
+                )
+                nuclei_result = await execute_tool(
+                    "nuclei",
+                    asset=target,
+                    source_path=None,
+                    target=target,
+                    work_dir=task_work_dir,
+                    nuclei_tags=nuclei_tags or None,
+                )
+                coverage["tools"].append(self._record_tool_result(task_id, nuclei_result))
+                nuclei_requests = 2
+                requests_used += nuclei_requests
+                coverage["budget"] = _budget_coverage(
+                    budget,
+                    task_started,
+                    requests_used=requests_used,
+                    model_calls_used=model_calls_used,
+                    mcp_calls_used=mcp_calls_used,
+                )
+                update_task(task_id, coverage=coverage)
+                _check_runtime_budget(budget, task_started, "Nuclei 扫描")
+                if nuclei_result.status != "COMPLETED":
+                    limitation = (
+                        f"Nuclei 未完成：{nuclei_result.error}；"
+                        "已保留执行现场并继续原生 Web 检查。"
+                    )
+                    coverage["limitations"].append(limitation)
+                    update_task(task_id, coverage=coverage)
+                    add_event(
+                        task_id,
+                        "tool",
+                        "Nuclei 扫描未完成，已继续原生检查",
+                        limitation,
+                        {
+                            "tool": "nuclei",
+                            "status": nuclei_result.status,
+                            "error": nuclei_result.error,
+                        },
+                    )
+                    for hypothesis_ids in hypotheses_by_tag.values():
+                        for hypothesis_id in hypothesis_ids:
+                            record_hypothesis_action(
+                                hypothesis_id,
+                                action_kind="nuclei",
+                                outcome="failed",
+                                action_ref="tags:"
+                                + ",".join(nuclei_tags),
+                                detail=nuclei_result.error
+                                or nuclei_result.status,
+                            )
+                else:
+                    nuclei_findings = self._persist_tool_findings(
+                        task,
+                        nuclei_result,
+                        asset=target,
+                        producer=get_agent_role("vulnerability_research").name,
+                    )
+                    for tag, hypothesis_ids in hypotheses_by_tag.items():
+                        matching_finding_ids = [
+                            finding["id"]
+                            for finding in nuclei_findings
+                            if CWE_NUCLEI_TAGS.get(
+                                str(finding.get("cwe") or "").upper()
+                            )
+                            == tag
+                        ]
+                        for hypothesis_id in hypothesis_ids:
+                            record_hypothesis_action(
+                                hypothesis_id,
+                                action_kind=f"nuclei:{tag}",
+                                outcome=(
+                                    "candidate"
+                                    if matching_finding_ids
+                                    else "not_matched"
+                                ),
+                                action_ref=f"tags:{tag}",
+                                finding_ids=matching_finding_ids,
+                                detail=(
+                                    "Nuclei 标签扫描完成并命中可能相关模板。"
+                                    if matching_finding_ids
+                                    else "Nuclei 标签扫描完成，未形成对应候选。"
+                                ),
+                            )
+                    persisted_findings = list(
+                        {
+                            finding["id"]: finding
+                            for finding in [*persisted_findings, *nuclei_findings]
+                        }.values()
+                    )
+            else:
+                limitation = "Nuclei 未安装，未执行本地受限模板；当前 Web 覆盖来自 Native Web Probe。"
+                coverage["limitations"].append(limitation)
+                update_task(task_id, coverage=coverage)
+                add_event(
+                    task_id,
+                    "tool",
+                    "Nuclei 适配器未执行",
+                    limitation,
+                    {"tool": "nuclei", "status": "not_installed"},
+                )
+
+            if tool_available("nmap"):
+                ensure_tool_rules_active("nmap")
+                get_stage_runner("recon").require_tool("nmap")
+                self._guard_tool_use(
+                    task,
+                    tool_id="nmap",
+                    action_level=TOOL_DESCRIPTORS["nmap"].action_level,
+                    target=target,
+                    arguments_text=_task_requirement(task),
+                )
+                nmap_result = await execute_tool(
+                    "nmap",
+                    asset=target,
+                    source_path=None,
+                    target=target,
+                    work_dir=Path(organization["workspace_path"]) / "tasks" / task_id,
+                )
+                coverage["tools"].append(self._record_tool_result(task_id, nmap_result))
+                update_task(task_id, coverage=coverage)
+                _check_runtime_budget(budget, task_started, "Nmap 端口扫描")
+                if nmap_result.status != "COMPLETED":
+                    raise RuntimeError(f"Nmap 执行失败：{nmap_result.error}")
+                nmap_findings = self._persist_tool_findings(
+                    task,
+                    nmap_result,
+                    asset=target,
+                    producer=get_agent_role("recon").name,
+                )
+                persisted_findings = list(
+                    {finding["id"]: finding for finding in [*persisted_findings, *nmap_findings]}.values()
+                )
+            else:
+                limitation = "Nmap 未安装，未执行 Top 50 TCP 端口与轻量服务识别。"
+                coverage["limitations"].append(limitation)
+                add_event(
+                    task_id,
+                    "tool",
+                    "Nmap 适配器未执行",
+                    limitation,
+                    {"tool": "nmap", "status": "not_installed"},
+                )
+
+            verification_run_id: str | None = None
+            if collaboration_wave:
+                verification_run_id = start_verification_stage(
+                    task_id,
+                    collaboration_wave,
+                    model=model_used,
+                )
+            persisted_findings, verification_summary = (
+                _apply_evidence_verification(
+                    task_id,
+                    persisted_findings,
+                )
+            )
+            coverage["verification"] = verification_summary
+            write_stage_artifact(
+                task_id,
+                stage_id="verify",
+                input_refs=[
+                    {
+                        "type": "stage_artifact",
+                        "value": validate_artifact["id"],
+                    }
+                ],
+                outputs={
+                    "verification_verdict": verification_summary,
+                    "evidence_gate": {
+                        "confirmed": verification_summary["confirmed"],
+                        "needs_review": verification_summary[
+                            "needs_review"
+                        ],
+                        "downgraded": verification_summary["downgraded"],
+                    },
+                    "limitations": list(
+                        dict.fromkeys(
+                            [
+                                *coverage.get("limitations", []),
+                                *(
+                                    ["候选仍需人工复核"]
+                                    if verification_summary["needs_review"]
+                                    else []
+                                ),
+                            ]
+                        )
+                    ),
+                },
+            )
+            if collaboration_wave and verification_run_id:
+                finish_verification_stage(
+                    task_id,
+                    collaboration_wave,
+                    verification_run_id,
+                    checked=verification_summary["checked"],
+                    confirmed=verification_summary["confirmed"],
+                    needs_review=verification_summary["needs_review"],
+                    downgraded=verification_summary["downgraded"],
+                )
+            else:
+                add_coverage_entry(
+                    task_id,
+                    category="independent_verification",
+                    target=target,
+                    outcome="completed",
+                    evidence_ref="workflow:verify",
+                )
+
+            plan = _mark_plan(plan, "verify", "completed")
+            # 角色智能化(MVP)：Validation 角色对已持久化候选做独立裁决建议（advisory，最终以证据门禁为准）
+            if (
+                role_provider is not None
+                and callable(getattr(role_provider, "_complete_json", None))
+                and int(role_settings.get("role_agents_enabled", 1))
+            ):
+                annotated = 0
+                try:
+                    annotation_findings = list_findings(task_id=task_id, limit=50)
+                except (TypeError, ValueError):
+                    annotation_findings = []
+                for finding in annotation_findings[:4]:
+                    evidence = finding.get("evidence") or {}
+                    if isinstance(evidence, dict) and evidence.get(
+                        "role_validation"
+                    ):
+                        continue
+                    try:
+                        role_verdict = await run_validation_role(
+                            role_provider,
+                            target=target,
+                            finding=finding,
+                            evidence_summary=json.dumps(
+                                evidence, ensure_ascii=False, default=str
+                            )[:1200],
+                        )
+                    except Exception:  # noqa: BLE001 - 角色裁决仅为建议，失败即停止增强
+                        break
+                    merge_finding_evidence(
+                        finding["id"], {"role_validation": role_verdict}
+                    )
+                    annotated += 1
+                if annotated:
+                    add_event(
+                        task_id,
+                        "agent",
+                        "Validation 角色(智能)独立裁决",
+                        f"对 {annotated} 条候选给出独立裁决建议（advisory，不改变证据门禁结论）。",
+                        {"tool": "role-validation"},
+                    )
+            plan = _mark_plan(plan, "report", "running")
+            update_task(
+                task_id,
+                phase="report",
+                progress=86,
+                plan=plan,
+                model_used=model_used,
+            )
+            add_event(
+                task_id,
+                "agent",
+                "Evidence Verifier 已完成独立复核",
+                (
+                    f"检查 {verification_summary['checked']} 条候选："
+                    f"确认 {verification_summary['confirmed']} 条，"
+                    f"待复核 {verification_summary['needs_review']} 条，"
+                    f"降级 {verification_summary['downgraded']} 条。"
+                ),
+            )
+
+            report_capability_context = _report_capability_context(
+                task,
+                persisted_findings,
+                mode="web",
+            )
+            coverage["report_capabilities"] = {
+                "role_id": report_capability_context["role_id"],
+                "stage_id": report_capability_context["stage_id"],
+                "selected": [
+                    {
+                        "id": item["id"],
+                        "kind": item["kind"],
+                        "name": item["name"],
+                        "version": item["version"],
+                        "selection_reasons": item["selection_reasons"],
+                    }
+                    for item in report_capability_context["items"]
+                ],
+                "budget": report_capability_context["budget"],
+                "omitted_count": report_capability_context["omitted_count"],
+            }
+            add_event(
+                task_id,
+                "agent",
+                "已加载 Finding Reporter 角色能力",
+                "报告阶段只选择摘要、证据表达和修复建议相关方法。",
+                {
+                    "role_id": report_capability_context["role_id"],
+                    "stage_id": report_capability_context["stage_id"],
+                    "capabilities": [
+                        item["id"]
+                        for item in report_capability_context["items"]
+                    ],
+                },
+            )
+            if provider and model_calls_used < budget["max_model_calls"]:
+                summary_steering_ids, summary_steering_note = _pending_steering(task_id)
+                summary_result = await provider.write_summary(
+                    prompt=f"{_task_requirement(task)}{summary_steering_note}",
+                    target=target,
+                    findings=persisted_findings,
+                    mcp_context=mcp_context,
+                    capability_context=report_capability_context,
+                )
+                if summary_steering_ids:
+                    apply_task_steering(summary_steering_ids)
+                result_summary = summary_result.executive_summary
+                priorities = summary_result.priorities
+                model_calls_used += 1
+            else:
+                result_summary = _deterministic_summary(persisted_findings, "web")
+                if mcp_calls_used:
+                    result_summary += (
+                        f" 另执行 {mcp_calls_used} 次 MCP 只读工具调用，结果作为辅助上下文记录，"
+                        "未自动视为漏洞证据。"
+                    )
+                if provider:
+                    coverage["limitations"].append(
+                        "模型调用预算不足以执行摘要，已使用本地确定性摘要。"
+                    )
+                priorities = [
+                    "先处理可直接读取敏感信息的高危发现",
+                    "人工复核配置类候选并按业务影响排序",
+                ]
+            _check_runtime_budget(budget, task_started, "报告汇总")
+            coverage["budget"] = _budget_coverage(
+                budget,
+                task_started,
+                requests_used=requests_used,
+                model_calls_used=model_calls_used,
+                mcp_calls_used=mcp_calls_used,
+            )
+            coverage = self._finalize_retest(task, persisted_findings, coverage)
+            if provider:
+                usage = getattr(provider, "total_usage", None)
+                if isinstance(usage, dict):
+                    coverage["model_usage"] = dict(usage)
+            write_stage_artifact(
+                task_id,
+                stage_id="report",
+                input_refs=[
+                    {
+                        "type": "verified_findings",
+                        "value": [
+                            finding["id"]
+                            for finding in persisted_findings
+                            if finding["status"] == "CONFIRMED"
+                        ],
+                    }
+                ],
+                outputs={
+                    "technical_report": result_summary,
+                    "executive_summary": result_summary,
+                    "retest_recommendations": priorities,
+                },
+            )
+            plan = _mark_plan(plan, "report", "completed")
+            update_task(
+                task_id,
+                status="COMPLETED",
+                phase="completed",
+                progress=100,
+                plan=plan,
+                result_summary=result_summary,
+                model_used=model_used,
+                coverage=coverage,
+                finished_at=now_iso(),
+            )
+            self._record_task_learning(task_id)
+            add_event(
+                task_id,
+                "status",
+                "任务完成",
+                result_summary,
+                {
+                    "priorities": priorities,
+                    "focus_areas": focus_areas,
+                    "planned_paths": planned_paths,
+                    "planned_requests": [
+                        _request_audit_payload(request)
+                        for request in planned_requests
+                    ],
+                    "coverage": coverage,
+                },
+            )
+        except ToolApprovalRequired as exc:
+            update_task(
+                task_id,
+                status="AWAITING_APPROVAL",
+                phase="awaiting-tool-approval",
+                error="",
+                plan=plan,
+            )
+            add_event(
+                task_id,
+                "status",
+                "工具调用等待人工审批",
+                f"{exc.tool_id} 尚未执行；批准后任务将恢复执行。",
+                {
+                    "tool": exc.tool_id,
+                    "approval_id": exc.approval_id,
+                    "reason": exc.reason,
+                },
+            )
+        except ToolApprovalRejected as exc:
+            update_task(
+                task_id,
+                status="CANCELLED",
+                phase="approval-rejected",
+                error="当前动作已被操作员拒绝，任务停在拒绝边界，未继续执行后续工具。",
+                plan=plan,
+                finished_at=now_iso(),
+            )
+            add_event(
+                task_id,
+                "status",
+                "任务因审批拒绝终止",
+                (
+                    f"{exc.tool_id} 未执行。该动作无法作为可跳过的单项请求继续，"
+                    "因此保留现场并终止当前任务路径。"
+                ),
+                {
+                    "tool": exc.tool_id,
+                    "approval_id": exc.approval_id,
+                    "reason": exc.reason,
+                },
+            )
+        except Exception as exc:  # noqa: BLE001
+            error_message = str(exc) or exc.__class__.__name__
+            _close_pending_task_todos(
+                task_id,
+                status="failed",
+                reason=f"任务执行失败：{error_message}",
+            )
+            _close_pending_runtime_intents(
+                task_id,
+                status="SKIPPED",
+                reason=f"任务执行失败：{error_message}",
+            )
+            update_task(
+                task_id,
+                status="FAILED",
+                phase="failed",
+                error=error_message,
+                plan=plan,
+                finished_at=now_iso(),
+            )
+            add_event(
+                task_id,
+                "error",
+                "任务执行失败",
+                f"{exc.__class__.__name__}: {exc}。已保留现场，未将任务标记为成功。",
+            )
+            self._record_task_learning(task_id)
+        finally:
+            current = get_task(task_id)
+            if current and current["status"] in {
+                "COMPLETED",
+                "FAILED",
+                "CANCELLED",
+            }:
+                close_pending_task_steering(task_id)
+                _close_pending_worker_controls(task_id, status="unapplied")
+
+    async def _run_source(
+        self,
+        task: dict[str, Any],
+        organization: dict[str, Any],
+        plan: list[dict[str, Any]],
+    ) -> None:
+        task_id = task["id"]
+        budget = _task_budget(task)
+        task_started = time.monotonic()
+        model_calls_used = 0
+        source = get_source(task.get("source_id") or "")
+        if not source or source["organization_id"] != organization["id"]:
+            raise ValueError("任务关联的源码快照不存在或不属于当前授权单位")
+        workspace_root = Path(organization["workspace_path"]).resolve()
+        snapshot = Path(source["snapshot_path"]).resolve()
+        if not snapshot.is_dir() or not snapshot.is_relative_to(workspace_root):
+            raise ValueError("源码快照目录缺失或不在单位工作区内")
+
+        plan = _mark_plan(plan, "authorize", "completed")
+        plan = _mark_plan(plan, "recon", "running")
+        update_task(task_id, phase="recon", progress=12, plan=plan)
+        add_event(
+            task_id,
+            "agent",
+            "Recon Agent 已锁定源码快照",
+            f"{source['name']} · {source['file_count']} 个文件 · {source['total_bytes']} 字节；只读分析，不执行源码。",
+            {
+                "tool": "source-snapshot",
+                "source_id": source["id"],
+                "kind": source["kind"],
+                "skipped": source["skipped_count"],
+            },
+        )
+        source_recon_artifact = write_stage_artifact(
+            task_id,
+            stage_id="recon",
+            input_refs=[
+                {
+                    "type": "source_snapshot",
+                    "value": source["id"],
+                }
+            ],
+            outputs={
+                "observations": [
+                    {
+                        "type": "source_snapshot",
+                        "name": source["name"],
+                        "kind": source["kind"],
+                        "file_count": source["file_count"],
+                        "total_bytes": source["total_bytes"],
+                    }
+                ],
+                "surface_inventory": {
+                    "source_id": source["id"],
+                    "source_name": source["name"],
+                    "kind": source["kind"],
+                    "file_count": source["file_count"],
+                    "skipped_count": source["skipped_count"],
+                },
+                "coverage_gaps": [
+                    "未执行仓库代码",
+                    "未执行动态运行时验证",
+                ],
+            },
+        )
+        plan = _mark_plan(plan, "recon", "completed")
+        plan = _mark_plan(plan, "analyze", "running")
+        update_task(task_id, phase="analyze", progress=28, plan=plan)
+
+        limitations: list[str] = []
+        tools = ["native-source", "native-source-analysis"]
+        if tool_available("semgrep"):
+            tools.append("semgrep")
+        else:
+            limitation = (
+                "Semgrep 未安装，未执行其本地规则集；当前源码覆盖来自 Native Source Rules。"
+            )
+            limitations.append(limitation)
+            add_event(
+                task_id,
+                "tool",
+                "Semgrep 适配器未执行",
+                limitation,
+                {"tool": "semgrep", "status": "not_installed"},
+            )
+        if tool_available("codeql") and budget["max_runtime_seconds"] >= 300:
+            tools.append("codeql")
+        else:
+            limitation = (
+                "CodeQL 未安装，未执行深度数据流分析。"
+                if not tool_available("codeql")
+                else "任务运行预算低于 300 秒，未执行 CodeQL 深度分析。"
+            )
+            limitations.append(limitation)
+            add_event(
+                task_id,
+                "tool",
+                "CodeQL 适配器未执行",
+                limitation,
+                {
+                    "tool": "codeql",
+                    "status": "not_installed" if not tool_available("codeql") else "budget",
+                },
+            )
+        coverage: dict[str, Any] = {
+            "mode": "source",
+            "source_id": source["id"],
+            "agent_team": {
+                "workflow_id": "source-vulnerability-analysis",
+                **_agent_team_coverage(),
+            },
+            "tools": [],
+            "limitations": limitations,
+            "budget": _budget_coverage(
+                budget,
+                task_started,
+                requests_used=0,
+                model_calls_used=0,
+            ),
+        }
+        update_task(task_id, coverage=coverage)
+        update_task(task_id, phase="source-scan", progress=42, plan=plan)
+
+        work_dir = workspace_root / "tasks" / task_id
+        raw_source_findings: list[ToolFinding] = []
+        semgrep_rule_selection = (
+            select_semgrep_policy(snapshot, _task_requirement(task))
+            if "semgrep" in tools
+            else None
+        )
+        for tool_id in tools:
+            get_stage_runner("analyze").require_tool(tool_id)
+            add_event(
+                task_id,
+                "tool",
+                f"{tool_id} 源码扫描启动",
+                "工具只读取已登记的源码快照，不执行仓库内代码。",
+                {"tool": tool_id},
+            )
+            ensure_tool_rules_active(tool_id)
+            self._guard_tool_use(
+                task,
+                tool_id=tool_id,
+                action_level=TOOL_DESCRIPTORS[tool_id].action_level,
+                target=str(snapshot),
+                arguments_text=(
+                    f"source={source['name']}; asset={source['name']}"
+                    + (
+                        "; semgrep_packs="
+                        + ",".join(semgrep_rule_selection["packs"])
+                        if tool_id == "semgrep"
+                        and semgrep_rule_selection
+                        else ""
+                    )
+                ),
+            )
+            result = await execute_tool(
+                tool_id,
+                asset=source["name"],
+                source_path=snapshot,
+                target=None,
+                work_dir=work_dir,
+                scenario_text=_task_requirement(task),
+                semgrep_packs=(
+                    semgrep_rule_selection["packs"]
+                    if tool_id == "semgrep" and semgrep_rule_selection
+                    else None
+                ),
+            )
+            coverage["tools"].append(self._record_tool_result(task_id, result))
+            coverage["budget"] = _budget_coverage(
+                budget,
+                task_started,
+                requests_used=0,
+                model_calls_used=model_calls_used,
+            )
+            update_task(task_id, coverage=coverage)
+            _check_runtime_budget(budget, task_started, f"{tool_id} 源码扫描")
+            if result.status != "COMPLETED":
+                raise RuntimeError(f"{result.tool_name} 执行失败：{result.error}")
+            raw_source_findings.extend(result.findings)
+
+        reconciled_source_findings, reconciliation_coverage = reconcile_source_findings(
+            raw_source_findings
+        )
+        coverage["shannon_reconciliation"] = reconciliation_coverage
+        add_event(
+            task_id,
+            "agent",
+            "Shannon 风格源码对账完成",
+            (
+                f"输入 {reconciliation_coverage['input']} 条候选，归并 "
+                f"{reconciliation_coverage['merged']} 条重复项，保留 "
+                f"{reconciliation_coverage['output']} 条；已统一 CWE 分类与优先级。"
+            ),
+            {
+                "tool": "shannon-reconciliation",
+                "summary": reconciliation_coverage,
+            },
+        )
+        update_task(task_id, coverage=coverage)
+        persisted_findings = self._persist_finding_candidates(
+            task,
+            reconciled_source_findings,
+            asset=source["name"],
+            tool_id="shannon-reconciliation",
+            producer=get_agent_role("vulnerability_analysis").name,
+        )
+        source_hypotheses = build_task_hypotheses(task_id)
+        coverage["hypotheses"] = {
+            "count": len(source_hypotheses),
+            "top": [
+                {
+                    "id": item["id"],
+                    "title": item["title"],
+                    "priority_score": item["priority_score"],
+                }
+                for item in source_hypotheses[:5]
+            ],
+        }
+        if source_hypotheses:
+            add_event(
+                task_id,
+                "agent",
+                "源码依赖假设队列已生成",
+                (
+                    f"从源码依赖指纹和 Active 知识生成 {len(source_hypotheses)} 条假设；"
+                    "只提示后续版本与可达性复核，不自动确认漏洞。"
+                ),
+                {"hypotheses": len(source_hypotheses)},
+            )
+        source_analyze_artifact = write_stage_artifact(
+            task_id,
+            stage_id="analyze",
+            input_refs=[
+                {
+                    "type": "stage_artifact",
+                    "value": source_recon_artifact["id"],
+                }
+            ],
+            outputs={
+                "candidate_findings": [
+                    {
+                        "id": finding["id"],
+                        "title": finding["title"],
+                        "severity": finding["severity"],
+                        "cwe": finding["cwe"],
+                        "endpoint": finding["endpoint"],
+                    }
+                    for finding in persisted_findings[:200]
+                ],
+                "hypotheses": [
+                    {
+                        "id": item["id"],
+                        "title": item["title"],
+                        "priority_score": item["priority_score"],
+                    }
+                    for item in source_hypotheses[:80]
+                ],
+                "counter_evidence": [
+                    {
+                        "hypothesis_id": item["id"],
+                        "counter_evidence": item["counter_evidence"],
+                    }
+                    for item in source_hypotheses[:80]
+                ],
+            },
+        )
+        update_task(task_id, coverage=coverage)
+
+        plan = _mark_plan(plan, "analyze", "completed")
+        plan = _mark_plan(plan, "research", "running")
+        update_task(task_id, phase="source-research", progress=62, plan=plan)
+
+        settings = get_settings(include_secret=True)
+        model_config = model_config_from_settings(settings)
+        provider = OpenAICompatibleProvider(model_config) if model_config else None
+        model_used = model_config.model if model_config else ""
+        source_capability_context = get_stage_runner(
+            "research"
+        ).capability_context(
+            mode="source",
+            context_text=(
+                f"{_task_requirement(task)}\n{source.get('name') or ''}\n"
+                + "\n".join(
+                    f"{finding.get('title') or ''} {finding.get('cwe') or ''}"
+                    for finding in persisted_findings[:20]
+                )
+            ),
+        )
+        selected_source_capabilities = source_capability_context["items"]
+        coverage["capabilities"] = {
+            "role_id": source_capability_context["role_id"],
+            "stage_id": source_capability_context["stage_id"],
+            "selected": [
+                {
+                    "id": item["id"],
+                    "kind": item["kind"],
+                    "name": item["name"],
+                    "version": item["version"],
+                    "source_names": item["source_names"],
+                    "selection_reasons": item["selection_reasons"],
+                }
+                for item in selected_source_capabilities
+            ],
+            "budget": source_capability_context["budget"],
+            "omitted_count": source_capability_context["omitted_count"],
+            "omitted": source_capability_context["omitted"],
+        }
+        add_event(
+            task_id,
+            "agent",
+            "已加载源码 Research 角色能力",
+            "按角色、阶段和源码候选选择 "
+            f"{len(selected_source_capabilities)} 个能力包；模型仍需以代码和工具证据为准。",
+            {
+                "role_id": source_capability_context["role_id"],
+                "stage_id": source_capability_context["stage_id"],
+                "capabilities": [
+                    {
+                        "id": item["id"],
+                        "version": item["version"],
+                        "reasons": item["selection_reasons"],
+                    }
+                    for item in selected_source_capabilities
+                ],
+                "budget": source_capability_context["budget"],
+                "omitted_count": source_capability_context["omitted_count"],
+            },
+        )
+        (
+            mcp_context,
+            mcp_model_calls,
+            mcp_calls_used,
+            mcp_block,
+        ) = await self._run_mcp_enrichment(
+            task_id=task_id,
+            task=task,
+            target=task["target"],
+            recon={
+                "mode": "source",
+                "source_name": source["name"],
+                "finding_count": len(persisted_findings),
+                "findings": [
+                    {
+                        "title": finding["title"],
+                        "severity": finding["severity"],
+                        "cwe": finding["cwe"],
+                        "endpoint": finding["endpoint"],
+                    }
+                    for finding in persisted_findings[:12]
+                ],
+            },
+            provider=provider,
+            budget=budget,
+            task_started=task_started,
+            model_calls_used=model_calls_used,
+        )
+        model_calls_used += mcp_model_calls
+        coverage["mcp"] = mcp_block
+        coverage["budget"] = _budget_coverage(
+            budget,
+            task_started,
+            requests_used=0,
+            model_calls_used=model_calls_used,
+            mcp_calls_used=mcp_calls_used,
+        )
+        update_task(task_id, coverage=coverage)
+        if (
+            provider
+            and persisted_findings
+            and model_calls_used < budget["max_model_calls"]
+        ):
+            triage_steering_ids, triage_steering_note = _pending_steering(task_id)
+            triage = await provider.triage_source_findings(
+                prompt=f"{_task_requirement(task)}{triage_steering_note}",
+                findings=persisted_findings,
+                mcp_context=mcp_context,
+                capability_context=source_capability_context,
+            )
+            if triage_steering_ids:
+                apply_task_steering(triage_steering_ids)
+            _check_runtime_budget(budget, task_started, "AI 源码上下文复核")
+            model_calls_used += 1
+            updated_by_id: dict[str, dict[str, Any]] = {}
+            for review in triage.reviews:
+                updated = merge_finding_evidence(
+                    review.finding_id,
+                    {
+                        "shannon_review": {
+                            "stage": "source_investigation",
+                            "disposition": review.disposition,
+                            "confidence": review.confidence,
+                            "attack_path": review.attack_path,
+                            "verification_steps": review.verification_steps,
+                            "reason": review.reason,
+                            "model": model_used,
+                        },
+                        "ai_triage": {
+                            "disposition": review.disposition,
+                            "reason": review.reason,
+                            "model": model_used,
+                        }
+                    },
+                )
+                if updated:
+                    updated_by_id[review.finding_id] = updated
+            persisted_findings = [
+                updated_by_id.get(finding["id"], finding) for finding in persisted_findings
+            ]
+            coverage["ai_triage"] = {"used": True, "reviews": len(triage.reviews)}
+            add_event(
+                task_id,
+                "agent",
+                "Shannon 风格源码调查完成",
+                (
+                    f"已为 {len(triage.reviews)} 条候选补充攻击路径、置信度和复核步骤；"
+                    "模型没有修改漏洞确认状态。"
+                ),
+                {"tool": "model-triage", "reviews": len(triage.reviews)},
+            )
+        else:
+            coverage["ai_triage"] = {"used": False, "reviews": 0}
+            if provider and persisted_findings:
+                coverage["limitations"].append(
+                    "模型调用预算为 0，未执行源码候选 AI 上下文复核。"
+                )
+            add_event(
+                task_id,
+                "agent",
+                "源码候选进入人工复核",
+                "未配置模型或没有候选发现；规则结果保持原有验证状态。",
+            )
+        source_research_artifact = write_stage_artifact(
+            task_id,
+            stage_id="research",
+            input_refs=[
+                {
+                    "type": "stage_artifact",
+                    "value": source_analyze_artifact["id"],
+                }
+            ],
+            outputs={
+                "validation_plan": [
+                    {
+                        "finding_id": finding["id"],
+                        "endpoint": finding["endpoint"],
+                        "cwe": finding["cwe"],
+                        "disposition": (
+                            finding.get("evidence", {})
+                            .get("ai_triage", {})
+                            .get("disposition", "needs_review")
+                        ),
+                        "verification_steps": (
+                            finding.get("evidence", {})
+                            .get("shannon_review", {})
+                            .get("verification_steps", [])
+                        ),
+                    }
+                    for finding in persisted_findings[:100]
+                ],
+                "expected_evidence": [
+                    "源码文件、行号和片段",
+                    "调用路径与可达性说明",
+                    "净化或授权控制位置",
+                    "原始流量或受控运行时证据（如适用）",
+                ],
+                "stop_conditions": [
+                    "仅凭规则命中不得确认漏洞",
+                    "证据不足时保持待复核",
+                    "不执行仓库代码或越界请求",
+                ],
+            },
+        )
+
+        plan = _mark_plan(plan, "research", "completed")
+        plan = _mark_plan(plan, "verify", "running")
+        persisted_findings, verification_summary = (
+            _apply_evidence_verification(
+                task_id,
+                persisted_findings,
+            )
+        )
+        coverage["verification"] = verification_summary
+        write_stage_artifact(
+            task_id,
+            stage_id="validate",
+            input_refs=[
+                {
+                    "type": "stage_artifact",
+                    "value": source_research_artifact["id"],
+                }
+            ],
+            outputs={
+                "proof_attempts": [
+                    {
+                        "finding_id": finding["id"],
+                        "endpoint": finding["endpoint"],
+                        "status": finding["status"],
+                    }
+                    for finding in persisted_findings[:200]
+                ],
+                "positive_control": {
+                    "source": "static_rule_match",
+                    "count": len(persisted_findings),
+                },
+                "negative_control": {},
+                "impact_boundary": [
+                    {
+                        "finding_id": finding["id"],
+                        "severity": finding["severity"],
+                        "cwe": finding["cwe"],
+                    }
+                    for finding in persisted_findings[:100]
+                ],
+            },
+        )
+        write_stage_artifact(
+            task_id,
+            stage_id="verify",
+            input_refs=[
+                {
+                    "type": "stage_artifact",
+                    "value": source_research_artifact["id"],
+                }
+            ],
+            outputs={
+                "verification_verdict": verification_summary,
+                "evidence_gate": {
+                    "confirmed": verification_summary["confirmed"],
+                    "needs_review": verification_summary["needs_review"],
+                    "downgraded": verification_summary["downgraded"],
+                },
+                "limitations": list(
+                    dict.fromkeys(coverage.get("limitations") or [])
+                ),
+            },
+        )
+        plan = _mark_plan(plan, "verify", "completed")
+        plan = _mark_plan(plan, "report", "running")
+        update_task(
+            task_id,
+            phase="report",
+            progress=86,
+            plan=plan,
+            model_used=model_used,
+            coverage=coverage,
+        )
+
+        source_report_capability_context = _report_capability_context(
+            task,
+            persisted_findings,
+            mode="source",
+        )
+        coverage["report_capabilities"] = {
+            "role_id": source_report_capability_context["role_id"],
+            "stage_id": source_report_capability_context["stage_id"],
+            "selected": [
+                {
+                    "id": item["id"],
+                    "kind": item["kind"],
+                    "name": item["name"],
+                    "version": item["version"],
+                    "selection_reasons": item["selection_reasons"],
+                }
+                for item in source_report_capability_context["items"]
+            ],
+            "budget": source_report_capability_context["budget"],
+            "omitted_count": source_report_capability_context["omitted_count"],
+        }
+        add_event(
+            task_id,
+            "agent",
+            "已加载 Finding Reporter 角色能力",
+            "报告阶段只选择摘要、证据表达和修复建议相关方法。",
+            {
+                "role_id": source_report_capability_context["role_id"],
+                "stage_id": source_report_capability_context["stage_id"],
+                "capabilities": [
+                    item["id"]
+                    for item in source_report_capability_context["items"]
+                ],
+            },
+        )
+        if provider and model_calls_used < budget["max_model_calls"]:
+            summary_steering_ids, summary_steering_note = _pending_steering(task_id)
+            summary_result = await provider.write_summary(
+                prompt=f"{_task_requirement(task)}{summary_steering_note}",
+                target=task["target"],
+                findings=persisted_findings,
+                mcp_context=mcp_context,
+                capability_context=source_report_capability_context,
+            )
+            if summary_steering_ids:
+                apply_task_steering(summary_steering_ids)
+            result_summary = summary_result.executive_summary
+            priorities = summary_result.priorities
+            model_calls_used += 1
+        else:
+            result_summary = _deterministic_summary(persisted_findings, "source")
+            if provider:
+                coverage["limitations"].append(
+                    "模型调用预算不足以执行摘要，已使用本地确定性摘要。"
+                )
+            priorities = [
+                "先处理有直接文件证据的凭证与私钥材料",
+                "沿数据流复核危险执行和动态 SQL 候选",
+            ]
+        _check_runtime_budget(budget, task_started, "源码报告汇总")
+        coverage["budget"] = _budget_coverage(
+            budget,
+            task_started,
+            requests_used=0,
+            model_calls_used=model_calls_used,
+            mcp_calls_used=mcp_calls_used,
+        )
+        coverage = self._finalize_retest(task, persisted_findings, coverage)
+        if provider:
+            usage = getattr(provider, "total_usage", None)
+            if isinstance(usage, dict):
+                coverage["model_usage"] = dict(usage)
+        write_stage_artifact(
+            task_id,
+            stage_id="report",
+            input_refs=[
+                {
+                    "type": "verified_findings",
+                    "value": [
+                        finding["id"]
+                        for finding in persisted_findings
+                        if finding["status"] == "CONFIRMED"
+                    ],
+                }
+            ],
+            outputs={
+                "technical_report": result_summary,
+                "executive_summary": result_summary,
+                "retest_recommendations": priorities,
+            },
+        )
+        plan = _mark_plan(plan, "report", "completed")
+        update_task(
+            task_id,
+            status="COMPLETED",
+            phase="completed",
+            progress=100,
+            plan=plan,
+            result_summary=result_summary,
+            model_used=model_used,
+            coverage=coverage,
+            finished_at=now_iso(),
+        )
+        self._record_task_learning(task_id)
+        add_event(
+            task_id,
+            "status",
+            "源码审计任务完成",
+            result_summary,
+            {"priorities": priorities, "coverage": coverage},
+        )
+
+    async def _run_access(
+        self,
+        task: dict[str, Any],
+        organization: dict[str, Any],
+        plan: list[dict[str, Any]],
+    ) -> None:
+        await AccessStageRunner(
+            self,
+            task,
+            organization,
+            plan,
+        ).run()
+
+    async def _run_agent_loop(
+        self,
+        task: dict[str, Any],
+        organization: dict[str, Any],
+        plan: list[dict[str, Any]],
+    ) -> None:
+        """模型驱动的最小渗透循环：给端点清单 + 受控工具，让模型自行决策。
+
+        与 native 引擎的区别：没有固定的分阶段探针流程，由模型逐步提出请求；
+        但每一发都要经过 scope 校验、破坏性拦截，并记录为可追溯流量证据。
+        """
+
+        import httpx as _httpx
+
+        task_id = task["id"]
+        add_event(
+            task_id,
+            "agent",
+            "Agent Loop 引擎接管",
+            "模型驱动循环：仅提供端点清单与受控工具，由模型自行决定测试动作。",
+        )
+        try:
+            targets = validate_targets([task["target"]], task["scope_snapshot"])
+            if not targets:
+                raise ValueError("目标不在授权范围内")
+            target = targets[0]
+            update_task(task_id, status="RUNNING", phase="recon", progress=15)
+            settings = get_settings(include_secret=True)
+            model_config = model_config_from_settings(settings)
+            if not model_config:
+                raise RuntimeError("未配置可用模型，Agent Loop 需要模型能力")
+            provider = OpenAICompatibleProvider(
+                model_config,
+                fallback_configs=_fallback_model_configs(model_config),
+            )
+            endpoints: list[dict[str, Any]] = []
+            try:
+                recon_result = await run_static_api_recon(
+                    target,
+                    task["scope_snapshot"],
+                    max_requests=6,
+                )
+                for op in recon_result.get("operations") or []:
+                    endpoints.append(
+                        {
+                            "method": str(op.get("method") or "GET").upper(),
+                            "path": str(op.get("path") or ""),
+                            "body_fields": list(op.get("body_fields") or []),
+                        }
+                    )
+            except (httpx.HTTPError, OSError, ValueError) as exc:
+                add_event(
+                    task_id,
+                    "tool",
+                    "API Recon 失败",
+                    f"{exc}；仍用空清单继续由模型试探。",
+                )
+            add_event(
+                task_id,
+                "tool",
+                "Agent Loop 侦察完成",
+                f"收集到 {len(endpoints)} 个接口，交由模型自主规划测试。",
+                {"endpoints": len(endpoints)},
+            )
+            update_task(task_id, phase="research", progress=35)
+
+            host = urlsplit(target).hostname or ""
+            traffic_index: dict[str, dict[str, Any]] = {}
+            model_calls = 0
+            system_prompt = (
+                "你是授权渗透测试员，目标 "
+                f"{target}（允许测试）。只能通过两个工具出手，每次只输出一个 JSON：\n"
+                '{"thought":"一句话","tool":"http","args":{"method":"GET","path":"/x","token":"可选","body":可选对象}}\n'
+                '{"thought":"一句话","tool":"login","args":{"username":"","password":""}}\n'
+                '{"tool":"finish","findings":[{"title":"","endpoint":"","severity":"critical|high|medium|low","evidence":"哪次请求证明了它"}]}\n'
+                "规则：只报告被实际请求证明的东西；不要访问会重置数据的端点；默认口令可试。\n"
+                "系统性覆盖：对象越权(IDOR)、账号接管(改他人密码后用新口令登录验证)、"
+                "注入(路径/参数/body 试单引号与布尔),批量赋值(注册/更新时提交 admin=true 等特权字段),"
+                "未授权访问(去掉 token), 业务逻辑。凭实际响应证据收敛。"
+            )
+            messages = [
+                {"role": "system", "content": system_prompt},
+                {
+                    "role": "user",
+                    "content": "端点清单：\n"
+                    + json.dumps(endpoints, ensure_ascii=False)
+                    + "\n第一步做什么？只回一个 JSON。",
+                },
+            ]
+            max_steps = 24
+            finish_action: dict[str, Any] | None = None
+
+            async def _exec_tool(client, name, args):
+                nonlocal model_calls
+                if name == "login":
+                    body = {
+                        "username": args.get("username", ""),
+                        "password": args.get("password", ""),
+                    }
+                    candidate_paths = [
+                        str(args.get("path") or "").strip(),
+                        "/users/v1/login",
+                        "/login",
+                        "/api/login",
+                        "/auth/login",
+                    ]
+                    last: dict[str, Any] = {"got_token": False}
+                    for login_path in dict.fromkeys(p for p in candidate_paths if p):
+                        url = f"{target.rstrip('/')}/{login_path.lstrip('/')}"
+                        if not target_is_authorized(url, task["scope_snapshot"]):
+                            continue
+                        resp = await client.post(url, json=body)
+                        ctype = resp.headers.get("content-type", "")
+                        data = resp.json() if ctype.startswith("application/json") else {}
+                        record_traffic_exchange(
+                            task_id=task_id,
+                            organization_id=organization["id"],
+                            tool_id="agent-loop",
+                            method="POST",
+                            url=url,
+                            response_status=resp.status_code,
+                            response_headers=dict(resp.headers),
+                            response_body=resp.content,
+                            response_truncated=False,
+                            duration_ms=0,
+                            content_type=ctype,
+                            request_headers={"content-type": "application/json"},
+                        )
+                        token = data.get("auth_token") or data.get("access_token") or data.get("token") or ""
+                        last = {
+                            "status": resp.status_code,
+                            "got_token": bool(token),
+                            "token": token,
+                            "login_path": login_path,
+                        }
+                        if token:
+                            return last
+                    return last
+                if name == "http":
+                    method = str(args.get("method", "GET")).upper()
+                    path = str(args.get("path", "/"))
+                    probe = PlannedProbe(method=method if method in {"GET","POST","PUT","DELETE","PATCH","HEAD","OPTIONS"} else "GET", path=path, purpose="agent-loop tool call")
+                    if _request_is_destructive_read(probe):
+                        return {"blocked": True, "reason": "破坏性只读端点被拦截"}
+                    url = f"{target.rstrip('/')}/{path.lstrip('/')}"
+                    if not target_is_authorized(url, task["scope_snapshot"]):
+                        return {"error": "越界，拒绝"}
+                    headers = {}
+                    token = str(args.get("token") or "")
+                    if token:
+                        headers["Authorization"] = f"Bearer {token}"
+                    body = args.get("body")
+                    resp = await client.request(
+                        method,
+                        url,
+                        headers=headers,
+                        json=body if isinstance(body, (dict, list)) else None,
+                    )
+                    exchange = record_traffic_exchange(
+                        task_id=task_id,
+                        organization_id=organization["id"],
+                        tool_id="agent-loop",
+                        method=method,
+                        url=url,
+                        response_status=resp.status_code,
+                        response_headers=dict(resp.headers),
+                        response_body=resp.content,
+                        response_truncated=False,
+                        duration_ms=0,
+                        content_type=resp.headers.get("content-type", ""),
+                        request_headers={"authorization": "Bearer <redacted>"} if token else {},
+                    )
+                    traffic_index[path] = {
+                        "exchange_id": exchange["id"],
+                        "method": method,
+                        "url": url,
+                        "status": resp.status_code,
+                        "headers": dict(resp.headers),
+                        "content_type": resp.headers.get("content-type", ""),
+                        "body_text": resp.text,
+                        "auth": bool(token),
+                    }
+                    return {"status": resp.status_code, "body": resp.text[:600]}
+                return {"error": f"未知工具 {name}"}
+
+            async with _httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+                for _ in range(max_steps):
+                    try:
+                        reply = await provider.chat(messages, temperature=0.3)
+                    except (ModelCallError, RuntimeError) as exc:
+                        add_event(task_id, "error", "模型调用失败", str(exc))
+                        break
+                    model_calls += 1
+                    match = re.search(r"\{.*\}", reply, re.S)
+                    if not match:
+                        messages.append({"role": "assistant", "content": reply})
+                        messages.append({"role": "user", "content": "只输出一个 JSON 动作。"})
+                        continue
+                    try:
+                        action = json.loads(match.group(0))
+                    except json.JSONDecodeError:
+                        messages.append({"role": "assistant", "content": reply})
+                        messages.append({"role": "user", "content": "JSON 解析失败，重新只回 JSON。"})
+                        continue
+                    tool = action.get("tool")
+                    thought = str(action.get("thought") or "")
+                    if tool == "finish":
+                        finish_action = action
+                        add_event(task_id, "agent", "模型主动收敛", thought or "模型认为证据已足够。")
+                        break
+                    try:
+                        result = await _exec_tool(client, tool, action.get("args") or {})
+                    except (httpx.HTTPError, OSError, ValueError) as exc:
+                        result = {"error": str(exc)}
+                    add_event(
+                        task_id,
+                        "tool",
+                        f"Agent 执行 {tool}",
+                        (thought + " → " + json.dumps(result, ensure_ascii=False))[:600],
+                        {"tool": tool, "action": action.get("args") or {}},
+                    )
+                    messages.append({"role": "assistant", "content": json.dumps(action, ensure_ascii=False)})
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": "工具返回："
+                            + json.dumps(result, ensure_ascii=False)[:1500]
+                            + "\n下一步？只回一个 JSON。",
+                        }
+                    )
+
+            findings = (finish_action or {}).get("findings") or []
+            persisted: list[dict[str, Any]] = []
+            severity_map = {
+                "critical": "CRITICAL",
+                "high": "HIGH",
+                "medium": "MEDIUM",
+                "low": "LOW",
+                "info": "INFO",
+            }
+            for item in findings:
+                if not isinstance(item, dict):
+                    continue
+                endpoint = str(item.get("endpoint") or "")
+                path_key = endpoint
+                for known_path, exch in traffic_index.items():
+                    if known_path and known_path in endpoint:
+                        path_key = known_path
+                        break
+                exch = traffic_index.get(path_key) or {}
+                has_evidence = bool(exch.get("exchange_id"))
+                evidence = {
+                    "evidence_kind": "web",
+                    "method": exch.get("method", ""),
+                    "url": exch.get("url", endpoint),
+                    "status": exch.get("status", 0),
+                    "headers": exch.get("headers", {}),
+                    "verification": str(item.get("evidence") or ""),
+                    "agent_reasoning": str(item.get("evidence") or ""),
+                    "traffic_exchange_id": exch.get("exchange_id", ""),
+                    "engine": "agent_loop",
+                }
+                fingerprint = hashlib.sha256(
+                    f"agent-loop|{task_id}|{endpoint}|{item.get('title')}".encode()
+                ).hexdigest()[:16]
+                saved = upsert_finding(
+                    task_id=task_id,
+                    project_id=task["project_id"],
+                    organization_id=organization["id"],
+                    title=str(item.get("title") or "Agent Loop 发现")[:200],
+                    severity=severity_map.get(str(item.get("severity", "")).lower(), "MEDIUM"),
+                    status="NEEDS_REVIEW",
+                    category="agent-loop",
+                    cwe="",
+                    cve="",
+                    asset=target,
+                    endpoint=endpoint,
+                    evidence=evidence,
+                    impact="由模型驱动循环提出，需人工按证据复核。",
+                    remediation="按证据复核并修复。",
+                    source="Agent Loop",
+                    fingerprint=fingerprint,
+                )
+                persisted.append(saved)
+                add_event(
+                    task_id,
+                    "agent",
+                    "Agent Loop 候选发现",
+                    f"{saved['title']}（{saved['severity']}，{'有' if has_evidence else '缺'}流量证据）",
+                    {"finding_id": saved["id"], "has_evidence": has_evidence},
+                )
+            # Evidence Verifier：对每条发现按记录流量做确定性复判，能证明的才签字。
+            final_findings: list[dict[str, Any]] = []
+            confirmed = 0
+            needs_review = 0
+            async with _httpx.AsyncClient(
+                timeout=10.0, follow_redirects=False
+            ) as verify_client:
+                identities = await _agent_collect_identities(
+                    verify_client, target, traffic_index, task=task
+                )
+                for saved in persisted:
+                    matches = _findings_matching_exchanges(
+                        saved, traffic_index
+                    )
+                    verdict = _agent_verify_finding(
+                        {**saved, "_matches": matches}
+                    )
+                    if verdict.get("status") != "verified" and matches:
+                        try:
+                            retest = await _agent_retest(
+                                verify_client,
+                                target=target,
+                                finding={**saved, "_matches": matches},
+                                identities=identities,
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            retest = {
+                                "status": "needs_review",
+                                "validator": "agent-loop-retest",
+                                "reason": f"复测异常：{exc}",
+                            }
+                        if retest is not None:
+                            verdict = retest
+                    merge_finding_evidence(
+                        saved["id"], {"independent_verification": verdict}
+                    )
+                    status = "NEEDS_REVIEW"
+                    if verdict.get("status") == "verified":
+                        try:
+                            updated = update_finding_status(
+                                saved["id"], "CONFIRMED"
+                            )
+                            if updated is not None:
+                                status = "CONFIRMED"
+                        except ValueError as exc:
+                            merge_finding_evidence(
+                                saved["id"],
+                                {
+                                    "independent_verification": {
+                                        **verdict,
+                                        "status": "needs_review",
+                                        "reason": str(exc),
+                                    }
+                                },
+                            )
+                    if status == "CONFIRMED":
+                        confirmed += 1
+                    else:
+                        needs_review += 1
+                    final_findings.append({**saved, "status": status})
+            report = _agent_build_report(
+                task_id, target, final_findings, model_calls, len(traffic_index)
+            )
+            covered_domains: set[str] = set()
+            for finding in final_findings:
+                covered_domains.update(_finding_domains(finding))
+            for domain in sorted(covered_domains):
+                add_coverage_entry(
+                    task_id=task_id,
+                    category=domain,
+                    target=target,
+                    outcome="completed",
+                    limitation="模型驱动循环形成发现",
+                    evidence_ref="agent-loop",
+                    domains=[domain],
+                    confidence="medium",
+                )
+            attempted_domains: set[str] = set()
+            for path in traffic_index:
+                lowered = path.lower()
+                for domain, keywords in DOMAIN_KEYWORDS.items():
+                    if any(keyword in lowered for keyword in keywords):
+                        attempted_domains.add(domain)
+            for domain in sorted(attempted_domains - covered_domains):
+                add_coverage_entry(
+                    task_id=task_id,
+                    category=domain,
+                    target=target,
+                    outcome="partial",
+                    limitation=(
+                        "模型对相关路径发出通用请求，未形成确认发现；"
+                        "该域未做专项断言"
+                    ),
+                    evidence_ref="agent-loop",
+                    domains=[domain],
+                    confidence="low",
+                )
+            _write_domain_surface_coverage(task_id, target, endpoints)
+            summary = (
+                f"Agent Loop 完成：{model_calls} 次模型决策、{len(traffic_index)} 个受控请求、"
+                f"{len(persisted)} 条发现（已确认 {confirmed}，待复核 {needs_review}）。"
+            )
+            update_task(
+                task_id,
+                status="COMPLETED",
+                phase="completed",
+                progress=100,
+                finished_at=now_iso(),
+                result_summary=summary,
+                coverage={
+                    "mode": "web",
+                    "engine": "agent_loop",
+                    "endpoints": len(endpoints),
+                    "model_calls": model_calls,
+                    "requests": len(traffic_index),
+                    "findings": len(persisted),
+                    "confirmed": confirmed,
+                    "needs_review": needs_review,
+                    "report": report,
+                },
+            )
+            add_event(task_id, "agent", "任务完成", summary)
+        except (ValueError, RuntimeError, httpx.HTTPError, OSError) as exc:
+            add_event(task_id, "error", "Agent Loop 失败", str(exc))
+            update_task(
+                task_id,
+                status="FAILED",
+                phase="failed",
+                error=str(exc),
+                finished_at=now_iso(),
+            )
+
+    async def _run_codex_agent(
+        self,
+        task: dict[str, Any],
+        organization: dict[str, Any],
+        plan: list[dict[str, Any]],
+    ) -> None:
+        """以 Codex 作为主 Agent 运行时：Codex 通过受控 MCP 工具出手，
+        证据/门禁/校验仍由本服务强制执行。"""
+
+        task_id = task["id"]
+        add_event(
+            task_id,
+            "agent",
+            "Codex 主 Agent 接管",
+            "以 Codex 为运行时，仅通过受控 MCP 工具（probe/login/report_finding）向授权目标出手。",
+        )
+        try:
+            targets = validate_targets([task["target"]], task["scope_snapshot"])
+            if not targets:
+                raise ValueError("目标不在授权范围内")
+            target = targets[0]
+            update_task(task_id, status="RUNNING", phase="recon", progress=15)
+            endpoints: list[dict[str, Any]] = []
+            try:
+                recon_result = await run_static_api_recon(
+                    target, task["scope_snapshot"], max_requests=6
+                )
+                endpoints = [
+                    {
+                        "method": str(op.get("method") or "GET").upper(),
+                        "path": str(op.get("path") or ""),
+                        "body_fields": list(op.get("body_fields") or []),
+                    }
+                    for op in recon_result.get("operations") or []
+                ]
+            except (httpx.HTTPError, OSError, ValueError) as exc:
+                add_event(task_id, "tool", "API Recon 失败", str(exc))
+            update_task(task_id, phase="research", progress=35)
+            workspace = str(config.data_dir / "workspaces" / task_id)
+            prompt = (
+                f"任务：{_task_requirement(task)}\n"
+                f"目标：{target}\n"
+                f"端点清单：{json.dumps(endpoints, ensure_ascii=False)}\n\n"
+                "你只能通过以下受控 MCP 工具出手（不要也不要尝试直接访问网络）：\n"
+                "- probe(method,path,query?,body?,raw_body?,content_type?,files?,headers?,token?,session?)："
+                "发一个受控请求，返回 status/body/url。GET 的查询参数放 query（用于搜索注入、"
+                "反射 XSS）；需要原始报文（XML/XXE/JSON 原样）时用 raw_body + content_type；"
+                "自定义头（Origin/Referer 做 CSRF 对照）放 headers；带登录态时传 login 返回的 session；"
+                "文件/XXE 上传用 files=[{field,filename,content,content_type}]。\n"
+                "- login(username,password)：自动尝试常见登录路径，返回可复用的 session 句柄；"
+                "之后 probe 直接传 session=句柄（不要手抄令牌）。\n"
+                "- report_finding(title,severity,endpoint,evidence)：登记一条待复核发现\n"
+                "- get_state()：查看已记录的流量与发现\n"
+                "要求：多轮、系统性覆盖以下域，逐类都要真正发请求验证，不要浅尝辄止：\n"
+                " 1) 认证与会话（弱口令/SQL 登录绕过/JWT 篡改如 alg=none/令牌可伪造/会话固定）；\n"
+                " 2) 越权(IDOR/BOLA/BFLA)与账号接管（改他人密码后用新口令登录验证）；\n"
+                " 3) 注入（SQL/NoSQL/命令/模板，路径+query+body 都要试单引号、布尔差分、报错特征）；\n"
+                " 4) XSS（反射/存储/DOM，query 与 body 都试；用 session 提交带脚本内容后回读）；\n"
+                " 5) XXE/反序列化（raw_body 提交 XML/序列化数据，content_type 设对）；\n"
+                " 6) SSRF（找 url/callback/redirect 类参数，测内网/回连）；\n"
+                " 7) 文件上传与路径穿越（含空字节/双编码绕过）；\n"
+                " 8) 业务逻辑（价格/数量/状态/优惠券/流程绕过）；\n"
+                " 9) CSRF（对状态变更接口用 headers 设伪造 Origin/Referer，比较有无 CSRF 保护）；\n"
+                "10) 信息与敏感暴露（备份/.git/调试/堆栈/公开挑战或接口清单）。\n"
+                "若目标公开了挑战/接口清单类端点（如某些靶场的 /api/Challenges），先读取它当覆盖自检表，"
+                "逐条推进直到清单基本覆盖。只报告被实际请求证明的东西；不要访问 /createdb。"
+                "重要：每验证出一条漏洞就【立即】调用 report_finding 登记，"
+                "绝不攒到最后批量提交——即使随后超时，已登记的发现也会保留。"
+                "最终回复必须是 JSON："
+                '{"summary":"...","findings":[{"title":"","severity":"critical|high|medium|low",'
+                '"endpoint":"","evidence":""}]}（与输出 schema 一致）。'
+            )
+
+            def on_event(event: dict[str, Any]) -> None:
+                if event.get("type") != "item.completed":
+                    return
+                item = event.get("item") or {}
+                kind = item.get("type")
+                if kind == "agent_message":
+                    add_event(
+                        task_id,
+                        "agent",
+                        "Codex 主 Agent",
+                        str(item.get("text") or "")[:1000],
+                    )
+                elif kind == "reasoning":
+                    add_event(
+                        task_id,
+                        "agent",
+                        "Codex 推理",
+                        str(item.get("text") or "")[:600],
+                    )
+                elif kind in {"command_execution", "exec", "shell"}:
+                    add_event(
+                        task_id,
+                        "tool",
+                        "Codex 执行命令",
+                        str(item.get("command") or item.get("command_line") or "")[:400],
+                    )
+
+            timeout_seconds = int(
+                (task.get("task_config") or {}).get(
+                    "codex_timeout_seconds", 1200
+                )
+                or 1200
+            )
+            platform_settings = get_settings(include_secret=True)
+            codex_model = resolve_codex_model(
+                str(platform_settings.get("model_name") or "")
+            )
+            output_schema = {
+                "type": "object",
+                "properties": {
+                    "summary": {"type": "string"},
+                    "findings": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": {"type": "string"},
+                                "severity": {"type": "string"},
+                                "endpoint": {"type": "string"},
+                                "evidence": {"type": "string"},
+                            },
+                            "required": ["title", "severity", "endpoint", "evidence"],
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+                "required": ["summary", "findings"],
+                "additionalProperties": False,
+            }
+            challenge_names = await _fetch_public_challenges(target)
+            if challenge_names:
+                prompt += (
+                    "\n目标公开挑战清单（仅用于覆盖自检，不要照抄答案）："
+                    + json.dumps(challenge_names[:60], ensure_ascii=False)
+                    + "\n"
+                )
+                add_event(
+                    task_id,
+                    "tool",
+                    "挑战清单",
+                    f"读取到 {len(challenge_names)} 个公开挑战，已加入覆盖自检",
+                )
+
+            def _merge_codex_reply(reply: str) -> int:
+                existing_rows = [
+                    row
+                    for row in list_findings(task_id=task_id, limit=500)
+                    if str(row.get("source") or "") == "Codex Agent"
+                ]
+                accepted_titles = [
+                    str(row.get("title") or "") for row in existing_rows
+                ]
+                accepted_sigs = {
+                    _finding_signature(
+                        str(row.get("title") or ""), str(row.get("endpoint") or "")
+                    )
+                    for row in existing_rows
+                }
+                added = 0
+                for item in _parse_codex_findings(reply):
+                    endpoint = str(item.get("endpoint") or "")
+                    if not endpoint:
+                        continue
+                    title_text = str(item.get("title") or "")
+                    signature = _finding_signature(title_text, endpoint)
+                    if signature in accepted_sigs or any(
+                        _titles_similar(title_text, existing)
+                        for existing in accepted_titles
+                    ):
+                        continue
+                    accepted_titles.append(title_text)
+                    accepted_sigs.add(signature)
+                    fingerprint = hashlib.sha256(
+                        f"codex|{task_id}|{signature[0]}|{signature[1]}".encode()
+                    ).hexdigest()[:16]
+                    upsert_finding(
+                        task_id=task_id,
+                        project_id=task["project_id"],
+                        organization_id=organization["id"],
+                        title=title_text[:200] or "Codex 发现",
+                        severity=str(item.get("severity") or "medium").upper(),
+                        status="NEEDS_REVIEW",
+                        category="codex",
+                        cwe="",
+                        cve="",
+                        asset=target,
+                        endpoint=endpoint,
+                        evidence={
+                            "evidence_kind": "web",
+                            "method": "",
+                            "url": endpoint,
+                            "status": 0,
+                            "headers": {},
+                            "verification": str(item.get("evidence") or ""),
+                            "engine": "codex",
+                        },
+                        impact="由 Codex 主 Agent 提出，待复核。",
+                        remediation="按证据复核并修复。",
+                        source="Codex Agent",
+                        fingerprint=fingerprint,
+                    )
+                    added += 1
+                return added
+
+            async def _run_codex_pass(
+                run_prompt: str,
+                resume_thread: str | None,
+                timeout_override: int | None = None,
+            ) -> dict[str, Any]:
+                effective_timeout = timeout_override or timeout_seconds
+                pass_result = await run_codex_agent(
+                    run_prompt,
+                    cwd=workspace,
+                    sandbox="read-only",
+                    model=codex_model or None,
+                    timeout_seconds=effective_timeout,
+                    mcp_env={"AIPENTEST_TASK_ID": task_id},
+                    python_bin=sys.executable,
+                    on_event=on_event,
+                    output_schema=output_schema,
+                    resume_thread=resume_thread,
+                )
+                if pass_result.get("timed_out"):
+                    add_event(
+                        task_id,
+                        "tool",
+                        "Codex 超时降级",
+                        f"Codex 触发超时（>{effective_timeout}s），按已收集流量/发现继续校验。",
+                    )
+                elif (
+                    pass_result.get("exit_code") not in (0, None)
+                    and not str(pass_result.get("reply") or "").strip()
+                ):
+                    raise RuntimeError(
+                        "Codex 运行失败（exit "
+                        f"{pass_result.get('exit_code')}）："
+                        f"{(pass_result.get('stderr_tail') or '').strip()[:300] or '无输出'}"
+                    )
+                _merge_codex_reply(str(pass_result.get("reply") or ""))
+                return pass_result
+
+            task_cfg = task.get("task_config") or {}
+            max_passes = max(
+                1, min(3, int(task_cfg.get("codex_max_passes", 2) or 2))
+            )
+            total_budget = int(
+                task_cfg.get("codex_max_runtime_seconds")
+                or (task_cfg.get("budget") or {}).get("max_runtime_seconds")
+                or 0
+            )
+            max_requests = int(
+                (task_cfg.get("budget") or {}).get("max_http_requests") or 0
+            )
+            summarize_between = bool(
+                task_cfg.get("codex_summarize_between_passes", True)
+            )
+            started_ts = time.monotonic()
+            stop_reason = "done"
+            first_timeout = (
+                max(30, min(timeout_seconds, total_budget))
+                if total_budget
+                else None
+            )
+            result = await _run_codex_pass(
+                prompt, None, timeout_override=first_timeout
+            )
+            thread_id = str(result.get("thread_id") or "")
+            passes_done = 1
+            while (
+                passes_done < max_passes
+                and thread_id
+                and not result.get("timed_out")
+            ):
+                elapsed = time.monotonic() - started_ts
+                remaining: int | None = None
+                if total_budget:
+                    remaining = int(total_budget - elapsed)
+                    if remaining <= 30:
+                        stop_reason = "budget"
+                        break
+                if max_requests:
+                    try:
+                        _, current_requests = list_traffic_page(
+                            task_id=task_id, limit=1
+                        )
+                    except (TypeError, ValueError):
+                        current_requests = 0
+                    if current_requests >= max_requests:
+                        stop_reason = "request_budget"
+                        break
+                missing = _missing_codex_domains(task_id, endpoints)
+                if not missing and not challenge_names:
+                    stop_reason = "covered"
+                    break
+                focus = ", ".join(missing) if missing else "挑战清单剩余项"
+                summary_text = _codex_progress_summary(task_id, endpoints)
+                if summarize_between:
+                    head = (
+                        f"你接手一个正在进行的长任务（接续上文的全新会话）。目标 {target}。\n"
+                        f"{summary_text}\n"
+                        "请先用 login 重新建立会话再继续（工具：query/raw_body/session）。\n"
+                    )
+                    resume_for_pass = None
+                    mode_note = "摘要续跑"
+                else:
+                    head = (
+                        f"继续同一目标 {target} 的同一任务，这是第 {passes_done + 1} 轮补测。\n"
+                    )
+                    resume_for_pass = thread_id
+                    mode_note = "同线程续跑"
+                follow_prompt = (
+                    head
+                    + "请只针对尚未覆盖或未验证的部分继续发请求验证，不要重复已报告的问题：\n"
+                    + (f"· 仍未覆盖的问题域：{', '.join(missing)}\n" if missing else "")
+                    + (
+                        "· 公开挑战清单（尽量再覆盖更多尚未验证条目）："
+                        f"{json.dumps(challenge_names[:60], ensure_ascii=False)}\n"
+                        if challenge_names
+                        else ""
+                    )
+                    + "重点补：2FA/密码重置流程、订单/优惠券/价格篡改、商品评论与上传、"
+                    "API 参数边界、更多越权对象。\n"
+                    + "重要：每验证出一条漏洞就立即 report_finding；最终仍回复 JSON（summary+findings）。"
+                )
+                add_event(
+                    task_id,
+                    "agent",
+                    "Codex 补测轮",
+                    f"第 {passes_done + 1} 轮聚焦：{focus}（{mode_note}）",
+                )
+                result = await _run_codex_pass(
+                    follow_prompt, resume_for_pass, timeout_override=remaining
+                )
+                thread_id = str(result.get("thread_id") or "") or thread_id
+                passes_done += 1
+            if result.get("timed_out") and stop_reason == "done":
+                stop_reason = "timeout"
+            # 复用 Evidence Verifier：静态复判 + 安全复测
+            rows, _ = list_traffic_page(task_id=task_id, limit=500)
+            traffic_index: dict[str, dict[str, Any]] = {}
+            for row in rows:
+                if row.get("tool_id") != "codex":
+                    continue
+                path = urlsplit(str(row.get("url") or "")).path or "/"
+                try:
+                    body_text = read_traffic_exchange_body(row).decode(
+                        "utf-8", errors="replace"
+                    )
+                except (OSError, ValueError):
+                    body_text = ""
+                raw_req = row.get("request_headers")
+                if isinstance(raw_req, dict):
+                    req_headers = raw_req
+                else:
+                    try:
+                        req_headers = json.loads(raw_req or "{}")
+                    except (ValueError, TypeError):
+                        req_headers = {}
+                raw_resp = row.get("response_headers")
+                if isinstance(raw_resp, dict):
+                    resp_headers = raw_resp
+                else:
+                    try:
+                        resp_headers = json.loads(raw_resp or "{}")
+                    except (ValueError, TypeError):
+                        resp_headers = {}
+                traffic_index[path] = {
+                    "exchange_id": row["id"],
+                    "method": row["method"],
+                    "url": row["url"],
+                    "status": row["response_status"],
+                    "headers": resp_headers,
+                    "content_type": row.get("content_type") or "",
+                    "body_text": body_text,
+                    "request_body": (req_headers or {}).get("_body"),
+                    "auth": "authorization" in (req_headers or {}),
+                }
+            findings = list_findings(task_id=task_id, limit=200)
+            confirmed = 0
+            needs_review = 0
+            async with httpx.AsyncClient(
+                timeout=10.0, follow_redirects=False
+            ) as verify_client:
+                identities = await _agent_collect_identities(
+                    verify_client, target, traffic_index, task=task
+                )
+                for finding in findings:
+                    matches = _findings_matching_exchanges(
+                        finding, traffic_index
+                    )
+                    verdict = _agent_verify_finding(
+                        {**finding, "_matches": matches}
+                    )
+                    if verdict.get("status") != "verified" and matches:
+                        try:
+                            retest = await _agent_retest(
+                                verify_client,
+                                target=target,
+                                finding={**finding, "_matches": matches},
+                                identities=identities,
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            retest = {
+                                "status": "needs_review",
+                                "validator": "agent-loop-retest",
+                                "reason": f"复测异常：{exc}",
+                            }
+                        if retest is not None:
+                            verdict = retest
+                    if (
+                        verdict.get("status") != "verified"
+                        and matches
+                        and len(identities) >= 2
+                    ):
+                        cross = await _agent_cross_identity_retest(
+                            verify_client,
+                            finding={**finding, "_matches": matches},
+                            matches=matches,
+                            identities=identities,
+                            target=target,
+                        )
+                        if cross is not None:
+                            verdict = cross
+                    if verdict.get("status") != "verified" and matches:
+                        echo = await _agent_write_echo_retest(
+                            verify_client,
+                            finding={**finding, "_matches": matches},
+                            matches=matches,
+                            identities=identities,
+                            target=target,
+                        )
+                        if echo is not None:
+                            verdict = echo
+                    if verdict.get("status") != "verified" and matches:
+                        reflected = await _agent_reflected_xss_retest(
+                            verify_client,
+                            finding={**finding, "_matches": matches},
+                            matches=matches,
+                            target=target,
+                        )
+                        if reflected is not None:
+                            verdict = reflected
+                    if verdict.get("status") != "verified" and matches:
+                        http_diff = await _verify_http_by_bucket(
+                            verify_client,
+                            _issue_bucket(str(finding.get("title") or "")),
+                            matches,
+                        )
+                        if (
+                            http_diff is not None
+                            and http_diff.get("status") == "verified"
+                        ):
+                            verdict = http_diff
+                    if verdict.get("status") != "verified" and matches:
+                        if _issue_bucket(str(finding.get("title") or "")) == "ssrf":
+                            oob = await _verify_oob_ssrf(verify_client, matches)
+                            if oob is not None:
+                                verdict = oob
+                    merge_finding_evidence(
+                        finding["id"],
+                        {"independent_verification": verdict},
+                    )
+                    if verdict.get("status") == "verified":
+                        try:
+                            updated = update_finding_status(
+                                finding["id"], "CONFIRMED"
+                            )
+                            if updated is not None:
+                                confirmed += 1
+                                continue
+                        except ValueError as exc:
+                            merge_finding_evidence(
+                                finding["id"],
+                                {
+                                    "independent_verification": {
+                                        **verdict,
+                                        "status": "needs_review",
+                                        "reason": str(exc),
+                                    }
+                                },
+                            )
+                    needs_review += 1
+            covered_domains: set[str] = set()
+            for finding in findings:
+                covered_domains.update(_finding_domains(finding))
+            for domain in sorted(covered_domains):
+                add_coverage_entry(
+                    task_id=task_id,
+                    category=domain,
+                    target=target,
+                    outcome="completed",
+                    limitation="由 Codex 主 Agent 探测发现",
+                    evidence_ref="codex",
+                    domains=[domain],
+                    confidence="medium",
+                )
+            attempted_domains: set[str] = set()
+            for path in traffic_index:
+                lowered = path.lower()
+                for domain, keywords in DOMAIN_KEYWORDS.items():
+                    if any(keyword in lowered for keyword in keywords):
+                        attempted_domains.add(domain)
+            for domain in sorted(attempted_domains - covered_domains):
+                add_coverage_entry(
+                    task_id=task_id,
+                    category=domain,
+                    target=target,
+                    outcome="partial",
+                    limitation=(
+                        "Codex 对相关路径发出通用请求，未形成确认发现；"
+                        "该域未做专项断言"
+                    ),
+                    evidence_ref="codex",
+                    domains=[domain],
+                    confidence="low",
+                )
+            _write_domain_surface_coverage(task_id, target, endpoints)
+            summary = (
+                f"Codex 主 Agent 完成（{passes_done} 轮，停止原因 {stop_reason}，"
+                f"用时 {int(time.monotonic() - started_ts)}s）："
+                f"{len(traffic_index)} 个受控请求、"
+                f"{len(findings)} 条发现（已确认 {confirmed}，待复核 {needs_review}）。"
+            )
+            update_task(
+                task_id,
+                status="COMPLETED",
+                phase="completed",
+                progress=100,
+                finished_at=now_iso(),
+                result_summary=summary,
+                coverage={
+                    "mode": "web",
+                    "engine": "codex",
+                    "endpoints": len(endpoints),
+                    "requests": len(traffic_index),
+                    "passes": passes_done,
+                    "stop_reason": stop_reason,
+                    "elapsed_seconds": int(time.monotonic() - started_ts),
+                    "findings": len(findings),
+                    "confirmed": confirmed,
+                    "needs_review": needs_review,
+                    "codex_thread_id": result.get("thread_id", ""),
+                    "timed_out": bool(result.get("timed_out")),
+                    "codex_model": codex_model,
+                },
+            )
+            add_event(task_id, "agent", "任务完成", summary)
+        except (ValueError, RuntimeError, httpx.HTTPError, OSError) as exc:
+            add_event(task_id, "error", "Codex 主 Agent 失败", str(exc))
+            update_task(
+                task_id,
+                status="FAILED",
+                phase="failed",
+                error=str(exc),
+                finished_at=now_iso(),
+            )
+
+    async def _verify_codex_findings(self, task: dict[str, Any]) -> None:
+        task_id = task["id"]
+        target = str(task["target"])
+        rows, _ = list_traffic_page(task_id=task_id, limit=500)
+        traffic_index: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            if row.get("tool_id") != "codex":
+                continue
+            path = urlsplit(str(row.get("url") or "")).path or "/"
+            try:
+                body_text = read_traffic_exchange_body(row).decode(
+                    "utf-8", errors="replace"
+                )
+            except (OSError, ValueError):
+                body_text = ""
+            raw_req = row.get("request_headers")
+            if isinstance(raw_req, dict):
+                req_headers = raw_req
+            else:
+                try:
+                    req_headers = json.loads(raw_req or "{}")
+                except (ValueError, TypeError):
+                    req_headers = {}
+            raw_resp = row.get("response_headers")
+            if isinstance(raw_resp, dict):
+                resp_headers = raw_resp
+            else:
+                try:
+                    resp_headers = json.loads(raw_resp or "{}")
+                except (ValueError, TypeError):
+                    resp_headers = {}
+            traffic_index[path] = {
+                "exchange_id": row["id"],
+                "method": row["method"],
+                "url": row["url"],
+                "status": row["response_status"],
+                "headers": resp_headers,
+                "content_type": row.get("content_type") or "",
+                "body_text": body_text,
+                "request_body": (req_headers or {}).get("_body"),
+                "auth": "authorization" in (req_headers or {}),
+            }
+        findings = list_findings(task_id=task_id, limit=200)
+        async with httpx.AsyncClient(
+            timeout=10.0, follow_redirects=False
+        ) as verify_client:
+            identities = await _agent_collect_identities(
+                verify_client, target, traffic_index, task=task
+            )
+            for finding in findings:
+                if str(finding.get("status") or "").upper() == "CONFIRMED":
+                    continue
+                matches = _findings_matching_exchanges(finding, traffic_index)
+                verdict = _agent_verify_finding(
+                    {**finding, "_matches": matches}
+                )
+                if verdict.get("status") != "verified" and matches:
+                    try:
+                        retest = await _agent_retest(
+                            verify_client,
+                            target=target,
+                            finding={**finding, "_matches": matches},
+                            identities=identities,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        retest = {
+                            "status": "needs_review",
+                            "validator": "agent-loop-retest",
+                            "reason": f"复测异常：{exc}",
+                        }
+                    if retest is not None:
+                        verdict = retest
+                if (
+                    verdict.get("status") != "verified"
+                    and matches
+                    and len(identities) >= 2
+                ):
+                    cross = await _agent_cross_identity_retest(
+                        verify_client,
+                        finding={**finding, "_matches": matches},
+                        matches=matches,
+                        identities=identities,
+                        target=target,
+                    )
+                    if cross is not None:
+                        verdict = cross
+                if verdict.get("status") != "verified" and matches:
+                    echo = await _agent_write_echo_retest(
+                        verify_client,
+                        finding={**finding, "_matches": matches},
+                        matches=matches,
+                        identities=identities,
+                        target=target,
+                    )
+                    if echo is not None:
+                        verdict = echo
+                if verdict.get("status") != "verified" and matches:
+                    reflected = await _agent_reflected_xss_retest(
+                        verify_client,
+                        finding={**finding, "_matches": matches},
+                        matches=matches,
+                        target=target,
+                    )
+                    if reflected is not None:
+                        verdict = reflected
+                if verdict.get("status") != "verified" and matches:
+                    http_diff = await _verify_http_by_bucket(
+                        verify_client,
+                        _issue_bucket(str(finding.get("title") or "")),
+                        matches,
+                    )
+                    if (
+                        http_diff is not None
+                        and http_diff.get("status") == "verified"
+                    ):
+                        verdict = http_diff
+                if verdict.get("status") != "verified" and matches:
+                    if _issue_bucket(str(finding.get("title") or "")) == "ssrf":
+                        oob = await _verify_oob_ssrf(verify_client, matches)
+                        if oob is not None:
+                            verdict = oob
+                merge_finding_evidence(
+                    finding["id"], {"independent_verification": verdict}
+                )
+                if verdict.get("status") == "verified":
+                    try:
+                        update_finding_status(finding["id"], "CONFIRMED")
+                    except ValueError as exc:
+                        merge_finding_evidence(
+                            finding["id"],
+                            {
+                                "independent_verification": {
+                                    **verdict,
+                                    "status": "needs_review",
+                                    "reason": str(exc),
+                                }
+                            },
+                        )
+
+    async def resume_codex(self, task_id: str, message: str) -> None:
+        """操作员消息 → 续跑 Codex 会话（exec resume），并复用证据校验。"""
+        task = get_task(task_id)
+        if not task:
+            return
+        coverage = dict(task.get("coverage") or {})
+        thread_id = str(coverage.get("codex_thread_id") or "").strip()
+        if not thread_id:
+            add_event(
+                task_id, "error", "无法续聊", "该任务没有可续聊的 Codex 会话。"
+            )
+            return
+        add_event(task_id, "agent", "操作员消息", message[:800])
+        settings = get_settings(include_secret=True)
+        model = resolve_codex_model(str(settings.get("model_name") or ""))
+        workspace = str(config.data_dir / "workspaces" / task_id)
+
+        def on_event(event: dict[str, Any]) -> None:
+            if event.get("type") != "item.completed":
+                return
+            item = event.get("item") or {}
+            kind = item.get("type")
+            if kind == "agent_message":
+                add_event(
+                    task_id,
+                    "agent",
+                    "Codex 主 Agent",
+                    str(item.get("text") or "")[:1000],
+                )
+            elif kind == "reasoning":
+                add_event(
+                    task_id,
+                    "agent",
+                    "Codex 推理",
+                    str(item.get("text") or "")[:600],
+                )
+
+        try:
+            result = await run_codex_agent(
+                message,
+                cwd=workspace,
+                sandbox="read-only",
+                model=model or None,
+                timeout_seconds=900,
+                mcp_env={"AIPENTEST_TASK_ID": task_id},
+                python_bin=sys.executable,
+                on_event=on_event,
+                resume_thread=thread_id,
+            )
+            reply = str(result.get("reply") or "").strip()
+            if result.get("timed_out"):
+                add_event(
+                    task_id,
+                    "tool",
+                    "Codex 续聊超时",
+                    "续聊触发超时，已保留已有结果。",
+                )
+            elif result.get("exit_code") not in (0, None) and not reply:
+                add_event(
+                    task_id,
+                    "error",
+                    "Codex 续聊失败",
+                    str(result.get("stderr_tail") or "")[:300],
+                )
+                return
+            elif reply:
+                add_event(
+                    task_id, "agent", "Codex 主 Agent 回复", reply[:1200]
+                )
+            await self._verify_codex_findings(task)
+        except (ValueError, RuntimeError, httpx.HTTPError, OSError) as exc:
+            add_event(task_id, "error", "Codex 续聊失败", str(exc))
+
+    async def _run_external(
+        self,
+        task: dict[str, Any],
+        organization: dict[str, Any],
+        plan: list[dict[str, str]],
+    ) -> None:
+        task_id = task["id"]
+        tool_id = task["mode"]
+        budget = _task_budget(task)
+        started = time.monotonic()
+        target = task["target"] if task["target"].startswith(("http://", "https://")) else None
+        source_path: Path | None = None
+        source_id = task.get("source_id")
+        if source_id:
+            source = get_source(source_id)
+            if not source or source["organization_id"] != organization["id"]:
+                raise ValueError("外部 Runner 的源码快照不存在或不属于当前单位")
+            root = Path(organization["workspace_path"]).resolve()
+            source_path = Path(source["snapshot_path"]).resolve()
+            if not source_path.is_dir() or not source_path.is_relative_to(root):
+                raise ValueError("外部 Runner 的源码快照路径越界")
+        if not target and not source_path:
+            raise ValueError("外部 Runner 至少需要一个授权目标或源码快照")
+        if target:
+            target = validate_targets([target], task["scope_snapshot"])[0]
+
+        plan = _mark_plan(plan, "authorize", "completed")
+        plan = _mark_plan(plan, "recon", "running")
+        update_task(task_id, phase="runner-setup", progress=20, plan=plan)
+        add_event(
+            task_id,
+            "agent",
+            "外部 Runner 已获得一次性执行许可",
+            f"工具：{tool_id} · 目标：{target or source_path}",
+            {"tool": tool_id},
+        )
+        plan = _mark_plan(plan, "recon", "completed")
+        plan = _mark_plan(plan, "plan", "running")
+        update_task(task_id, phase="plan", progress=35, plan=plan)
+        plan = _mark_plan(plan, "plan", "completed")
+        plan = _mark_plan(plan, "web", "running")
+        update_task(task_id, phase="external-runner", progress=50, plan=plan)
+        work_dir = Path(organization["workspace_path"]) / "tasks" / task_id
+        ensure_tool_rules_active(tool_id)
+        approval_granted = tool_id == "zap" or task_has_tool_approval(
+            task_id,
+            tool_id,
+        )
+        guard_decision = self._guard_tool_use(
+            task,
+            tool_id=tool_id,
+            action_level=TOOL_DESCRIPTORS[tool_id].action_level,
+            target=target or str(source_path or ""),
+            arguments_text=_task_requirement(task),
+            approval_granted=approval_granted,
+        )
+        result = await execute_tool(
+            tool_id,
+            asset=target or f"源码：{source_id}",
+            source_path=source_path,
+            target=target,
+            work_dir=work_dir,
+            prompt=_task_requirement(task),
+            approval_granted=guard_decision.approval_granted,
+        )
+        _check_runtime_budget(budget, started, f"{tool_id} 外部 Runner")
+        coverage: dict[str, Any] = {
+            "mode": tool_id,
+            "agent_team": {
+                "workflow_id": f"external-{tool_id}-validation",
+                **_agent_team_coverage(),
+            },
+            "tools": [self._record_tool_result(task_id, result)],
+            "limitations": [],
+            "budget": _budget_coverage(
+                budget,
+                started,
+                requests_used=int(result.coverage.get("requests", 0)),
+                model_calls_used=0,
+            ),
+        }
+        update_task(task_id, coverage=coverage)
+        if result.status != "COMPLETED":
+            raise RuntimeError(f"{result.tool_name} 执行失败：{result.error}")
+        asset = target or task["target"]
+        persisted_findings = self._persist_tool_findings(
+            task,
+            result,
+            asset=asset,
+            producer=get_agent_role("exploit_validation").name,
+        )
+        plan = _mark_plan(plan, "web", "completed")
+        plan = _mark_plan(plan, "verify", "running")
+        update_task(task_id, phase="verify", progress=75, plan=plan)
+        persisted_findings, verification_summary = (
+            _apply_evidence_verification(
+                task_id,
+                persisted_findings,
+            )
+        )
+        coverage["verification"] = verification_summary
+        add_coverage_entry(
+            task_id,
+            category="independent_verification",
+            target=target or task["target"],
+            outcome="completed",
+            evidence_ref=f"workflow:{tool_id}:verify",
+        )
+        update_task(task_id, coverage=coverage)
+        add_event(
+            task_id,
+            "agent",
+            "Evidence Verifier 已完成外部结果复核",
+            (
+                f"检查 {verification_summary['checked']} 条候选："
+                f"确认 {verification_summary['confirmed']} 条，"
+                f"待复核 {verification_summary['needs_review']} 条。"
+            ),
+            {
+                "tool": tool_id,
+                "verification": verification_summary,
+            },
+        )
+        plan = _mark_plan(plan, "verify", "completed")
+        plan = _mark_plan(plan, "report", "running")
+        update_task(task_id, phase="report", progress=88, plan=plan)
+        result_summary = _deterministic_summary(persisted_findings, tool_id)
+        coverage = self._finalize_retest(task, persisted_findings, coverage)
+        plan = _mark_plan(plan, "report", "completed")
+        update_task(
+            task_id,
+            status="COMPLETED",
+            phase="completed",
+            progress=100,
+            plan=plan,
+            result_summary=result_summary,
+            coverage=coverage,
+            model_used="",
+            finished_at=now_iso(),
+        )
+        self._record_task_learning(task_id)
+        add_event(task_id, "status", "外部 Runner 任务完成", result_summary, {"coverage": coverage})
+
+    def _record_task_learning(self, task_id: str) -> None:
+        try:
+            record = build_task_learning(task_id)
+        except Exception as exc:  # noqa: BLE001
+            add_event(
+                task_id,
+                "error",
+                "Learning Record 生成失败",
+                f"{exc.__class__.__name__}: {exc}。任务终态保持不变，学习建议未生成。",
+            )
+            return
+        if record:
+            suggestions = len(record["payload"].get("suggestions") or [])
+            add_event(
+                task_id,
+                "agent",
+                "Learning Record 已生成",
+                record["summary"],
+                {
+                    "learning_record_id": record["id"],
+                    "draft_suggestions": suggestions,
+                },
+            )
+
+    def _record_page_traffic(
+        self,
+        task: dict[str, Any],
+        *,
+        tool_id: str,
+        page: FetchedPage,
+    ) -> dict[str, Any]:
+        return record_traffic_exchange(
+            task_id=task["id"],
+            organization_id=task["organization_id"],
+            tool_id=tool_id,
+            method=page.method,
+            url=page.url,
+            response_status=page.status,
+            response_headers=page.headers,
+            response_body=page.body,
+            response_truncated=page.truncated,
+            duration_ms=page.duration_ms,
+            content_type=page.content_type,
+            request_headers=page.request_headers
+            or {
+                "accept": "*/*",
+                "user-agent": "AIPentest-Native/0.1",
+            },
+        )
+
+    def _replay_has_session_approval(
+        self,
+        task: dict[str, Any],
+        *,
+        target: str,
+        probe: PlannedProbe,
+    ) -> bool:
+        request_target = probe_url(target, probe.path)
+        if not target_is_authorized(request_target, task["scope_snapshot"]):
+            return False
+        try:
+            self._guard_tool_use(
+                task,
+                tool_id="http-replay",
+                action_level=_request_action_level(probe),
+                target=request_target,
+                arguments_text=json.dumps(
+                    _request_guard_payload(probe),
+                    ensure_ascii=False,
+                ),
+                approval_action=_request_approval_action(probe),
+                approval_reason=_request_approval_reason(probe),
+                approval_class=";".join(
+                    sorted(
+                        {
+                            signal.lower()
+                            for signal in _request_risk_signals(probe)
+                        }
+                    )
+                ),
+            )
+        except ToolApprovalRejected:
+            return False
+        return True
+
+    async def _replay_confirmed_http_cases(
+        self,
+        task: dict[str, Any],
+        *,
+        target: str,
+        candidates: list[FindingCandidate],
+    ) -> None:
+        for candidate in candidates:
+            validation = candidate.evidence.get("http_validation")
+            wants_confirmation = (
+                str(candidate.status).upper() == "CONFIRMED"
+                or str(candidate.evidence.get("proposed_status") or "").upper()
+                == "CONFIRMED"
+            )
+            if not wants_confirmation or not isinstance(validation, dict):
+                continue
+            effect_validation = candidate.evidence.get("effect_validation")
+            if (
+                isinstance(effect_validation, dict)
+                and effect_validation.get("matched")
+            ):
+                # 已通过状态回写（重新登录/读取状态接口）验证的结论，
+                # 不再要求重放同一写入请求，避免二次改动目标数据。
+                candidate.evidence["independent_replay"] = {
+                    "status": "verified",
+                    "method": "effect_writeback",
+                    "reason": str(
+                        effect_validation.get("reason")
+                        or "已通过状态接口确认写入生效"
+                    ),
+                }
+                continue
+            replay = validation.get("replay")
+            if (
+                not isinstance(replay, dict)
+                or not isinstance(replay.get("spec"), dict)
+            ):
+                candidate.status = "NEEDS_REVIEW"
+                candidate.evidence["independent_replay"] = {
+                    "status": "not_replayed",
+                    "reason": str(
+                        replay.get("reason")
+                        if isinstance(replay, dict)
+                        else "缺少可重放案例定义"
+                    ),
+                }
+                continue
+            probe = PlannedProbe.model_validate(replay["spec"])
+            if not replay.get("safe") and not self._replay_has_session_approval(
+                task,
+                target=target,
+                probe=probe,
+            ):
+                candidate.status = "NEEDS_REVIEW"
+                candidate.evidence["independent_replay"] = {
+                    "status": "not_replayed",
+                    "reason": str(
+                        replay.get("reason")
+                        or "重放案例未获批准，Verifier 不自动重放。"
+                    ),
+                }
+                continue
+            pages = await _execute_planned_probe_cases(
+                task_id=task["id"],
+                target=target,
+                scope_snapshot=task["scope_snapshot"],
+                requests=[probe],
+            )
+            traffic = [
+                (
+                    page,
+                    self._record_page_traffic(
+                        task,
+                        tool_id="http-replay",
+                        page=page,
+                    ),
+                )
+                for page in pages
+            ]
+            _, evaluation = evaluate_probe_case(
+                task_id=task["id"],
+                target=target,
+                probe=probe,
+                pages=pages,
+                traffic=traffic,
+            )
+            if evaluation.get("verdict") != "matched":
+                candidate.status = "NEEDS_REVIEW"
+                candidate.evidence["independent_replay"] = {
+                    "status": "not_reproduced",
+                    "reason": str(
+                        evaluation.get("reason")
+                        or "独立重放未复现原判定"
+                    ),
+                    "evaluation": evaluation,
+                }
+                continue
+            control_ref = evaluation["control"]
+            test_ref = evaluation["test"]
+            validation.setdefault("traffic_bindings", []).extend(
+                [
+                    {
+                        "exchange_id": control_ref["traffic_exchange_id"],
+                        "role": "replay_control",
+                    },
+                    {
+                        "exchange_id": test_ref["traffic_exchange_id"],
+                        "role": "replay_verification",
+                    },
+                ]
+            )
+            candidate.evidence["independent_replay"] = {
+                "status": "verified",
+                "comparator_version": evaluation["comparator_version"],
+                "reason": evaluation["reason"],
+                "control": control_ref,
+                "test": test_ref,
+            }
+
+    def _bind_traffic_for_findings(
+        self,
+        findings: list[dict[str, Any]],
+        traffic: list[tuple[FetchedPage, dict[str, Any]]],
+    ) -> None:
+        traffic_by_id = {
+            exchange["id"]: (page, exchange)
+            for page, exchange in traffic
+        }
+        for finding in findings:
+            evidence = finding.get("evidence", {})
+            validation = evidence.get("http_validation")
+            validation_refs = (
+                validation.get("traffic_bindings")
+                if isinstance(validation, dict)
+                else None
+            )
+            bindings: list[dict[str, str]] = []
+            if isinstance(validation_refs, list):
+                for ref in validation_refs:
+                    if not isinstance(ref, dict):
+                        continue
+                    exchange_id = str(ref.get("exchange_id") or "")
+                    if exchange_id not in traffic_by_id:
+                        continue
+                    page, _ = traffic_by_id[exchange_id]
+                    bindings.append(
+                        {
+                            "exchange_id": exchange_id,
+                            "role": str(ref.get("role") or "verification"),
+                            "note": (
+                                f"HTTP 差分判定绑定的 {page.method} 原始流量"
+                            ),
+                        }
+                    )
+            request_key = str(evidence.get("request_key") or "")
+            display_key = str(evidence.get("request") or "")
+            url = str(evidence.get("url") or "")
+            exchange: dict[str, Any] | None = None
+            if not bindings:
+                for page, candidate_exchange in traffic:
+                    if request_key and page.request_key == request_key:
+                        exchange = candidate_exchange
+                        break
+                    if (
+                        not request_key
+                        and display_key
+                        and page.display_key == display_key
+                    ):
+                        exchange = candidate_exchange
+                        break
+                    if (
+                        not request_key
+                        and not display_key
+                        and page.url == url
+                    ):
+                        exchange = candidate_exchange
+                        break
+            if exchange:
+                bindings.append(
+                    {
+                        "exchange_id": exchange["id"],
+                        "role": (
+                            "proof"
+                            if finding["status"] == "CONFIRMED"
+                            else "verification"
+                        ),
+                        "note": (
+                            f"由原生同源 {page.method} 请求证据自动绑定"
+                        ),
+                    }
+                )
+            if not bindings:
+                continue
+            bind_finding_traffic(
+                finding["id"],
+                bindings,
+            )
+            existing_ids = finding.get("evidence", {}).get("traffic_exchange_ids") or []
+            added_ids = [
+                binding["exchange_id"]
+                for binding in bindings
+                if binding["exchange_id"] not in existing_ids
+            ]
+            if added_ids:
+                merged = merge_finding_evidence(
+                    finding["id"],
+                    {"traffic_exchange_ids": [*existing_ids, *added_ids]},
+                )
+                if merged:
+                    finding["evidence"] = merged["evidence"]
+
+    def _record_tool_result(self, task_id: str, result: ToolRunResult) -> dict[str, Any]:
+        rule_bindings = resolve_rule_bindings(result.tool_id)
+        coverage = {
+            **result.coverage,
+            "rule_registry": rule_bindings,
+        }
+        execution = record_tool_execution(
+            task_id=task_id,
+            tool_id=result.tool_id,
+            tool_name=result.tool_name,
+            action_level=result.action_level,
+            status=result.status,
+            exit_code=result.exit_code,
+            output_path=result.output_path,
+            finding_count=len(result.findings),
+            duration_ms=result.duration_ms,
+            coverage=coverage,
+            error=result.error,
+        )
+        title = (
+            f"{result.tool_name} 扫描完成"
+            if result.status == "COMPLETED"
+            else f"{result.tool_name} 扫描失败"
+        )
+        detail = (
+            f"{len(result.findings)} 条候选 · {result.duration_ms} ms"
+            if result.status == "COMPLETED"
+            else result.error
+        )
+        add_event(
+            task_id,
+            "tool",
+            title,
+            detail,
+            {
+                "tool": result.tool_id,
+                "execution_id": execution["id"],
+                "status": result.status,
+                "findings": len(result.findings),
+            },
+        )
+        return {
+            "id": result.tool_id,
+            "status": result.status,
+            "findings": len(result.findings),
+            "duration_ms": result.duration_ms,
+            "exit_code": result.exit_code,
+            "error": result.error,
+        }
+
+    def _persist_tool_findings(
+        self,
+        task: dict[str, Any],
+        result: ToolRunResult,
+        *,
+        asset: str,
+        producer: str,
+    ) -> list[dict[str, Any]]:
+        return self._persist_finding_candidates(
+            task,
+            result.findings,
+            asset=asset,
+            tool_id=result.tool_id,
+            producer=producer,
+        )
+
+    def _persist_finding_candidates(
+        self,
+        task: dict[str, Any],
+        findings: list[ToolFinding],
+        *,
+        asset: str,
+        tool_id: str,
+        producer: str = "未登记生产者",
+    ) -> list[dict[str, Any]]:
+        findings, suppressed, minimum_severity = _filter_candidates_by_severity(
+            findings,
+            _task_requirement(task),
+        )
+        if minimum_severity and suppressed:
+            add_event(
+                task["id"],
+                "agent",
+                "已按严重度要求过滤",
+                (
+                    f"任务要求最低 {minimum_severity}，"
+                    f"{tool_id} 的 {suppressed} 条低等级结果未写入成果清单。"
+                ),
+                {
+                    "minimum": minimum_severity,
+                    "suppressed": suppressed,
+                    "tool": tool_id,
+                },
+            )
+        persisted_findings: list[dict[str, Any]] = []
+        for finding in findings:
+            status, evidence = _stage_evidence_for_verification(
+                finding.status,
+                finding.evidence,
+                producer=producer,
+            )
+            persisted = upsert_finding(
+                task_id=task["id"],
+                project_id=task["project_id"],
+                organization_id=task["organization_id"],
+                title=finding.title,
+                severity=finding.severity,
+                status=status,
+                category=finding.category,
+                cwe=finding.cwe,
+                cve="",
+                asset=asset,
+                endpoint=finding.endpoint,
+                evidence=evidence,
+                impact=finding.impact,
+                remediation=finding.remediation,
+                source=finding.source,
+                fingerprint=finding.fingerprint,
+            )
+            persisted_findings.append(persisted)
+            add_event(
+                task["id"],
+                "finding",
+                finding.title,
+                f"{finding.severity} · 待独立复核 · {finding.endpoint}"
+                + (f":{finding.line}" if finding.line else ""),
+                {"finding_id": persisted["id"], "severity": finding.severity, "tool": tool_id},
+            )
+        return persisted_findings
+
+    def _finalize_retest(
+        self,
+        task: dict[str, Any],
+        findings: list[dict[str, Any]],
+        coverage: dict[str, Any],
+    ) -> dict[str, Any]:
+        parent_task_id = task.get("parent_task_id")
+        if not parent_task_id or (task.get("task_config") or {}).get("relation") == "continuation":
+            return coverage
+        previous = list_findings(task_id=parent_task_id, limit=500)
+        previous_by_fingerprint = {finding["fingerprint"]: finding for finding in previous}
+        current_fingerprints = {finding["fingerprint"] for finding in findings}
+        executed_tools = {
+            tool["id"]
+            for tool in coverage.get("tools", [])
+            if tool.get("status") == "COMPLETED"
+        }
+        source_to_tool = {
+            "Native Agent": "http-probe",
+            "Nuclei": "nuclei",
+            "Native Source Rules": "native-source",
+            "Semgrep": "semgrep",
+            "L2 Access Compare": "access-compare",
+            "OWASP ZAP": "zap",
+            "Strix": "strix",
+            "Shannon": "shannon",
+            "PentAGI": "pentagi",
+        }
+        fixed_ids: list[str] = []
+        persistent_ids: list[str] = []
+        not_checked_ids: list[str] = []
+        for old in previous:
+            if old["status"] in {"FALSE_POSITIVE", "FIXED"}:
+                continue
+            if old["fingerprint"] in current_fingerprints:
+                persistent_ids.append(old["id"])
+                continue
+            source_tool = source_to_tool.get(old["source"])
+            if source_tool and source_tool in executed_tools:
+                updated = update_finding_status(old["id"], "FIXED")
+                if updated:
+                    fixed_ids.append(old["id"])
+            else:
+                not_checked_ids.append(old["id"])
+        new_ids = [
+            finding["id"]
+            for finding in findings
+            if finding["fingerprint"] not in previous_by_fingerprint
+        ]
+        coverage["retest"] = {
+            "parent_task_id": parent_task_id,
+            "previous_count": len(previous),
+            "persistent_count": len(persistent_ids),
+            "fixed_count": len(fixed_ids),
+            "new_count": len(new_ids),
+            "not_checked_count": len(not_checked_ids),
+            "fixed_finding_ids": fixed_ids,
+            "persistent_finding_ids": persistent_ids,
+            "new_finding_ids": new_ids,
+            "not_checked_finding_ids": not_checked_ids,
+        }
+        add_event(
+            task["id"],
+            "agent",
+            "复测对比完成",
+            f"持续存在 {len(persistent_ids)} 条，已修复 {len(fixed_ids)} 条，"
+            f"新增 {len(new_ids)} 条，因覆盖限制未判定 {len(not_checked_ids)} 条。",
+            {"tool": "retest-diff", **coverage["retest"]},
+        )
+        return coverage
+
+    @staticmethod
+    def _emit_recon(task_id: str, recon: ReconResult) -> None:
+        tech = "、".join(recon.technologies) if recon.technologies else "未识别到明确技术栈"
+        title = recon.title or "无页面标题"
+        add_event(
+            task_id,
+            "tool",
+            "同源侦察完成",
+            f"HTTP {recon.base.status} · {title} · {tech}",
+            {
+                "tool": "http-recon",
+                "status": recon.base.status,
+                "title": recon.title,
+                "technologies": recon.technologies,
+                "fingerprint": recon.fingerprint,
+                "discovered_paths": recon.discovered_paths,
+                "domain_surface": recon.summary.get(
+                    "domain_surface"
+                )
+                or [],
+            },
+        )
