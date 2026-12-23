@@ -402,7 +402,7 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             str(args.get("title", "")), endpoint
         )
         fingerprint = hashlib.sha256(
-            f"codex|{task_id}|{signature_path}|{signature_bucket}".encode()
+            f"codex|{task['target']}|{signature_path}|{signature_bucket}".encode()
         ).hexdigest()[:16]
         saved = upsert_finding(
             task_id=task_id,

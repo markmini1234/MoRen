@@ -76,24 +76,36 @@ def confidence_gate(top_score: float, *, threshold: float = 6.0) -> bool:
     return top_score >= threshold
 
 
+_DOC_TOKEN_CACHE: dict[str, tuple[str, list[str]]] = {}
+
+
+def _doc_tokens(c: dict[str, Any]) -> list[str]:
+    key = str(c.get("id") or "")
+    src = " ".join(
+        [
+            str(c.get("title") or ""),
+            str(c.get("summary") or ""),
+            str(c.get("cwe") or ""),
+            str(c.get("domain") or ""),
+        ]
+    )
+    cached = _DOC_TOKEN_CACHE.get(key)
+    if cached is not None and cached[0] == src:
+        return cached[1]
+    tokens = tokenize(src)
+    _DOC_TOKEN_CACHE[key] = (src, tokens)
+    return tokens
+
+
 def rerank(
     query_terms: list[str],
     candidates: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """对候选做 BM25 + 字段加权的二次排序（返回带 retrieval_score 的候选）。"""
-    docs = [
-        tokenize(
-            " ".join(
-                [
-                    str(c.get("title") or ""),
-                    str(c.get("summary") or ""),
-                    str(c.get("cwe") or ""),
-                    str(c.get("domain") or ""),
-                ]
-            )
-        )
-        for c in candidates
-    ]
+    """对候选做 BM25 + 字段加权的二次排序（返回带 retrieval_score 的候选）。
+
+    结果与直接 tokenize 完全一致；仅缓存每候选的分词以加速重复查询。
+    """
+    docs = [_doc_tokens(c) for c in candidates]
     bm25 = BM25(docs)
     ranked: list[dict[str, Any]] = []
     for candidate, doc_tokens in zip(candidates, docs):

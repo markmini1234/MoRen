@@ -18,3 +18,5 @@ data/*
 third_party/*
 !third_party/README.md
 !backend/benchmarks/fixtures/source_app/.env
+__pycache__/
+*.pyc

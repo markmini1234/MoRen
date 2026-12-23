@@ -7912,8 +7912,9 @@ class NativeOrchestrator:
                     "traffic_exchange_id": exch.get("exchange_id", ""),
                     "engine": "agent_loop",
                 }
+                al_signature = _finding_signature(str(item.get("title") or ""), endpoint)
                 fingerprint = hashlib.sha256(
-                    f"agent-loop|{task_id}|{endpoint}|{item.get('title')}".encode()
+                    f"agent-loop|{target}|{al_signature[0]}|{al_signature[1]}".encode()
                 ).hexdigest()[:16]
                 saved = upsert_finding(
                     task_id=task_id,
@@ -8249,7 +8250,7 @@ class NativeOrchestrator:
                     accepted_titles.append(title_text)
                     accepted_sigs.add(signature)
                     fingerprint = hashlib.sha256(
-                        f"codex|{task_id}|{signature[0]}|{signature[1]}".encode()
+                        f"codex|{target}|{signature[0]}|{signature[1]}".encode()
                     ).hexdigest()[:16]
                     upsert_finding(
                         task_id=task_id,

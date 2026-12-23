@@ -19,6 +19,9 @@ def safe_code_fence(content: str) -> str:
     return "`" * max(3, longest_run + 1)
 
 
+_SEVERITY_ORDER = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]
+
+
 def render_markdown_report(
     task: dict[str, Any],
     organization: dict[str, Any],
@@ -29,6 +32,29 @@ def render_markdown_report(
     confirmed = gated["confirmed"]
     unconfirmed = gated["unconfirmed"]
     severity_counts = Counter(finding["severity"] for finding in confirmed)
+    scope_text = "、".join(f"`{scope}`" for scope in task["scope_snapshot"]) or "未记录"
+    scope_paragraph = (
+        f"本次测试目标为 `{task['target']}`（任务模式：{task.get('mode', 'web')}），"
+        f"授权范围：{scope_text}；授权单位：{organization['name']}"
+        f"（授权依据：{organization['authorization_ref']}）；"
+        f"执行区间：{task['created_at']} 至 {task['finished_at'] or '未完成'}。"
+    )
+    if confirmed:
+        sev_desc = "、".join(
+            f"{sev} {severity_counts[sev]} 项"
+            for sev in _SEVERITY_ORDER
+            if severity_counts.get(sev)
+        )
+        result_paragraph = (
+            f"本轮共产生 {len(confirmed) + len(unconfirmed)} 项结构化发现，"
+            f"其中 {len(confirmed)} 项通过 PoC 门禁已确认（{sev_desc}），"
+            f"{len(unconfirmed)} 项待复核，去重合并 {gated['duplicates_merged']} 条。"
+        )
+    else:
+        result_paragraph = (
+            f"本轮共产生 {len(unconfirmed)} 项结构化发现，均未通过 PoC 门禁确认为漏洞，"
+            f"已全部列入待复核；去重合并 {gated['duplicates_merged']} 条。"
+        )
     lines = [
         "# AI 渗透测试报告",
         "",
@@ -44,15 +70,26 @@ def render_markdown_report(
         "",
         "## 执行摘要",
         "",
-        task["result_summary"] or "任务尚未生成摘要。",
+        scope_paragraph,
         "",
-        "## 授权范围快照",
-        "",
-        *[f"- `{scope}`" for scope in task["scope_snapshot"]],
-        "",
-        "## 工具执行与覆盖边界",
+        result_paragraph,
         "",
     ]
+    if task["result_summary"]:
+        lines.extend(
+            [
+                "> 模型补充说明（叙述性描述，结论以上方统计及下方「漏洞详情/待复核」为准）：",
+                ">",
+                f"> {task['result_summary']}",
+                "",
+            ]
+        )
+    lines.extend(
+        [
+            "## 工具执行与覆盖边界",
+            "",
+        ]
+    )
     executions = tool_executions or []
     if executions:
         for execution in executions:

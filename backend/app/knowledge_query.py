@@ -165,19 +165,33 @@ def _reference_list(value: Any) -> list[str]:
     ][:5]
 
 
+_SEARCH_CACHE: dict[str, tuple[int, str, str]] = {}
+
+
+def _prepared_row(row: dict[str, Any]):
+    key = str(row.get("id") or "")
+    payload_json = str(row.get("payload_json") or "")
+    marker = hash(payload_json)
+    cached = _SEARCH_CACHE.get(key)
+    if cached is not None and cached[0] == marker:
+        return (row, cached[1], cached[2])
+    text_l = (
+        str(row.get("title") or "")
+        + " " + str(row.get("summary") or "")
+        + " " + str(row.get("cwe") or "")
+        + " " + str(row.get("product") or "")
+        + " " + payload_json
+    ).lower()
+    compact = text_l.replace(" ", "")
+    _SEARCH_CACHE[key] = (marker, text_l, compact)
+    return (row, text_l, compact)
+
+
 def query_knowledge(role_id: str, query: KnowledgeQuerySpec) -> dict[str, Any]:
     role = AGENT_ROLES_BY_ID.get(role_id)
     if role is None or "query_knowledge" not in role.actions:
         raise ValueError(f"角色 {role_id} 不允许查询知识中枢")
-    rows = fetch_all(
-        """
-        SELECT *
-        FROM knowledge_items
-        WHERE status = 'active'
-        ORDER BY confidence DESC, updated_at DESC
-        LIMIT 5000
-        """
-    )
+    rows: list[dict[str, Any]] = []
     cwe = query.cwe.strip().upper()
     product = query.product.strip().lower()
     version = query.version.strip()
@@ -188,59 +202,113 @@ def query_knowledge(role_id: str, query: KnowledgeQuerySpec) -> dict[str, Any]:
     target_kinds: set[str] = (
         set().union(*[_DOMAIN_KINDS[d] for d in domains]) if domains else set()
     )
+    expanded_terms = _expand_terms(base_terms)
 
-    def _score_pass(
-        terms: list[str], apply_domain_filter: bool
-    ) -> list[tuple[float, dict[str, Any]]]:
-        results: list[tuple[float, dict[str, Any]]] = []
-        for row in rows:
+    _cols = (
+        "id, kind, external_id, title, summary, severity, cwe, product, "
+        "version_range, status, version, confidence, source_id, source_url, payload_json"
+    )
+
+    def _fetch(kinds):
+        if kinds:
+            placeholders = ",".join("?" * len(kinds))
+            return fetch_all(
+                f"SELECT {_cols} FROM knowledge_items WHERE status='active' "
+                f"AND kind IN ({placeholders}) ORDER BY confidence DESC, updated_at DESC LIMIT 20000",
+                tuple(kinds),
+            )
+        return fetch_all(
+            f"SELECT {_cols} FROM knowledge_items WHERE status='active' "
+            "ORDER BY confidence DESC, updated_at DESC LIMIT 20000"
+        )
+
+    rows = _fetch(sorted(target_kinds) if target_kinds else None)
+    prepared_base = [_prepared_row(row) for row in rows]
+
+    def build_item(row: dict[str, Any], payload: dict[str, Any], score: float,
+                   version_match: Any, product_match: str) -> dict[str, Any]:
+        required_evidence = (
+            payload.get("required_evidence")
+            or payload.get("evidence")
+            or payload.get("check_steps")
+            or []
+        )
+        if not isinstance(required_evidence, list):
+            required_evidence = [required_evidence]
+        encoded = json.dumps(payload, ensure_ascii=False)
+        kind = row["kind"]
+        return {
+            "id": row["id"],
+            "kind": kind,
+            "domain": _KIND_DOMAIN.get(kind, "technique"),
+            "score": round(score, 3),
+            "external_id": row["external_id"],
+            "title": row["title"],
+            "summary": str(row["summary"] or "")[:800],
+            "severity": row["severity"],
+            "cwe": row["cwe"],
+            "product": row["product"],
+            "version_range": row["version_range"],
+            "status": row["status"],
+            "version": row["version"],
+            "confidence": row["confidence"],
+            "source_id": row["source_id"],
+            "source_url": row["source_url"],
+            "product_match": product_match,
+            "version_match": (
+                version_match["version_match"] if version_match else "not_applicable"
+            ),
+            "match_basis": version_match["match_basis"] if version_match else [],
+            "required_evidence": [
+                str(value).strip()[:500]
+                for value in required_evidence
+                if str(value).strip()
+            ][:8],
+            "false_positive_notes": _reference_list(payload.get("false_positive_notes")),
+            "references": _reference_list(payload.get("references")),
+            "payload_excerpt": encoded[:1200] if not required_evidence else "",
+        }
+
+    def collect(prepared, terms: list[str], apply_filter: bool):
+        results: list[tuple[float, dict[str, Any], Any, str]] = []
+        for row, searchable, compact in prepared:
             kind = row["kind"]
-            if apply_domain_filter and target_kinds and kind not in target_kinds:
+            if apply_filter and target_kinds and kind not in target_kinds:
                 continue
-            payload = json.loads(row.get("payload_json") or "{}")
-            row["payload"] = payload
-            cwe_match = bool(cwe and str(row["cwe"]).upper() == cwe)
-            searchable = " ".join(
-                (
-                    str(row.get("title") or ""),
-                    str(row.get("summary") or ""),
-                    str(row.get("cwe") or ""),
-                    str(row.get("product") or ""),
-                    json.dumps(payload, ensure_ascii=False),
-                )
-            ).lower()
-            searchable_compact = searchable.replace(" ", "")
-            text_hits = [
-                term
-                for term in terms
-                if term in searchable or term.replace(" ", "") in searchable_compact
-            ]
+            hits = [t for t in terms if t in searchable or t.replace(" ", "") in compact]
             full_text_hit = bool(
-                text
-                and (text in searchable or text.replace(" ", "") in searchable_compact)
+                text and (text in searchable or text.replace(" ", "") in compact)
             )
-            version_match = (
-                match_product_version(product, version, row) if product else None
-            )
-            product_match = (
-                "matched"
-                if version_match
-                else "not_matched"
-                if product and (row.get("product") or payload.get("affected_products"))
-                else "unconstrained"
-            )
-            if cwe and not cwe_match and not text_hits and product_match != "matched":
+            cwe_match = bool(cwe and str(row["cwe"]).upper() == cwe)
+            if product:
+                payload = json.loads(row.get("payload_json") or "{}")
+                version_match = match_product_version(
+                    product,
+                    version,
+                    {"payload": payload, "product": row.get("product"),
+                     "version_range": row.get("version_range")},
+                )
+                product_match = (
+                    "matched" if version_match
+                    else "not_matched"
+                    if (row.get("product") or payload.get("affected_products"))
+                    else "unconstrained"
+                )
+            else:
+                version_match = None
+                product_match = "unconstrained"
+            if cwe and not cwe_match and not hits and product_match != "matched":
                 continue
-            if product and product_match != "matched" and not cwe_match and not text_hits:
+            if product and product_match != "matched" and not cwe_match and not hits:
                 continue
-            if not cwe and not product and not full_text_hit and not text_hits:
+            if not cwe and not product and not full_text_hit and not hits:
                 continue
             score = float(row.get("confidence") or 0) * 5
             if cwe_match:
                 score += 24
             if full_text_hit:
                 score += 12
-            score += min(4, len(text_hits)) * 3
+            score += min(4, len(hits)) * 3
             if version_match:
                 score += 18 * float(version_match["factor"])
             elif product_match == "unconstrained":
@@ -251,75 +319,27 @@ def query_knowledge(role_id: str, query: KnowledgeQuerySpec) -> dict[str, Any]:
                 score += 12
             if score <= 0:
                 continue
-            encoded = json.dumps(payload, ensure_ascii=False)
-            required_evidence = (
-                payload.get("required_evidence")
-                or payload.get("evidence")
-                or payload.get("check_steps")
-                or []
-            )
-            if not isinstance(required_evidence, list):
-                required_evidence = [required_evidence]
-            item = {
-                "id": row["id"],
-                "kind": kind,
-                "domain": _KIND_DOMAIN.get(kind, "technique"),
-                "score": round(score, 3),
-                "external_id": row["external_id"],
-                "title": row["title"],
-                "summary": str(row["summary"] or "")[:800],
-                "severity": row["severity"],
-                "cwe": row["cwe"],
-                "product": row["product"],
-                "version_range": row["version_range"],
-                "status": row["status"],
-                "version": row["version"],
-                "confidence": row["confidence"],
-                "source_id": row["source_id"],
-                "source_url": row["source_url"],
-                "product_match": product_match,
-                "version_match": (
-                    version_match["version_match"]
-                    if version_match
-                    else "not_applicable"
-                ),
-                "match_basis": (
-                    version_match["match_basis"] if version_match else []
-                ),
-                "required_evidence": [
-                    str(value).strip()[:500]
-                    for value in required_evidence
-                    if str(value).strip()
-                ][:8],
-                "false_positive_notes": _reference_list(
-                    payload.get("false_positive_notes")
-                ),
-                "references": _reference_list(payload.get("references")),
-                "payload_excerpt": encoded[:1200] if not required_evidence else "",
-            }
-            results.append((score, item))
+            results.append((score, row, version_match, product_match))
         return results
 
-    scored = _score_pass(base_terms, apply_domain_filter=True)
+    candidates = collect(prepared_base, base_terms, True)
     corrective = False
     strict_domain = bool(explicit_domains) or bool(cwe) or bool(product) or bool(version)
-    if not strict_domain and len(scored) < max(2, min(query.limit, 3)):
-        # 纠正式检索：同义/跨语言扩展 + 放宽域过滤，二次召回并融合去重
+    if not strict_domain and len(candidates) < max(2, min(query.limit, 3)):
         corrective = True
-        best: dict[str, tuple[float, dict[str, Any]]] = {
-            item["id"]: (score, item) for score, item in scored
+        merged: dict[str, tuple[float, dict[str, Any], Any, str]] = {
+            row["id"]: (score, row, vm, pm) for score, row, vm, pm in candidates
         }
-        for score, item in _score_pass(
-            _expand_terms(base_terms), apply_domain_filter=False
-        ):
-            previous = best.get(item["id"])
+        prepared_all = [_prepared_row(row) for row in _fetch(None)]
+        for score, row, vm, pm in collect(prepared_all, expanded_terms, False):
+            previous = merged.get(row["id"])
             if previous is None or score > previous[0]:
-                best[item["id"]] = (score, item)
-        scored = list(best.values())
-    scored.sort(
+                merged[row["id"]] = (score, row, vm, pm)
+        candidates = list(merged.values())
+    candidates.sort(
         key=lambda entry: (
             entry[0],
-            float(entry[1]["confidence"]),
+            float(entry[1].get("confidence") or 0),
             entry[1]["id"],
         ),
         reverse=True,
@@ -327,16 +347,34 @@ def query_knowledge(role_id: str, query: KnowledgeQuerySpec) -> dict[str, Any]:
     query_terms = _retrieval_tokenize(
         text or " ".join(v for v in (cwe, product, version) if v)
     )
-    gate_passed = bool(scored)
+    gate_passed = bool(candidates)
     retrieval_confidence = 0.0
-    if query_terms and scored:
-        ranked = _retrieval_rerank(query_terms, [item for _, item in scored])
+    if query_terms and candidates:
+        lightweight = [
+            {
+                "id": row["id"],
+                "title": row["title"],
+                "summary": row["summary"],
+                "cwe": row["cwe"],
+                "domain": _KIND_DOMAIN.get(row["kind"], "technique"),
+                "score": score,
+                "confidence": row.get("confidence"),
+            }
+            for score, row, _vm, _pm in candidates
+        ]
+        ranked = _retrieval_rerank(query_terms, lightweight)
         top_retrieval = float(ranked[0].get("retrieval_score") or 0)
         gate_passed = confidence_gate(top_retrieval)
         retrieval_confidence = round(min(1.0, top_retrieval / 24.0), 2)
-        selected = ranked[: query.limit]
+        ordered_ids = [item["id"] for item in ranked[: query.limit]]
     else:
-        selected = [item for _, item in scored[: query.limit]]
+        ordered_ids = [row["id"] for _s, row, _vm, _pm in candidates[: query.limit]]
+    by_id = {row["id"]: (score, row, vm, pm) for score, row, vm, pm in candidates}
+    selected: list[dict[str, Any]] = []
+    for item_id in ordered_ids:
+        score, row, vm, pm = by_id[item_id]
+        payload = json.loads(row.get("payload_json") or "{}")
+        selected.append(build_item(row, payload, score, vm, pm))
     return {
         "role_id": role_id,
         "query": {
@@ -355,7 +393,7 @@ def query_knowledge(role_id: str, query: KnowledgeQuerySpec) -> dict[str, Any]:
             "gate_passed": gate_passed,
             "suggest_live": (not gate_passed),
         },
-        "matched_count": len(scored),
+        "matched_count": len(candidates),
         "returned_count": len(selected),
     }
 
