@@ -37,8 +37,10 @@ _USER_INSTANCE_WORDS = {
 
 ISSUE_BUCKETS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("xss", ("xss", "跨站", "cross-site scripting", "html injection")),
-    ("sqli", ("sql injection", "sql 注入", "sql注入", "sqli")),
     ("nosqli", ("nosql",)),
+    ("ssti", ("ssti", "模板注入", "template injection", "服务端模板")),
+    ("path_traversal", ("path traversal", "路径穿越", "目录穿越", "任意文件")),
+    ("sqli", ("sql injection", "sql 注入", "sql注入", "sqli")),
     ("xxe", ("xxe", "xml external", "外部实体")),
     ("takeover", ("接管", "takeover", "password reset", "重置密码", "reset-password", "账号接管")),
     ("massassign", ("mass assignment", "批量赋值", "质量赋值", "特权字段", "role field", "privilege escalation", "提权")),

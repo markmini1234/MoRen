@@ -1083,6 +1083,11 @@ async def send_task_message(
             status_code=409,
             detail="该任务没有可续聊的 Codex 会话",
         )
+    if task.get("status") == "RUNNING":
+        raise HTTPException(
+            status_code=409,
+            detail="任务仍在运行，请稍后再发消息",
+        )
     audit(
         task["project_id"],
         "本地操作员",
@@ -1436,8 +1441,8 @@ async def export_org_findings_report(
         query=query,
         deduplicate=True,
     )
-    tasks = list_tasks(limit=500, organization_id=organization_id)
-    assets = list_asset_inventory(organization_id, limit=500).get("items", [])
+    tasks = list_tasks(limit=100000, organization_id=organization_id)
+    assets = list_asset_inventory(organization_id, limit=100000).get("items", [])
     fingerprints = list_fingerprint_observations(organization_id=organization_id)
     report = render_ledger_markdown_report(
         organization,

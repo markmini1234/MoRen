@@ -10,7 +10,7 @@ def test_bearer_api_with_state_change_marks_na_and_partial() -> None:
         {"method": "POST", "path": "/users/v1/register", "body_fields": ["username", "password", "email"]},
         {"method": "GET", "path": "/users/v1/{username}"},
     ]
-    domains = _by_domain(assess_domain_surface(operations))
+    domains = _by_domain(assess_domain_surface(operations, has_cookie_auth=False))
 
     assert set(domains) == {
         "csrf",
@@ -31,6 +31,12 @@ def test_bearer_api_with_state_change_marks_na_and_partial() -> None:
     assert domains["file_deserialization"]["outcome"] == "not_applicable"
     assert domains["business_logic"]["outcome"] == "not_applicable"
     assert domains["cloud_config"]["outcome"] == "not_applicable"
+
+
+def test_unknown_cookie_session_keeps_csrf_partial() -> None:
+    operations = [{"method": "POST", "path": "/api/orders", "body_fields": ["quantity"]}]
+    domains = _by_domain(assess_domain_surface(operations))
+    assert domains["csrf"]["outcome"] == "partial"
 
 
 def test_cookie_auth_with_state_change_makes_csrf_partial() -> None:

@@ -31,7 +31,8 @@ _SQL_ERROR_SIGS = (
     "syntax error at or near",
     "unclosed quotation mark",
     "quoted string not properly terminated",
-    "mysql",
+    "mysql_fetch",
+    "you have an error in your sql syntax",
     "sqlalchemy",
     "operationalerror",
 )
@@ -119,12 +120,16 @@ async def verify_ssti_diff(client: Any, target: dict[str, Any]) -> dict[str, Any
     validator = "http-diff-ssti"
     method = target["method"]
     cases = (("{{7*7}}", "49", "{{7*6}}", "42"), ("${7*7}", "49", "${7*6}", "42"), ("<%= 7*7 %>", "49", "<%= 7*6 %>", "42"))
+    base_url, base_body = _apply(target, "aipbase")
+    _, baseline = await _send(client, method, base_url, json_body=base_body)
     for payload, expect, control, cexpect in cases:
+        if expect in baseline or cexpect in baseline:
+            continue
         url, body = _apply(target, payload)
         _, text = await _send(client, method, url, json_body=body)
         curl, cbody = _apply(target, control)
         _, ctext = await _send(client, method, curl, json_body=cbody)
-        if expect in text and cexpect in ctext:
+        if expect in text and expect not in ctext and cexpect in ctext and cexpect not in text:
             return _verified("CWE-1336", f"模板表达式 {payload} 被求值为 {expect}（对照 {control}→{cexpect}）", validator)
     return _inconclusive("未观测到模板表达式被求值", validator)
 
@@ -139,12 +144,18 @@ async def verify_timing_diff(client: Any, target: dict[str, Any]) -> dict[str, A
     baseline = time.monotonic() - t0
     payloads = ("' AND SLEEP(5)-- -", "'; WAITFOR DELAY '0:0:5'--", "'||pg_sleep(5)--")
     for payload in payloads:
-        purl, pbody = _apply(target, payload)
-        t1 = time.monotonic()
-        await _send(client, method, purl, json_body=pbody)
-        elapsed = time.monotonic() - t1
-        if elapsed - baseline >= 3.5:
-            return _verified("CWE-89", f"时间盲注 payload 延迟 {elapsed:.1f}s（基线 {baseline:.1f}s）", validator)
+        delays: list[float] = []
+        for _ in range(2):
+            purl, pbody = _apply(target, payload)
+            t1 = time.monotonic()
+            await _send(client, method, purl, json_body=pbody)
+            delays.append(time.monotonic() - t1)
+        if min(delays) - baseline >= 3.5:
+            return _verified(
+                "CWE-89",
+                f"时间盲注 payload 连续两次延迟 {delays[0]:.1f}s/{delays[1]:.1f}s（基线 {baseline:.1f}s）",
+                validator,
+            )
     return _inconclusive("未观测到显著时间延迟差分", validator)
 
 
@@ -172,9 +183,12 @@ VERIFIERS_BY_BUCKET = {
 }
 
 
+_BUCKET_ALIASES = {"fileread": "path_traversal"}
+
+
 async def verify_by_bucket(client: Any, bucket: str, matches: list[dict[str, Any]]) -> dict[str, Any] | None:
     """按问题桶选 per-class verifier，取第一条可推导参数的流量做差分。"""
-    verifiers = VERIFIERS_BY_BUCKET.get(bucket)
+    verifiers = VERIFIERS_BY_BUCKET.get(_BUCKET_ALIASES.get(bucket, bucket))
     if not verifiers:
         return None
     for match in matches:

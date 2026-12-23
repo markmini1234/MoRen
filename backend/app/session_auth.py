@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urljoin
 
 import httpx
 
@@ -103,13 +103,28 @@ async def login_auth_profile(
             headers=request_headers,
             content=content,
         )
-    if not (200 <= response.status_code < 400):
+        set_cookies = list(response.headers.get_list("set-cookie"))
+        if 300 <= response.status_code < 400:
+            location = str(response.headers.get("location") or "")
+            next_url = urljoin(url, location) if location else ""
+            if not next_url or not target_is_authorized(next_url, scopes):
+                raise RuntimeError(
+                    f"认证身份 {profile.get('name') or profile.get('id')} "
+                    f"登录跳转不可用：HTTP {response.status_code}"
+                )
+            follow_headers = dict(request_headers)
+            cookie = _cookie_header(set_cookies)
+            if cookie:
+                follow_headers["cookie"] = cookie
+            response = await client.get(next_url, headers=follow_headers)
+            set_cookies.extend(response.headers.get_list("set-cookie"))
+    if not (200 <= response.status_code < 300):
         raise RuntimeError(
             f"认证身份 {profile.get('name') or profile.get('id')} "
             f"登录失败：HTTP {response.status_code}"
         )
     session_headers = dict(base_headers)
-    cookie = _cookie_header(response.headers.get_list("set-cookie"))
+    cookie = _cookie_header(set_cookies)
     if cookie:
         session_headers["cookie"] = cookie
     authorization = response.headers.get("authorization")
@@ -126,7 +141,7 @@ async def login_auth_profile(
                 bearer = _extract_bearer_token(payload)
                 if bearer:
                     session_headers["authorization"] = bearer
-                elif login_path:
+                elif login_path and not cookie:
                     status = str(payload.get("status") or "").lower()
                     message = str(payload.get("message") or "").strip()
                     if status == "fail" or message:
@@ -143,7 +158,7 @@ async def login_auth_profile(
     return {
         "headers": session_headers,
         "logged_in": True,
-        "cookie_count": len(response.headers.get_list("set-cookie")),
+        "cookie_count": len(set_cookies),
     }
 
 

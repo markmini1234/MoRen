@@ -19,12 +19,14 @@ def _sev(value: Any) -> int:
 
 def reconcile_findings(findings: list[dict[str, Any]]) -> dict[str, Any]:
     """按签名合并去重，再按 PoC 门禁切分为 confirmed / unconfirmed。"""
-    order: list[tuple[str, str]] = []
-    groups: dict[tuple[str, str], dict[str, Any]] = {}
+    order: list[tuple[str, str, str]] = []
+    groups: dict[tuple[str, str, str], dict[str, Any]] = {}
     for finding in findings:
-        sig = finding_signature(
+        path, bucket = finding_signature(
             str(finding.get("title") or ""), str(finding.get("endpoint") or "")
         )
+        asset = str(finding.get("asset") or "").strip().rstrip("/").lower()
+        sig = (asset, path, bucket)
         item = dict(finding)
         item["_merged_ids"] = [str(finding.get("id") or "")] if finding.get("id") else []
         if sig in groups:
@@ -39,7 +41,11 @@ def reconcile_findings(findings: list[dict[str, Any]]) -> dict[str, Any]:
                 existing.clear()
                 existing.update(item)
                 existing["_merged_ids"] = merged_ids
-            if _sev(item.get("severity")) > _sev(existing.get("severity")):
+            incoming_confirmed = str(item.get("status") or "").upper() == "CONFIRMED"
+            existing_confirmed = str(existing.get("status") or "").upper() == "CONFIRMED"
+            if _sev(item.get("severity")) > _sev(existing.get("severity")) and (
+                incoming_confirmed or not existing_confirmed
+            ):
                 existing["severity"] = item.get("severity")
             continue
         groups[sig] = item
@@ -49,11 +55,19 @@ def reconcile_findings(findings: list[dict[str, Any]]) -> dict[str, Any]:
         m for m in merged if str(m.get("status") or "").upper() == "CONFIRMED"
     ]
     unconfirmed = [
-        m for m in merged if str(m.get("status") or "").upper() != "CONFIRMED"
+        m
+        for m in merged
+        if str(m.get("status") or "").upper() not in {"CONFIRMED", "FALSE_POSITIVE", "FIXED"}
+    ]
+    closed = [
+        m
+        for m in merged
+        if str(m.get("status") or "").upper() in {"FALSE_POSITIVE", "FIXED"}
     ]
     return {
         "confirmed": confirmed,
         "unconfirmed": unconfirmed,
+        "closed": closed,
         "duplicates_merged": len(findings) - len(merged),
         "total_after_dedupe": len(merged),
     }

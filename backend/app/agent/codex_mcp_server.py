@@ -6,6 +6,7 @@ Env: AIPENTEST_TASK_ID
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sys
@@ -22,6 +23,7 @@ from ..agent.request_policy import (
 )
 from ..scope import target_is_authorized
 from ..store import (
+    create_approval,
     get_auth_profile_secret,
     get_settings,
     get_task,
@@ -250,6 +252,37 @@ def _codex_traffic(task_id: str) -> list[dict[str, Any]]:
     return [row for row in rows if row.get("tool_id") == "codex"]
 
 
+def _approval_required(
+    task: dict[str, Any],
+    *,
+    tool_id: str,
+    action_level: int,
+    target: str,
+    arguments: dict[str, Any],
+    reason: str,
+) -> dict[str, Any]:
+    arguments_hash = hashlib.sha256(
+        json.dumps(arguments, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    approval = create_approval(
+        task_id=task["id"],
+        project_id=task["project_id"],
+        organization_id=task["organization_id"],
+        action=f"{tool_id} 工具调用",
+        reason=reason,
+        target=target,
+        level=action_level,
+        tool_id=tool_id,
+        arguments_hash=arguments_hash,
+    )
+    return {
+        "blocked": True,
+        "approval_required": True,
+        "approval_id": approval["id"],
+        "reason": reason,
+    }
+
+
 def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     task = _task()
     task_id = task["id"]
@@ -284,11 +317,14 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 "reason": decision.reason,
             }
         if decision.decision == "ask":
-            return {
-                "blocked": True,
-                "approval_required": True,
-                "reason": "需要人工审批（当前未开启会话级自动放行）",
-            }
+            return _approval_required(
+                task,
+                tool_id="http-probe",
+                action_level=action_level,
+                target=url,
+                arguments={"method": method, "path": path},
+                reason=decision.reason or "需要人工审批（当前未开启会话级自动放行）",
+            )
         headers: dict[str, str] = {}
         cookies: dict[str, str] = {}
         session_id = str(args.get("session") or "").strip()
@@ -407,6 +443,42 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "session": response_session or None,
         }
     if name == "login":
+        login_probe = PlannedProbe(
+            method="POST",
+            path=str(args.get("path") or "/login"),
+            purpose="codex login",
+        )
+        auto_approve = bool(
+            get_settings(include_secret=True).get("auto_approve_session", 1)
+        )
+        login_decision = evaluate_tool_guard(
+            tool_id="http-probe",
+            action_level=request_action_level(login_probe),
+            target=target,
+            arguments_text=json.dumps(
+                {"username": str(args.get("username") or ""), "path": str(args.get("path") or "")},
+                ensure_ascii=False,
+            ),
+            approval_granted=auto_approve,
+        )
+        if login_decision.decision == "deny":
+            return {
+                "blocked": True,
+                "rule": login_decision.rule,
+                "reason": login_decision.reason,
+            }
+        if login_decision.decision == "ask":
+            return _approval_required(
+                task,
+                tool_id="http-probe",
+                action_level=request_action_level(login_probe),
+                target=target,
+                arguments={
+                    "username": str(args.get("username") or ""),
+                    "path": str(args.get("path") or ""),
+                },
+                reason=login_decision.reason or "登录需要人工审批",
+            )
         username = str(args.get("username", "") or "")
         password = str(args.get("password", "") or "")
         totp = str(args.get("totp", "") or "")
@@ -498,7 +570,7 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                             else "",
                         }
                     )
-                    if token or resp_cookies:
+                    if token or (200 <= resp.status_code < 300 and resp_cookies):
                         used_path = login_path
                         cookies = resp_cookies
                         break

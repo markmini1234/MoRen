@@ -155,12 +155,18 @@ def test_upsert_same_fingerprint_keeps_confirmed_status_and_highest_severity(
         severity="high",
         status="confirmed",
         fingerprint="canonical-fingerprint",
-        evidence={"verification": "confirmed"},
+        evidence={
+            "method": "GET",
+            "url": "http://127.0.0.1:8000/lab/demo/.env",
+            "status": 200,
+            "headers": {"content-type": "text/plain"},
+            "verification": "confirmed",
+        },
     )
     merged = store_module.upsert_finding(**confirmed)
     assert merged["status"] == "CONFIRMED"
     assert merged["severity"] == "HIGH"
-    assert merged["evidence"] == {"verification": "confirmed"}
+    assert merged["evidence"]["verification"] == "confirmed"
 
     retry = finding_payload(task["id"], "later pending retry")
     retry.update(
@@ -172,5 +178,5 @@ def test_upsert_same_fingerprint_keeps_confirmed_status_and_highest_severity(
     kept = store_module.upsert_finding(**retry)
     assert kept["status"] == "CONFIRMED"
     assert kept["severity"] == "HIGH"
-    assert kept["evidence"] == {"verification": "confirmed"}
+    assert kept["evidence"]["verification"] == "confirmed"
     assert len(store_module.list_findings(task_id=task["id"])) == 1

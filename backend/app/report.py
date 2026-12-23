@@ -242,11 +242,18 @@ def render_ledger_markdown_report(
     gated = reconcile_findings(findings)
     confirmed = gated["confirmed"]
     unconfirmed = gated["unconfirmed"]
-    final_total = len(confirmed) + len(unconfirmed)
-    merged = len(findings) - final_total
+    closed = gated.get("closed") or []
+    final_total = len(confirmed) + len(unconfirmed) + len(closed)
+    merged = int(gated.get("duplicates_merged") or 0)
     now = datetime.now(timezone.utc).isoformat()
     severity_counts = Counter(
         str(f.get("severity") or "").upper() for f in (confirmed + unconfirmed)
+    )
+    confirmed_severity = Counter(
+        str(f.get("severity") or "").upper() for f in confirmed
+    )
+    false_positives = sum(
+        1 for f in findings if str(f.get("status") or "").upper() == "FALSE_POSITIVE"
     )
     scope = organization.get("scopes") or []
     engines = sorted({str(t.get("engine") or "") for t in tasks if t.get("engine")})
@@ -315,8 +322,8 @@ def render_ledger_markdown_report(
                 f"{_sev_label(f.get('severity'))} | 待人工确认 |"
             )
     L += ["", "## 1.4 总体安全评价", ""]
-    crit = severity_counts.get("CRITICAL", 0)
-    high = severity_counts.get("HIGH", 0)
+    crit = confirmed_severity.get("CRITICAL", 0)
+    high = confirmed_severity.get("HIGH", 0)
     if confirmed:
         L.append(
             f"已确认 {len(confirmed)} 个漏洞（严重 {crit}、高危 {high}）；"
@@ -500,7 +507,7 @@ def render_ledger_markdown_report(
           "| 检查漏洞规则 | — |",
           f"| 发现漏洞 | {final_total} |",
           f"| 确认漏洞 | {len(confirmed)} |",
-          f"| 误报 | {sum(1 for t in tasks if False)} |",
+          f"| 误报 | {false_positives} |",
           f"| 待人工确认 | {len(unconfirmed)} |",
           "", "## 6.3 知识库使用情况", "", "| 知识来源 | 使用数量 |", "|---|---:|",
           "| CVE 情报库 | — |", "| 漏洞规则库 | — |", "| 指纹库 | — |",
@@ -517,10 +524,10 @@ def render_ledger_markdown_report(
     # ---- 七、修复优先级与整改计划 ----
     L += ["# 七、修复优先级与整改计划", "",
           "| 优先级 | 漏洞等级 | 建议整改时间 | 整改状态 |", "|---|---|---|---|",
-          f"| P0 | 严重 Critical（{severity_counts.get('CRITICAL', 0)}） | 立即 | 待处理 |",
-          f"| P1 | 高危 High（{severity_counts.get('HIGH', 0)}） | 尽快 | 待处理 |",
-          f"| P2 | 中危 Medium（{severity_counts.get('MEDIUM', 0)}） | 计划修复 | 待处理 |",
-          f"| P3 | 低危 Low（{severity_counts.get('LOW', 0)}） | 按计划 | 待处理 |",
+          f"| P0 | 严重 Critical（{confirmed_severity.get('CRITICAL', 0)}） | 立即 | 待处理 |",
+          f"| P1 | 高危 High（{confirmed_severity.get('HIGH', 0)}） | 尽快 | 待处理 |",
+          f"| P2 | 中危 Medium（{confirmed_severity.get('MEDIUM', 0)}） | 计划修复 | 待处理 |",
+          f"| P3 | 低危 Low（{confirmed_severity.get('LOW', 0)}） | 按计划 | 待处理 |",
           ""]
 
     # ---- 八、复测结果 ----

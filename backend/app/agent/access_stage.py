@@ -151,11 +151,11 @@ class AccessStageRunner:
                 output_path="",
                 error=str(exc),
             )
-            coverage["tools"].append(
-                host._record_tool_result(task_id, failed)
-            )
+            limitation = f"L2 访问对比未完成：{exc}；已保留现场并继续。"
+            coverage.setdefault("limitations", []).append(limitation)
             update_task(task_id, coverage=coverage)
-            raise RuntimeError(f"L2 访问对比失败：{exc}") from exc
+            add_event(task_id, "tool", "访问对比未完成，已继续", limitation)
+            result = failed
 
         coverage["tools"].append(
             host._record_tool_result(task_id, result)

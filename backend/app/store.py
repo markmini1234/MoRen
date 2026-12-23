@@ -445,7 +445,9 @@ def list_findings_page(
               SELECT *,
                 ROW_NUMBER() OVER (
                   PARTITION BY organization_id, fingerprint
-                  ORDER BY updated_at DESC, created_at DESC, id DESC
+                  ORDER BY
+                    CASE status WHEN 'CONFIRMED' THEN 0 ELSE 1 END,
+                    updated_at DESC, created_at DESC, id DESC
                 ) AS dedupe_rank
               FROM findings
             )
@@ -460,7 +462,9 @@ def list_findings_page(
               SELECT *,
                 ROW_NUMBER() OVER (
                 PARTITION BY organization_id, fingerprint
-                  ORDER BY updated_at DESC, created_at DESC, id DESC
+                  ORDER BY
+                    CASE status WHEN 'CONFIRMED' THEN 0 ELSE 1 END,
+                    updated_at DESC, created_at DESC, id DESC
                 ) AS dedupe_rank
               FROM findings
             )
@@ -550,6 +554,12 @@ def upsert_finding(
 ) -> dict[str, Any]:
     timestamp = now_iso()
     finding_id = new_id("vuln")
+    status_value = status.upper()
+    if status_value == "CONFIRMED":
+        try:
+            validate_confirmation_evidence(evidence)
+        except ValueError:
+            status_value = "NEEDS_REVIEW"
     with transaction() as connection:
         connection.execute(
             """
@@ -560,6 +570,14 @@ def upsert_finding(
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(task_id, fingerprint) DO UPDATE SET
               updated_at = excluded.updated_at,
+              title = CASE
+                WHEN excluded.status = 'CONFIRMED' THEN excluded.title
+                ELSE findings.title
+              END,
+              endpoint = CASE
+                WHEN excluded.status = 'CONFIRMED' THEN excluded.endpoint
+                ELSE findings.endpoint
+              END,
               status = CASE
                 WHEN excluded.status = 'CONFIRMED' THEN 'CONFIRMED'
                 WHEN findings.status = 'CONFIRMED' THEN findings.status
@@ -592,7 +610,7 @@ def upsert_finding(
                 organization_id,
                 title,
                 severity.upper(),
-                status.upper(),
+                status_value,
                 category,
                 cwe,
                 cve,

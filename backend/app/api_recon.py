@@ -761,20 +761,23 @@ async def _fetch_limited(
 ) -> tuple[int, dict[str, str], bytes]:
     if not target_is_authorized(url, scopes):
         raise ValueError(f"API Recon 请求越过授权边界：{url}")
-    async with client.stream("GET", url) as response:
-        body = bytearray()
-        async for chunk in response.aiter_bytes():
-            remaining = limit - len(body)
-            if remaining <= 0:
-                break
-            body.extend(chunk[:remaining])
-            if len(chunk) >= remaining:
-                break
-        return (
-            response.status_code,
-            {name.lower(): value for name, value in response.headers.items()},
-            bytes(body),
-        )
+    try:
+        async with client.stream("GET", url) as response:
+            body = bytearray()
+            async for chunk in response.aiter_bytes():
+                remaining = limit - len(body)
+                if remaining <= 0:
+                    break
+                body.extend(chunk[:remaining])
+                if len(chunk) >= remaining:
+                    break
+            return (
+                response.status_code,
+                {name.lower(): value for name, value in response.headers.items()},
+                bytes(body),
+            )
+    except httpx.InvalidURL as exc:
+        raise ValueError(f"请求 URL 无效：{url}") from exc
 
 
 async def run_static_api_recon(
@@ -814,19 +817,44 @@ async def run_static_api_recon(
             "Accept": "text/html,application/json,application/yaml,application/javascript,*/*;q=0.8",
         },
     ) as client:
-        status, _, html_bytes = await _fetch_limited(
+        status, headers, html_bytes = await _fetch_limited(
             client,
             target,
             scopes,
             limit=MAX_SCRIPT_BYTES,
         )
         requests_made += 1
-        if not 200 <= status < 300:
-            raise ValueError(f"API Recon 请求返回 HTTP {status}：{target}")
+        page_url = target
+        if 300 <= status < 400:
+            location = str(headers.get("location") or "")
+            next_url = urljoin(target, location) if location else ""
+            if (
+                next_url
+                and target_is_authorized(next_url, scopes)
+                and requests_made < max_requests
+            ):
+                status, headers, html_bytes = await _fetch_limited(
+                    client,
+                    next_url,
+                    scopes,
+                    limit=MAX_SCRIPT_BYTES,
+                )
+                requests_made += 1
+                page_url = next_url
+            else:
+                limitations.append(
+                    f"首页返回 HTTP {status}，未跟随跳转，继续静态采集"
+                )
+                html_bytes = b""
+        elif not 200 <= status < 300:
+            limitations.append(
+                f"首页返回 HTTP {status}，继续尝试脚本与 OpenAPI 采集"
+            )
+            html_bytes = b""
         html = html_bytes.decode("utf-8", errors="replace")
         _collect_script_references(
             html,
-            page_url=target,
+            page_url=page_url,
             origin=origin,
             scopes=scopes,
             seen=script_seen,
@@ -834,7 +862,7 @@ async def run_static_api_recon(
         )
         _collect_openapi_urls(
             html,
-            page_url=target,
+            page_url=page_url,
             origin=origin,
             scopes=scopes,
             seen=openapi_seen,

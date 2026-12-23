@@ -40,6 +40,73 @@ _DOMAIN_KINDS: dict[str, set[str]] = {
 
 KNOWLEDGE_DOMAINS = frozenset(_DOMAIN_KINDS)
 
+# Nuclei 标签合法字符与工具侧校验保持一致（_execute_nuclei 用同一正则）
+_NUCLEI_TAG_RE = re.compile(r"[a-z0-9_-]{1,80}")
+
+
+def _merge_nuclei_tags(counter: dict[str, int], payload: dict[str, Any]) -> None:
+    """从条目 payload 里提取合法 nuclei 标签计数（非法字符丢弃）。"""
+    tags = payload.get("nuclei_tags")
+    if not isinstance(tags, list):
+        return
+    for tag in tags:
+        normalized = str(tag).strip().lower()
+        if _NUCLEI_TAG_RE.fullmatch(normalized):
+            counter[normalized] = counter.get(normalized, 0) + 1
+
+
+def _nuclei_template_tags(cwe: str, product: str, text: str = "") -> list[str]:
+    """从已入库 Nuclei 模板按 CWE/产品召回可用标签。
+
+    有界查询（LIMIT 200，仅 source_nuclei），不参与主检索排序，避免影响既有召回。
+    """
+    if not cwe and not product and not text:
+        return []
+    counter: dict[str, int] = {}
+    try:
+        if cwe:
+            rows = fetch_all(
+                "SELECT payload_json FROM knowledge_items "
+                "WHERE status = 'active' AND source_id = 'source_nuclei' "
+                "AND cwe = ? LIMIT 200",
+                (cwe,),
+            )
+        elif product:
+            pattern = f"%{product}%"
+            rows = fetch_all(
+                "SELECT payload_json FROM knowledge_items "
+                "WHERE status = 'active' AND source_id = 'source_nuclei' "
+                "AND (title LIKE ? OR payload_json LIKE ?) LIMIT 200",
+                (pattern, pattern),
+            )
+        else:
+            keywords = [term for term in _tokenize(text) if len(term) >= 3][:4]
+            if not keywords:
+                return []
+            clauses = " OR ".join(
+                ["title LIKE ? OR payload_json LIKE ?"] * len(keywords)
+            )
+            params = tuple(
+                value for term in keywords for value in (f"%{term}%", f"%{term}%")
+            )
+            rows = fetch_all(
+                "SELECT payload_json FROM knowledge_items "
+                "WHERE status = 'active' AND source_id = 'source_nuclei' "
+                f"AND ({clauses}) LIMIT 200",
+                params,
+            )
+    except (TypeError, ValueError):
+        return []
+    for row in rows:
+        try:
+            payload = json.loads(row.get("payload_json") or "{}")
+        except (TypeError, ValueError):
+            continue
+        _merge_nuclei_tags(counter, payload)
+    return [
+        tag for tag, _count in sorted(counter.items(), key=lambda kv: (-kv[1], kv[0]))
+    ][:8]
+
 # kind → 对外展示的知识域标签（用于结果解释/调试）
 _KIND_DOMAIN: dict[str, str] = {
     "playbook": "technique",
@@ -267,6 +334,11 @@ def query_knowledge(role_id: str, query: KnowledgeQuerySpec) -> dict[str, Any]:
             "false_positive_notes": _reference_list(payload.get("false_positive_notes")),
             "references": _reference_list(payload.get("references")),
             "payload_excerpt": encoded[:1200] if not required_evidence else "",
+            "nuclei_tags": [
+                str(tag).strip().lower()
+                for tag in (payload.get("nuclei_tags") or [])
+                if _NUCLEI_TAG_RE.fullmatch(str(tag).strip().lower())
+            ][:8],
         }
 
     def collect(prepared, terms: list[str], apply_filter: bool):
@@ -375,6 +447,19 @@ def query_knowledge(role_id: str, query: KnowledgeQuerySpec) -> dict[str, Any]:
         score, row, vm, pm = by_id[item_id]
         payload = json.loads(row.get("payload_json") or "{}")
         selected.append(build_item(row, payload, score, vm, pm))
+    # 知识命中 → Nuclei 标签建议（有界查询，不参与主检索排序）
+    nuclei_tag_counter: dict[str, int] = {}
+    for item in selected:
+        for tag in item.get("nuclei_tags") or []:
+            nuclei_tag_counter[tag] = nuclei_tag_counter.get(tag, 0) + 1
+    for tag in _nuclei_template_tags(cwe, product, text):
+        nuclei_tag_counter.setdefault(tag, 0)
+    nuclei_tags = [
+        tag
+        for tag, _count in sorted(
+            nuclei_tag_counter.items(), key=lambda kv: (-kv[1], kv[0])
+        )
+    ][:8]
     return {
         "role_id": role_id,
         "query": {
@@ -386,6 +471,7 @@ def query_knowledge(role_id: str, query: KnowledgeQuerySpec) -> dict[str, Any]:
             "domains": sorted(domains),
         },
         "items": selected,
+        "nuclei_tags": nuclei_tags,
         "corrective": corrective,
         "retrieval": {
             "method": "bm25+field-rerank",

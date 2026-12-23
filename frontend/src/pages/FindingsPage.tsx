@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ChevronRight, Download, FileSearch, Filter, Search } from "lucide-react";
 import { endpoints } from "../api";
 import { PageHeader } from "../components/PageHeader";
@@ -33,26 +33,38 @@ export function FindingsPage({
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState("");
   const [section, setSection] = useState<"findings" | "assets">("findings");
+  const [assetFindings, setAssetFindings] = useState<Finding[]>([]);
+  const orgRef = useRef(organizationId);
 
   const hasMore = pagedFindings.length < total;
   const distributionTotal = Math.max(overview.findings_total, 1);
 
   useEffect(() => {
+    const orgChanged = orgRef.current !== organizationId;
+    orgRef.current = organizationId;
     let cancelled = false;
-    setSeverity("ALL");
-    setStatus("ALL");
-    setQueryDraft("");
-    setApplied({ severity: "ALL", status: "ALL", query: "" });
+    if (orgChanged) {
+      setSeverity("ALL");
+      setStatus("ALL");
+      setQueryDraft("");
+      setApplied({ severity: "ALL", status: "ALL", query: "" });
+    }
     setPagedFindings(organizationId ? findings : []);
     setTotal(organizationId ? overview.findings_total : 0);
     setError("");
     if (!organizationId) return;
     setLoading(true);
+    const filters = orgChanged
+      ? { severity: "ALL", status: "ALL", query: "" }
+      : applied;
     void endpoints
       .findingsPage({
         organization_id: organizationId,
         limit: 50,
         offset: 0,
+        severity: filters.severity === "ALL" ? undefined : filters.severity,
+        status: filters.status === "ALL" ? undefined : filters.status,
+        query: filters.query || undefined,
       })
       .then((page) => {
         if (cancelled) return;
@@ -69,7 +81,27 @@ export function FindingsPage({
     return () => {
       cancelled = true;
     };
-  }, [organizationId]);
+  }, [organizationId, overview.findings_total]);
+
+  useEffect(() => {
+    if (!organizationId || section !== "assets") return;
+    let cancelled = false;
+    void endpoints
+      .findingsPage({
+        organization_id: organizationId,
+        limit: 500,
+        offset: 0,
+      })
+      .then((page) => {
+        if (!cancelled) setAssetFindings(page.items);
+      })
+      .catch(() => {
+        if (!cancelled) setAssetFindings([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [organizationId, overview.findings_total, section]);
 
   async function filterFindings(event: React.FormEvent) {
     event.preventDefault();
@@ -314,7 +346,7 @@ export function FindingsPage({
       </section>
         </>
       ) : (
-        <InventoryContent findings={pagedFindings} />
+        <InventoryContent findings={assetFindings} />
       )}
       {total > 0 && (
         <div className="pagination-bar">

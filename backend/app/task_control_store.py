@@ -90,14 +90,17 @@ def answer_operator_question(
 ) -> dict[str, Any] | None:
     if not get_operator_question(question_id):
         return None
-    execute(
-        """
-        UPDATE operator_questions
-        SET status = 'ANSWERED', answer = ?, answered_by = ?, answered_at = ?
-        WHERE id = ? AND status = 'PENDING'
-        """,
-        (answer.strip()[:2000], answered_by.strip()[:120], now_iso(), question_id),
-    )
+    with transaction() as connection:
+        cursor = connection.execute(
+            """
+            UPDATE operator_questions
+            SET status = 'ANSWERED', answer = ?, answered_by = ?, answered_at = ?
+            WHERE id = ? AND status = 'PENDING'
+            """,
+            (answer.strip()[:2000], answered_by.strip()[:120], now_iso(), question_id),
+        )
+        if cursor.rowcount == 0:
+            return None
     return get_operator_question(question_id)
 
 

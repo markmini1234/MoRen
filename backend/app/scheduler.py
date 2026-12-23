@@ -31,7 +31,12 @@ async def run_due_schedules(orchestrator: Any) -> int:
         previous_task_id = schedule.get("last_task_id")
         if previous_task_id:
             previous = get_task(previous_task_id)
-            if previous and previous["status"] in {"QUEUED", "RUNNING"}:
+            if previous and previous["status"] in {
+                "QUEUED",
+                "RUNNING",
+                "AWAITING_APPROVAL",
+                "AWAITING_INPUT",
+            }:
                 update_schedule_run(
                     schedule["id"],
                     next_run_at=next_run,

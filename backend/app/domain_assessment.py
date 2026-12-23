@@ -30,7 +30,7 @@ _CLOUD_MARKERS = (
 def assess_domain_surface(
     operations: list[dict[str, Any]],
     *,
-    has_cookie_auth: bool = False,
+    has_cookie_auth: bool | None = None,
     cloud_hints: list[str] | None = None,
 ) -> list[dict[str, str]]:
     field_names: set[str] = set()
@@ -65,12 +65,20 @@ def assess_domain_surface(
                 "limitation": "无状态变更接口，不适用 CSRF",
             }
         )
-    elif not has_cookie_auth:
+    elif has_cookie_auth is False:
         results.append(
             {
                 "domain": "csrf",
                 "outcome": "not_applicable",
                 "limitation": "会话不依赖 Cookie（Bearer/JSON），无浏览器 CSRF 面",
+            }
+        )
+    elif has_cookie_auth is None:
+        results.append(
+            {
+                "domain": "csrf",
+                "outcome": "partial",
+                "limitation": "存在状态变更，但尚未确认会话是否依赖 Cookie，CSRF 继续待测",
             }
         )
     else:

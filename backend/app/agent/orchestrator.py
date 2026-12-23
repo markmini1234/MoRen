@@ -137,6 +137,7 @@ from .codex_cli import resolve_codex_model, run_codex_agent
 from .mcp_policy import is_readonly_mcp_tool_allowed, list_readonly_mcp_tools
 from .provider import (
     AgentPlan,
+    AutonomousRefinementPlan,
     KnowledgeQueryPlan,
     ModelCallError,
     ModelConfig,
@@ -759,17 +760,36 @@ def _template_matches_path(template: str, path: str) -> bool:
     return True
 
 
+def _finding_endpoint_template(endpoint: str) -> str:
+    text = re.sub(
+        r"^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+",
+        "",
+        str(endpoint or "").strip(),
+        flags=re.IGNORECASE,
+    )
+    if "://" in text:
+        return urlsplit(text).path or "/"
+    token = _PATH_TOKEN.search(text)
+    if token:
+        return token.group(0).rstrip("。.;；")
+    if text.startswith("/"):
+        return text.split()[0]
+    return ""
+
+
+def _traffic_index_key(method: str, url_or_path: str) -> str:
+    raw = str(url_or_path or "")
+    path = urlsplit(raw).path if "://" in raw else raw
+    return f"{str(method or 'GET').upper()} {path or '/'}"
+
+
 def _findings_matching_exchanges(
     finding: dict[str, Any],
     traffic: dict[str, dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """按 finding 的端点做精确匹配（模板 {x} 当作单段通配），避免子串误配。"""
 
-    target = str(finding.get("endpoint") or "")
-    template = ""
-    token = _PATH_TOKEN.search(target)
-    if token:
-        template = token.group(0).rstrip("。.;；")
+    template = _finding_endpoint_template(str(finding.get("endpoint") or ""))
     if not template:
         return []
     matches: list[dict[str, Any]] = []
@@ -853,55 +873,6 @@ def _agent_verify_finding(
                     "cwe": "CWE-209",
                     "reason": "响应体经复核包含调试/堆栈信息",
                 }
-    if (
-        any(h in title for h in _UNAUTH_HINTS)
-        or "unauth" in lowered
-    ) and all(
-        not entry.get("auth")
-        and 200 <= int(entry.get("status") or 0) < 300
-        and len(str(entry.get("body_text") or "")) >= 16
-        and '"' in str(entry.get("body_text") or "")
-        for entry in exchanges
-    ):
-        return {
-            "status": "verified",
-            "validator": "agent-loop-verifier",
-            "cwe": "CWE-306",
-            "reason": "未携带认证凭据的请求返回 2xx 且响应含业务数据",
-        }
-    # JWT 伪造 / alg=none / 未签名令牌被接受：记录流量 2xx 且返回用户数据即可证
-    if any(
-        marker in title or marker in lowered
-        for marker in ("alg=none", "alg none", "未签名", "unsigned", "jwt")
-    ):
-        for page in pages:
-            body_lower = page.text.lower()
-            if 200 <= page.status < 300 and any(
-                sig in body_lower
-                for sig in ('"email"', '"data"', '"user"', '"authentication"')
-            ):
-                return {
-                    "status": "verified",
-                    "validator": "agent-loop-verifier",
-                    "cwe": "CWE-287",
-                    "reason": "伪造/未签名令牌请求返回 2xx 且含用户数据，认证被绕过",
-                }
-    # 批量赋值：请求响应回显了被注入的特权字段
-    if "批量赋值" in title or "mass assignment" in lowered:
-        for page in pages:
-            compact = page.text.lower().replace(" ", "")
-            if any(
-                sig in compact
-                for sig in ('"role":"admin"', '"admin":true', '"is_admin":true',
-                            '"isadmin":true', '"role":"administrator"')
-            ):
-                return {
-                    "status": "verified",
-                    "validator": "agent-loop-verifier",
-                    "cwe": "CWE-915",
-                    "reason": "响应回显被注入的特权字段（role=admin/admin=true）",
-                }
-    # 注入：记录流量中出现数据库错误特征
     if "sql" in lowered or "注入" in title:
         for page in pages:
             body_lower = page.text.lower()
@@ -922,93 +893,11 @@ def _agent_verify_finding(
                     "cwe": "CWE-89",
                     "reason": "响应含数据库错误特征，注入成立",
                 }
-    # 注入数据外泄：响应含口令哈希或大量用户邮箱
-    if "sql" in lowered or "注入" in title:
-        for page in pages:
-            body_lower = page.text.lower()
-            if 200 <= page.status < 300 and (
-                any(h in body_lower for h in ("$2a$", "$2b$", "$2y$"))
-                or body_lower.count('"email"') >= 3
-            ):
-                return {
-                    "status": "verified",
-                    "validator": "agent-loop-verifier",
-                    "cwe": "CWE-89",
-                    "reason": "注入响应泄露口令哈希/多用户邮箱，数据外泄成立",
-                }
-    # 注入登录绕过：登录端点返回令牌
-    if ("sql" in lowered or "注入" in title) and "login" in str(
-        finding.get("endpoint") or ""
-    ).lower():
-        for page in pages:
-            body_lower = page.text.lower()
-            if 200 <= page.status < 300 and (
-                '"authentication"' in body_lower or '"token"' in body_lower
-            ):
-                return {
-                    "status": "verified",
-                    "validator": "agent-loop-verifier",
-                    "cwe": "CWE-89",
-                    "reason": "注入登录返回令牌，认证绕过成立",
-                }
-    # 信息/敏感泄露家族：2xx 且响应含敏感标记（配置/指标/堆栈/目录/文档）
-    disclosure_hints = (
-        "信息泄露", "信息暴露", "未授权", "泄露", "暴露",
-        "config", "configuration", "metrics", "access log", "directory listing",
-        "目录列表", "schema", "堆栈", "stack", "verbose", "绝对路径",
-        "disclosure", "exposed", "publicly accessible", "publicly accessible",
-        "leaked", "leaks", "discloses", "disclose", "exposure", "seed phrase",
-        "wallet", "mnemonic", "file path", "pii", "roles",
-    )
-    sensitive_markers = (
-        "password", "passwd", "hash", "$2a$", "$2b$", "token", "secret",
-        "totp", "setuptoken", "email", "@", "/app/", "traceback",
-        "index of", "clientid", "api_key", "apikey", "acquisitions",
-    )
-    if any(hint in lowered for hint in disclosure_hints):
-        for page in pages:
-            if 200 <= page.status < 300:
-                text = page.text.lower()
-                if len(text) >= 60 and any(marker in text for marker in sensitive_markers):
-                    return {
-                        "status": "verified",
-                        "validator": "agent-loop-verifier",
-                        "cwe": "CWE-200",
-                        "reason": "记录流量返回 2xx 且响应含敏感信息特征",
-                    }
-    # 2FA / CAPTCHA / 验证码 泄露
-    if any(h in lowered for h in ("2fa", "totp", "captcha", "验证码", "one-time", "otp")):
-        for page in pages:
-            text = page.text.lower()
-            if 200 <= page.status < 300 and any(
-                marker in text for marker in ("totpsecret", "totp", "setuptoken", "answer", "captcha", "otp")
-            ):
-                return {
-                    "status": "verified",
-                    "validator": "agent-loop-verifier",
-                    "cwe": "CWE-200",
-                    "reason": "2FA/CAPTCHA 机密随响应返回，可被绕过",
-                }
-    # 弱/默认口令：登录返回令牌
-    if any(
-        h in lowered
-        for h in ("weak default", "default admin", "weak admin", "默认口令", "弱口令", "admin credentials")
-    ):
-        for page in pages:
-            text = page.text.lower()
-            if 200 <= page.status < 300 and (
-                '"token"' in text or '"authentication"' in text
-            ):
-                return {
-                    "status": "verified",
-                    "validator": "agent-loop-verifier",
-                    "cwe": "CWE-798",
-                    "reason": "默认/弱口令登录成功并返回令牌",
-                }
+    # 标题启发式只提出候选。确认留给差分、双身份、写回显或正文证据。
     return {
         "status": "needs_review",
         "validator": "agent-loop-verifier",
-        "reason": "该类别需双身份或写后状态复测，未自动确认以保持可信",
+        "reason": "该类别需双身份、差分或写后状态复测，未自动确认以保持可信",
     }
 
 
@@ -1084,6 +973,8 @@ def _missing_codex_domains(task_id: str, endpoints: list[dict[str, Any]]) -> lis
     }
     covered: set[str] = set()
     for finding in list_findings(task_id=task_id, limit=500):
+        if str(finding.get("status") or "").upper() != "CONFIRMED":
+            continue
         covered.update(_finding_domains(finding))
     missing: list[str] = []
     for domain in PROBLEM_DOMAINS:
@@ -1107,6 +998,8 @@ def _codex_progress_summary(task_id: str, endpoints: list[dict[str, Any]]) -> st
     )
     covered: set[str] = set()
     for finding in findings:
+        if str(finding.get("status") or "").upper() != "CONFIRMED":
+            continue
         covered.update(_finding_domains(finding))
     missing = _missing_codex_domains(task_id, endpoints)
     try:
@@ -1161,50 +1054,50 @@ async def _agent_collect_identities(
     task: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, str]]:
     creds: dict[str, str] = {}
+    exposure_paths: list[str] = []
+
+    def _harvest_payload(payload: Any) -> None:
+        for pair in harvest_credentials(payload):
+            creds[str(pair["username"])] = str(pair["password"])
+
     for entry in traffic.values():
         text = str(entry.get("body_text") or "")
-        if '"users"' not in text:
-            continue
+        path = urlsplit(str(entry.get("url") or "")).path or "/"
         try:
-            data = json.loads(text)
+            payload = json.loads(text)
         except ValueError:
-            continue
-        for user in data.get("users") or []:
-            if (
-                isinstance(user, dict)
-                and user.get("username")
-                and user.get("password")
-            ):
-                creds[str(user["username"])] = str(user["password"])
-    for username, password in (
-        ("name1", "pass1"),
-        ("name2", "pass2"),
-        ("admin", "pass1"),
-    ):
-        creds.setdefault(username, password)
-    # 现读 _debug 取最新口令（模型可能已在循环里改过某些账号口令）
-    base = target.rstrip("/")
-    try:
-        debug_resp = await client.get(f"{base}/users/v1/_debug")
-    except (httpx.HTTPError, ValueError):
-        debug_resp = None
-    if debug_resp is not None and debug_resp.status_code == 200:
-        try:
-            debug_data = debug_resp.json()
-        except ValueError:
-            debug_data = {}
-        for user in (debug_data or {}).get("users") or []:
-            if (
-                isinstance(user, dict)
-                and user.get("username")
-                and user.get("password")
-            ):
-                creds[str(user["username"])] = str(user["password"])
-    identities: dict[str, dict[str, str]] = {}
-    for username, password in creds.items():
-        token = await _agent_login_token(client, target, username, password)
-        if token:
-            identities[username] = {"token": token, "password": password}
+            payload = None
+        if payload is not None:
+            _harvest_payload(payload)
+        lowered_path = path.lower()
+        if "debug" in lowered_path or lowered_path.rstrip("/").endswith("/users"):
+            exposure_paths.append(path)
+
+    async def _login_harvested() -> dict[str, dict[str, str]]:
+        found: dict[str, dict[str, str]] = {}
+        for username, password in creds.items():
+            token = await _agent_login_token(client, target, username, password)
+            if token:
+                found[username] = {"token": token, "password": password}
+        return found
+
+    identities = await _login_harvested()
+    if len(identities) < 2:
+        base = target.rstrip("/")
+        for path in dict.fromkeys([*exposure_paths, "/users/v1/_debug"]):
+            url = f"{base}{path if str(path).startswith('/') else '/' + str(path)}"
+            try:
+                resp = await client.get(url)
+            except (httpx.HTTPError, ValueError):
+                continue
+            if resp.status_code != 200:
+                continue
+            try:
+                payload = resp.json()
+            except ValueError:
+                continue
+            _harvest_payload(payload)
+        identities = await _login_harvested()
     if task:
         raw_ids = (task.get("task_config") or {}).get("auth_profile_ids") or []
         scopes = task.get("scope_snapshot") or []
@@ -1546,6 +1439,7 @@ async def _agent_cross_identity_retest(
     if not url:
         return None
     ok_names: list[str] = []
+    bodies: list[str] = []
     for name, info in identities.items():
         token = str(info.get("token") or "")
         if not token:
@@ -1556,14 +1450,27 @@ async def _agent_cross_identity_retest(
             continue
         if 200 <= resp.status_code < 300 and len(resp.text) >= 40:
             ok_names.append(name)
+            bodies.append(resp.text)
     if len(ok_names) >= 2:
-        cwe = "CWE-862" if bucket == "bfla" else "CWE-639"
-        return {
-            "status": "verified",
-            "validator": "cross-identity-retest",
-            "cwe": cwe,
-            "reason": f"两个不同身份 {ok_names} 均可访问 {url} 并取回数据，授权失效",
-        }
+        anon_same = False
+        try:
+            anon = await client.get(url)
+            anon_same = (
+                200 <= anon.status_code < 300 and anon.text in set(bodies)
+            )
+        except httpx.HTTPError:
+            anon_same = False
+        if not anon_same:
+            cwe = "CWE-862" if bucket == "bfla" else "CWE-639"
+            return {
+                "status": "verified",
+                "validator": "cross-identity-retest",
+                "cwe": cwe,
+                "reason": (
+                    f"两个不同身份 {ok_names} 均可访问 {url}，"
+                    "且未认证请求拿不到相同业务响应，授权失效"
+                ),
+            }
     return {
         "status": "needs_review",
         "validator": "cross-identity-retest",
@@ -1659,6 +1566,66 @@ async def _agent_write_echo_retest(
     }
 
 
+async def _agent_unauth_retest(
+    client: Any,
+    *,
+    finding: dict[str, Any],
+    matches: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """未授权访问复测：重放无凭据 GET，接口仍返回业务数据才确认。"""
+
+    title = str(finding.get("title") or "")
+    lowered = title.lower()
+    hinted = any(hint in title for hint in _UNAUTH_HINTS) or "unauth" in lowered
+    unauth_matches = [
+        match
+        for match in matches
+        if not match.get("auth")
+        and str(match.get("method") or "").upper() in {"GET", "HEAD"}
+    ]
+    if not hinted and not unauth_matches:
+        return None
+    get_match = next(iter(unauth_matches), None)
+    if get_match is None:
+        return None
+    url = str(get_match.get("url") or "")
+    path = urlsplit(url).path or "/"
+    if path in {"/", "/health", "/login", "/favicon.ico"}:
+        return None
+    try:
+        resp = await client.get(url)
+    except httpx.HTTPError:
+        return {
+            "status": "needs_review",
+            "validator": "unauth-retest",
+            "reason": "未授权复测请求失败",
+        }
+    content_type = str(resp.headers.get("content-type") or "").lower()
+    text = resp.text or ""
+    api_like = (
+        "json" in content_type
+        or text.lstrip().startswith(("{", "["))
+        or path.startswith(("/api", "/users", "/admin", "/rest"))
+    )
+    if (
+        200 <= resp.status_code < 300
+        and len(text) >= 16
+        and api_like
+        and ('"' in text or text.lstrip().startswith(("{", "[")))
+    ):
+        return {
+            "status": "verified",
+            "validator": "unauth-retest",
+            "cwe": "CWE-306",
+            "reason": f"无凭据重放 {path} 仍返回 2xx 业务数据",
+        }
+    return {
+        "status": "needs_review",
+        "validator": "unauth-retest",
+        "reason": "未授权复测未复现业务数据暴露",
+    }
+
+
 async def _agent_reflected_xss_retest(
     client: Any,
     *,
@@ -1720,6 +1687,90 @@ def _write_domain_surface_coverage(
             domains=[str(item["domain"])],
             confidence="low",
         )
+
+
+async def _agent_verify_with_retests(
+    client: Any,
+    *,
+    finding: dict[str, Any],
+    matches: list[dict[str, Any]],
+    identities: dict[str, dict[str, str]],
+    target: str,
+) -> dict[str, Any]:
+    """静态正文证据之后，按同一条复测链继续：双身份、写回显、反射、HTTP 差分、OOB。"""
+
+    verdict = _agent_verify_finding({**finding, "_matches": matches})
+    if verdict.get("status") != "verified" and matches:
+        try:
+            retest = await _agent_retest(
+                client,
+                target=target,
+                finding={**finding, "_matches": matches},
+                identities=identities,
+            )
+        except Exception as exc:  # noqa: BLE001
+            retest = {
+                "status": "needs_review",
+                "validator": "agent-loop-retest",
+                "reason": f"复测异常：{exc}",
+            }
+        if retest is not None:
+            verdict = retest
+    if verdict.get("status") != "verified" and matches:
+        unauth = await _agent_unauth_retest(
+            client,
+            finding={**finding, "_matches": matches},
+            matches=matches,
+        )
+        if unauth is not None:
+            verdict = unauth
+    if (
+        verdict.get("status") != "verified"
+        and matches
+        and len(identities) >= 2
+    ):
+        cross = await _agent_cross_identity_retest(
+            client,
+            finding={**finding, "_matches": matches},
+            matches=matches,
+            identities=identities,
+            target=target,
+        )
+        if cross is not None:
+            verdict = cross
+    if verdict.get("status") != "verified" and matches:
+        echo = await _agent_write_echo_retest(
+            client,
+            finding={**finding, "_matches": matches},
+            matches=matches,
+            identities=identities,
+            target=target,
+        )
+        if echo is not None:
+            verdict = echo
+    if verdict.get("status") != "verified" and matches:
+        reflected = await _agent_reflected_xss_retest(
+            client,
+            finding={**finding, "_matches": matches},
+            matches=matches,
+            target=target,
+        )
+        if reflected is not None:
+            verdict = reflected
+    if verdict.get("status") != "verified" and matches:
+        http_diff = await _verify_http_by_bucket(
+            client,
+            _issue_bucket(str(finding.get("title") or "")),
+            matches,
+        )
+        if http_diff is not None and http_diff.get("status") == "verified":
+            verdict = http_diff
+    if verdict.get("status") != "verified" and matches:
+        if _issue_bucket(str(finding.get("title") or "")) == "ssrf":
+            oob = await _verify_oob_ssrf(client, matches)
+            if oob is not None:
+                verdict = oob
+    return verdict
 
 
 def _agent_build_report(
@@ -2317,9 +2368,11 @@ async def _run_effect_probes(
                 issued_headers=login_page,
             )
             effect["restore"] = restored
+        confirmed_effect = False
         for candidate in candidates:
-            if candidate.endpoint != probe.path:
+            if candidate.endpoint != probe.path or confirmed_effect:
                 continue
+            confirmed_effect = True
             candidate.status = "CONFIRMED"
             candidate.evidence["effect_validation"] = effect
             candidate.evidence["proposed_status"] = "CONFIRMED"
@@ -2970,6 +3023,7 @@ class NativeOrchestrator:
     def __init__(self) -> None:
         self._running: dict[str, asyncio.Task[None]] = {}
         self._worker_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._resuming: set[str] = set()
 
     def start(self, task_id: str) -> None:
         existing = self._running.get(task_id)
@@ -2977,7 +3031,8 @@ class NativeOrchestrator:
             # 任务协程仍在收尾（例如刚转入等待人工输入）。不能重复拉起，
             # 也不能丢弃这次请求：等它结束后再续跑一轮，确保回答不丢。
             def _restart_after_finish(completed: asyncio.Task[None]) -> None:
-                self._running.pop(task_id, None)
+                if self._running.get(task_id) is completed:
+                    self._running.pop(task_id, None)
                 if completed.cancelled():
                     return
                 self.start(task_id)
@@ -2986,7 +3041,12 @@ class NativeOrchestrator:
             return
         running_task = asyncio.create_task(self._run(task_id))
         self._running[task_id] = running_task
-        running_task.add_done_callback(lambda completed: self._running.pop(task_id, None))
+
+        def _clear_if_current(completed: asyncio.Task[None]) -> None:
+            if self._running.get(task_id) is completed:
+                self._running.pop(task_id, None)
+
+        running_task.add_done_callback(_clear_if_current)
 
     async def cancel(self, task_id: str) -> dict[str, Any] | None:
         task = get_task(task_id)
@@ -3621,13 +3681,19 @@ class NativeOrchestrator:
 
         mode = task.get("mode", "web")
         plan = _initial_plan(mode)
+        resume_phase = str(task.get("phase") or "")
+        keep_started = resume_phase in {
+            "approved",
+            "operator-answered",
+            "recovering",
+        } and bool(task.get("started_at"))
         update_task(
             task_id,
             status="RUNNING",
             phase="authorize",
             progress=5,
             plan=plan,
-            started_at=now_iso(),
+            started_at=task.get("started_at") if keep_started else now_iso(),
         )
         add_event(task_id, "agent", "主控 Agent 已接管", "开始复核授权范围并拆解任务。")
 
@@ -4189,7 +4255,7 @@ class NativeOrchestrator:
                             task["scope_snapshot"],
                             max_requests=available_recon_requests,
                         )
-                    except (httpx.HTTPError, OSError, ValueError) as exc:
+                    except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as exc:
                         limitation = f"API Recon 失败：{exc}"
                         coverage["api_recon"] = {
                             "enabled": True,
@@ -4719,6 +4785,8 @@ class NativeOrchestrator:
             planned_path_purposes: dict[str, str] = {}
             planned_requests: list[PlannedProbe] = []
             planning_error = ""
+            # 知识中枢命中的 Nuclei 标签建议（供后续 Nuclei 选模板使用）
+            knowledge_nuclei_tags: list[str] = []
             model_plan: AgentPlan | KnowledgeQueryPlan | None = None
             if provider and model_calls_used < budget["max_model_calls"]:
                 try:
@@ -4760,12 +4828,23 @@ class NativeOrchestrator:
                         },
                     )
                     return
+                if (
+                    isinstance(model_plan, KnowledgeQueryPlan)
+                    and model_calls_used >= budget["max_model_calls"]
+                ):
+                    planning_error = (
+                        "Research 已提出知识查询，但剩余模型调用预算不足，"
+                        "已改用确定性基线继续探测。"
+                    )
+                    coverage["limitations"].append(planning_error)
+                    add_event(
+                        task_id,
+                        "agent",
+                        "知识查询预算不足，已继续确定性规划",
+                        planning_error,
+                    )
+                    model_plan = None
                 if isinstance(model_plan, KnowledgeQueryPlan):
-                    if model_calls_used >= budget["max_model_calls"]:
-                        raise ModelCallError(
-                            "Research 已提出知识查询，但剩余模型调用预算不足，"
-                            "无法基于查询结果生成最终计划。"
-                        )
                     knowledge_results: list[dict[str, Any]] = []
                     for knowledge_query in model_plan.knowledge_queries:
                         query_spec = KnowledgeQuerySpec(
@@ -4800,6 +4879,9 @@ class NativeOrchestrator:
                         )
                         result["reason"] = knowledge_query.reason
                         knowledge_results.append(result)
+                        for tag in result.get("nuclei_tags") or []:
+                            if tag not in knowledge_nuclei_tags:
+                                knowledge_nuclei_tags.append(str(tag))
                         add_event(
                             task_id,
                             "knowledge",
@@ -4819,6 +4901,7 @@ class NativeOrchestrator:
                                     for item in result["items"]
                                 ],
                                 "matched_count": result["matched_count"],
+                                "nuclei_tags": result.get("nuclei_tags") or [],
                                 "live_sources": result.get(
                                     "live_sources"
                                 )
@@ -5264,7 +5347,7 @@ class NativeOrchestrator:
             collaboration_wave: dict[str, Any] | None = None
             initial_worker_results: dict[str, WorkerPathResult] = {}
             executed_probe_cases: list[PlannedProbe] = []
-            if mode == "autonomous" and len(probe_requests) > 1:
+            if mode == "autonomous" and len(probe_requests) >= 1:
                 lanes = _validation_wave_lanes(probe_requests)
                 requests_by_path = {
                     request.display_key: request for request in probe_requests
@@ -5934,28 +6017,44 @@ class NativeOrchestrator:
                             "trigger": triggers,
                             "probe_count": len(already_probed),
                         }
-                        refinement = await provider.refine_followup_subtasks(
-                            prompt=(
-                                f"{_task_requirement(task)}\n"
-                                "你是事件驱动 Planner。请根据 Worker 新结果和覆盖缺口生成有界 Intent；"
-                                "把覆盖缺口映射到 coverage_domains，没有证据支持时返回空计划。"
-                                f"{task_steering_note}{worker_steer_note}"
-                            ),
-                            target=target,
-                            graph_context=replan_context,
-                            rejected_paths=sorted(
-                                {
-                                    *probe_paths,
-                                    *(
-                                        path
-                                        for intent in runtime_intents
-                                        for path in intent["paths"]
-                                    ),
-                                }
-                            ),
-                            remaining_requests=min(4, remaining_requests),
-                            capability_context=capability_context,
-                        )
+                        try:
+                            refinement = await provider.refine_followup_subtasks(
+                                prompt=(
+                                    f"{_task_requirement(task)}\n"
+                                    "你是事件驱动 Planner。请根据 Worker 新结果和覆盖缺口生成有界 Intent；"
+                                    "把覆盖缺口映射到 coverage_domains，没有证据支持时返回空计划。"
+                                    f"{task_steering_note}{worker_steer_note}"
+                                ),
+                                target=target,
+                                graph_context=replan_context,
+                                rejected_paths=sorted(
+                                    {
+                                        *probe_paths,
+                                        *(
+                                            path
+                                            for intent in runtime_intents
+                                            for path in intent["paths"]
+                                        ),
+                                    }
+                                ),
+                                remaining_requests=min(4, remaining_requests),
+                                capability_context=capability_context,
+                            )
+                        except ModelCallError as exc:
+                            limitation = (
+                                f"Planner 后续修正失败，本轮跳过模型重规划：{exc}"
+                            )
+                            coverage["limitations"].append(limitation)
+                            add_event(
+                                task_id,
+                                "agent",
+                                "Planner 后续修正未完成，已继续",
+                                limitation,
+                            )
+                            refinement = AutonomousRefinementPlan(
+                                summary="模型后续修正失败，保留已有覆盖并继续。",
+                                subtasks=[],
+                            )
                         if task_steering_ids:
                             apply_task_steering(task_steering_ids)
                         if pending_worker_controls:
@@ -6468,10 +6567,24 @@ class NativeOrchestrator:
                         for value in recon.summary.get("technologies") or []
                     ],
                 )
+                # 知识命中的标签用于选模板；过滤过宽标签（如 cve/vuln）避免一次跑数千模板
+                _broad_nuclei_tags = {
+                    "cve",
+                    "vuln",
+                    "vulnerabilities",
+                    "vulnerability",
+                    "generic",
+                }
+                knowledge_selected_tags = [
+                    tag
+                    for tag in knowledge_nuclei_tags
+                    if tag and tag not in _broad_nuclei_tags
+                ]
                 nuclei_tags = list(
                     dict.fromkeys(
                         [
                             *hypothesis_tags,
+                            *knowledge_selected_tags,
                             *nuclei_scenario["tags"],
                         ]
                     )
@@ -6491,6 +6604,7 @@ class NativeOrchestrator:
                     {
                         "tool": "nuclei",
                         "tags": nuclei_tags,
+                        "knowledge_tags": knowledge_selected_tags,
                         "hypotheses_by_tag": hypotheses_by_tag,
                         "scenario_policy": nuclei_scenario,
                     },
@@ -6527,7 +6641,20 @@ class NativeOrchestrator:
                     mcp_calls_used=mcp_calls_used,
                 )
                 update_task(task_id, coverage=coverage)
-                _check_runtime_budget(budget, task_started, "Nuclei 扫描")
+                try:
+                    _check_runtime_budget(budget, task_started, "Nuclei 扫描")
+                except TimeoutError as exc:
+                    limitation = (
+                        f"Nuclei 扫描后运行预算已用尽：{exc}；"
+                        "已保留扫描结果并继续后续检查。"
+                    )
+                    coverage["limitations"].append(limitation)
+                    add_event(
+                        task_id,
+                        "tool",
+                        "Nuclei 后预算超时，已继续",
+                        limitation,
+                    )
                 if nuclei_result.status != "COMPLETED":
                     limitation = (
                         f"Nuclei 未完成：{nuclei_result.error}；"
@@ -6629,16 +6756,33 @@ class NativeOrchestrator:
                 update_task(task_id, coverage=coverage)
                 _check_runtime_budget(budget, task_started, "Nmap 端口扫描")
                 if nmap_result.status != "COMPLETED":
-                    raise RuntimeError(f"Nmap 执行失败：{nmap_result.error}")
-                nmap_findings = self._persist_tool_findings(
-                    task,
-                    nmap_result,
-                    asset=target,
-                    producer=get_agent_role("recon").name,
-                )
-                persisted_findings = list(
-                    {finding["id"]: finding for finding in [*persisted_findings, *nmap_findings]}.values()
-                )
+                    limitation = (
+                        f"Nmap 未完成：{nmap_result.error}；"
+                        "已保留执行现场并继续原生 Web 检查。"
+                    )
+                    coverage["limitations"].append(limitation)
+                    update_task(task_id, coverage=coverage)
+                    add_event(
+                        task_id,
+                        "tool",
+                        "Nmap 扫描未完成，已继续原生检查",
+                        limitation,
+                        {
+                            "tool": "nmap",
+                            "status": nmap_result.status,
+                            "error": nmap_result.error,
+                        },
+                    )
+                else:
+                    nmap_findings = self._persist_tool_findings(
+                        task,
+                        nmap_result,
+                        asset=target,
+                        producer=get_agent_role("recon").name,
+                    )
+                    persisted_findings = list(
+                        {finding["id"]: finding for finding in [*persisted_findings, *nmap_findings]}.values()
+                    )
             else:
                 limitation = "Nmap 未安装，未执行 Top 50 TCP 端口与轻量服务识别。"
                 coverage["limitations"].append(limitation)
@@ -6813,18 +6957,31 @@ class NativeOrchestrator:
             )
             if provider and model_calls_used < budget["max_model_calls"]:
                 summary_steering_ids, summary_steering_note = _pending_steering(task_id)
-                summary_result = await provider.write_summary(
-                    prompt=f"{_task_requirement(task)}{summary_steering_note}",
-                    target=target,
-                    findings=persisted_findings,
-                    mcp_context=mcp_context,
-                    capability_context=report_capability_context,
-                )
+                try:
+                    summary_result = await provider.write_summary(
+                        prompt=f"{_task_requirement(task)}{summary_steering_note}",
+                        target=target,
+                        findings=persisted_findings,
+                        mcp_context=mcp_context,
+                        capability_context=report_capability_context,
+                    )
+                except ModelCallError as exc:
+                    limitation = f"模型摘要失败，已改用本地确定性摘要：{exc}"
+                    coverage["limitations"].append(limitation)
+                    add_event(task_id, "agent", "摘要降级", limitation)
+                    summary_result = None
                 if summary_steering_ids:
                     apply_task_steering(summary_steering_ids)
-                result_summary = summary_result.executive_summary
-                priorities = summary_result.priorities
-                model_calls_used += 1
+                if summary_result is not None:
+                    result_summary = summary_result.executive_summary
+                    priorities = summary_result.priorities
+                    model_calls_used += 1
+                else:
+                    result_summary = _deterministic_summary(persisted_findings, "web")
+                    priorities = [
+                        "先处理可直接读取敏感信息的高危发现",
+                        "人工复核配置类候选并按业务影响排序",
+                    ]
             else:
                 result_summary = _deterministic_summary(persisted_findings, "web")
                 if mcp_calls_used:
@@ -7354,53 +7511,62 @@ class NativeOrchestrator:
             and model_calls_used < budget["max_model_calls"]
         ):
             triage_steering_ids, triage_steering_note = _pending_steering(task_id)
-            triage = await provider.triage_source_findings(
-                prompt=f"{_task_requirement(task)}{triage_steering_note}",
-                findings=persisted_findings,
-                mcp_context=mcp_context,
-                capability_context=source_capability_context,
-            )
+            try:
+                triage = await provider.triage_source_findings(
+                    prompt=f"{_task_requirement(task)}{triage_steering_note}",
+                    findings=persisted_findings,
+                    mcp_context=mcp_context,
+                    capability_context=source_capability_context,
+                )
+            except ModelCallError as exc:
+                limitation = f"源码候选复核失败，候选保持待复核：{exc}"
+                coverage["limitations"].append(limitation)
+                add_event(task_id, "agent", "源码复核降级", limitation)
+                triage = None
             if triage_steering_ids:
                 apply_task_steering(triage_steering_ids)
-            _check_runtime_budget(budget, task_started, "AI 源码上下文复核")
-            model_calls_used += 1
-            updated_by_id: dict[str, dict[str, Any]] = {}
-            for review in triage.reviews:
-                updated = merge_finding_evidence(
-                    review.finding_id,
-                    {
-                        "shannon_review": {
-                            "stage": "source_investigation",
-                            "disposition": review.disposition,
-                            "confidence": review.confidence,
-                            "attack_path": review.attack_path,
-                            "verification_steps": review.verification_steps,
-                            "reason": review.reason,
-                            "model": model_used,
+            if triage is None:
+                coverage["ai_triage"] = {"used": False, "reviews": 0}
+            else:
+                _check_runtime_budget(budget, task_started, "AI 源码上下文复核")
+                model_calls_used += 1
+                updated_by_id: dict[str, dict[str, Any]] = {}
+                for review in triage.reviews:
+                    updated = merge_finding_evidence(
+                        review.finding_id,
+                        {
+                            "shannon_review": {
+                                "stage": "source_investigation",
+                                "disposition": review.disposition,
+                                "confidence": review.confidence,
+                                "attack_path": review.attack_path,
+                                "verification_steps": review.verification_steps,
+                                "reason": review.reason,
+                                "model": model_used,
+                            },
+                            "ai_triage": {
+                                "disposition": review.disposition,
+                                "reason": review.reason,
+                                "model": model_used,
+                            }
                         },
-                        "ai_triage": {
-                            "disposition": review.disposition,
-                            "reason": review.reason,
-                            "model": model_used,
-                        }
-                    },
+                    )
+                    if updated:
+                        updated_by_id[review.finding_id] = updated
+                persisted_findings = [
+                    updated_by_id.get(finding["id"], finding) for finding in persisted_findings
+                ]
+                coverage["ai_triage"] = {"used": True, "reviews": len(triage.reviews)}
+                add_event(
+                    task_id,
+                    "agent",
+                    "Shannon 风格源码调查完成",
+                    (
+                        f"已为 {len(triage.reviews)} 条候选补充攻击路径、置信度和复核步骤；"
+                        "模型没有修改漏洞确认状态。"
+                    ),
+                    {"tool": "model-triage", "reviews": len(triage.reviews)},
                 )
-                if updated:
-                    updated_by_id[review.finding_id] = updated
-            persisted_findings = [
-                updated_by_id.get(finding["id"], finding) for finding in persisted_findings
-            ]
-            coverage["ai_triage"] = {"used": True, "reviews": len(triage.reviews)}
-            add_event(
-                task_id,
-                "agent",
-                "Shannon 风格源码调查完成",
-                (
-                    f"已为 {len(triage.reviews)} 条候选补充攻击路径、置信度和复核步骤；"
-                    "模型没有修改漏洞确认状态。"
-                ),
-                {"tool": "model-triage", "reviews": len(triage.reviews)},
-            )
         else:
             coverage["ai_triage"] = {"used": False, "reviews": 0}
             if provider and persisted_findings:
@@ -7566,18 +7732,31 @@ class NativeOrchestrator:
         )
         if provider and model_calls_used < budget["max_model_calls"]:
             summary_steering_ids, summary_steering_note = _pending_steering(task_id)
-            summary_result = await provider.write_summary(
-                prompt=f"{_task_requirement(task)}{summary_steering_note}",
-                target=task["target"],
-                findings=persisted_findings,
-                mcp_context=mcp_context,
-                capability_context=source_report_capability_context,
-            )
+            try:
+                summary_result = await provider.write_summary(
+                    prompt=f"{_task_requirement(task)}{summary_steering_note}",
+                    target=task["target"],
+                    findings=persisted_findings,
+                    mcp_context=mcp_context,
+                    capability_context=source_report_capability_context,
+                )
+            except ModelCallError as exc:
+                limitation = f"模型摘要失败，已改用本地确定性摘要：{exc}"
+                coverage["limitations"].append(limitation)
+                add_event(task_id, "agent", "摘要降级", limitation)
+                summary_result = None
             if summary_steering_ids:
                 apply_task_steering(summary_steering_ids)
-            result_summary = summary_result.executive_summary
-            priorities = summary_result.priorities
-            model_calls_used += 1
+            if summary_result is not None:
+                result_summary = summary_result.executive_summary
+                priorities = summary_result.priorities
+                model_calls_used += 1
+            else:
+                result_summary = _deterministic_summary(persisted_findings, "source")
+                priorities = [
+                    "先处理有直接文件证据的凭证与私钥材料",
+                    "沿数据流复核危险执行和动态 SQL 候选",
+                ]
         else:
             result_summary = _deterministic_summary(persisted_findings, "source")
             if provider:
@@ -7704,7 +7883,7 @@ class NativeOrchestrator:
                             "body_fields": list(op.get("body_fields") or []),
                         }
                     )
-            except (httpx.HTTPError, OSError, ValueError) as exc:
+            except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as exc:
                 add_event(
                     task_id,
                     "tool",
@@ -7826,7 +8005,7 @@ class NativeOrchestrator:
                         content_type=resp.headers.get("content-type", ""),
                         request_headers={"authorization": "Bearer <redacted>"} if token else {},
                     )
-                    traffic_index[path] = {
+                    traffic_index[_traffic_index_key(method, path)] = {
                         "exchange_id": exchange["id"],
                         "method": method,
                         "url": url,
@@ -7866,7 +8045,7 @@ class NativeOrchestrator:
                         break
                     try:
                         result = await _exec_tool(client, tool, action.get("args") or {})
-                    except (httpx.HTTPError, OSError, ValueError) as exc:
+                    except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as exc:
                         result = {"error": str(exc)}
                     add_event(
                         task_id,
@@ -7898,12 +8077,10 @@ class NativeOrchestrator:
                 if not isinstance(item, dict):
                     continue
                 endpoint = str(item.get("endpoint") or "")
-                path_key = endpoint
-                for known_path, exch in traffic_index.items():
-                    if known_path and known_path in endpoint:
-                        path_key = known_path
-                        break
-                exch = traffic_index.get(path_key) or {}
+                matches_for_persist = _findings_matching_exchanges(
+                    {"endpoint": endpoint}, traffic_index
+                )
+                exch = matches_for_persist[-1] if matches_for_persist else {}
                 has_evidence = bool(exch.get("exchange_id"))
                 evidence = {
                     "evidence_kind": "web",
@@ -7959,25 +8136,13 @@ class NativeOrchestrator:
                     matches = _findings_matching_exchanges(
                         saved, traffic_index
                     )
-                    verdict = _agent_verify_finding(
-                        {**saved, "_matches": matches}
+                    verdict = await _agent_verify_with_retests(
+                        verify_client,
+                        finding=saved,
+                        matches=matches,
+                        identities=identities,
+                        target=target,
                     )
-                    if verdict.get("status") != "verified" and matches:
-                        try:
-                            retest = await _agent_retest(
-                                verify_client,
-                                target=target,
-                                finding={**saved, "_matches": matches},
-                                identities=identities,
-                            )
-                        except Exception as exc:  # noqa: BLE001
-                            retest = {
-                                "status": "needs_review",
-                                "validator": "agent-loop-retest",
-                                "reason": f"复测异常：{exc}",
-                            }
-                        if retest is not None:
-                            verdict = retest
                     merge_finding_evidence(
                         saved["id"], {"independent_verification": verdict}
                     )
@@ -8010,6 +8175,8 @@ class NativeOrchestrator:
             )
             covered_domains: set[str] = set()
             for finding in final_findings:
+                if str(finding.get("status") or "").upper() != "CONFIRMED":
+                    continue
                 covered_domains.update(_finding_domains(finding))
             for domain in sorted(covered_domains):
                 add_coverage_entry(
@@ -8055,7 +8222,7 @@ class NativeOrchestrator:
                 finished_at=now_iso(),
                 result_summary=summary,
                 coverage={
-                    "mode": "web",
+                    "mode": "agent_loop",
                     "engine": "agent_loop",
                     "endpoints": len(endpoints),
                     "model_calls": model_calls,
@@ -8112,7 +8279,7 @@ class NativeOrchestrator:
                     }
                     for op in recon_result.get("operations") or []
                 ]
-            except (httpx.HTTPError, OSError, ValueError) as exc:
+            except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as exc:
                 add_event(task_id, "tool", "API Recon 失败", str(exc))
             update_task(task_id, phase="research", progress=35)
             workspace = str(config.data_dir / "workspaces" / task_id)
@@ -8553,7 +8720,7 @@ class NativeOrchestrator:
                         resp_headers = json.loads(raw_resp or "{}")
                     except (ValueError, TypeError):
                         resp_headers = {}
-                traffic_index[path] = {
+                traffic_index[_traffic_index_key(str(row.get("method") or "GET"), path)] = {
                     "exchange_id": row["id"],
                     "method": row["method"],
                     "url": row["url"],
@@ -8577,74 +8744,13 @@ class NativeOrchestrator:
                     matches = _findings_matching_exchanges(
                         finding, traffic_index
                     )
-                    verdict = _agent_verify_finding(
-                        {**finding, "_matches": matches}
+                    verdict = await _agent_verify_with_retests(
+                        verify_client,
+                        finding=finding,
+                        matches=matches,
+                        identities=identities,
+                        target=target,
                     )
-                    if verdict.get("status") != "verified" and matches:
-                        try:
-                            retest = await _agent_retest(
-                                verify_client,
-                                target=target,
-                                finding={**finding, "_matches": matches},
-                                identities=identities,
-                            )
-                        except Exception as exc:  # noqa: BLE001
-                            retest = {
-                                "status": "needs_review",
-                                "validator": "agent-loop-retest",
-                                "reason": f"复测异常：{exc}",
-                            }
-                        if retest is not None:
-                            verdict = retest
-                    if (
-                        verdict.get("status") != "verified"
-                        and matches
-                        and len(identities) >= 2
-                    ):
-                        cross = await _agent_cross_identity_retest(
-                            verify_client,
-                            finding={**finding, "_matches": matches},
-                            matches=matches,
-                            identities=identities,
-                            target=target,
-                        )
-                        if cross is not None:
-                            verdict = cross
-                    if verdict.get("status") != "verified" and matches:
-                        echo = await _agent_write_echo_retest(
-                            verify_client,
-                            finding={**finding, "_matches": matches},
-                            matches=matches,
-                            identities=identities,
-                            target=target,
-                        )
-                        if echo is not None:
-                            verdict = echo
-                    if verdict.get("status") != "verified" and matches:
-                        reflected = await _agent_reflected_xss_retest(
-                            verify_client,
-                            finding={**finding, "_matches": matches},
-                            matches=matches,
-                            target=target,
-                        )
-                        if reflected is not None:
-                            verdict = reflected
-                    if verdict.get("status") != "verified" and matches:
-                        http_diff = await _verify_http_by_bucket(
-                            verify_client,
-                            _issue_bucket(str(finding.get("title") or "")),
-                            matches,
-                        )
-                        if (
-                            http_diff is not None
-                            and http_diff.get("status") == "verified"
-                        ):
-                            verdict = http_diff
-                    if verdict.get("status") != "verified" and matches:
-                        if _issue_bucket(str(finding.get("title") or "")) == "ssrf":
-                            oob = await _verify_oob_ssrf(verify_client, matches)
-                            if oob is not None:
-                                verdict = oob
                     merge_finding_evidence(
                         finding["id"],
                         {"independent_verification": verdict},
@@ -8669,8 +8775,11 @@ class NativeOrchestrator:
                                 },
                             )
                     needs_review += 1
+            findings = list_findings(task_id=task_id, limit=200)
             covered_domains: set[str] = set()
             for finding in findings:
+                if str(finding.get("status") or "").upper() != "CONFIRMED":
+                    continue
                 covered_domains.update(_finding_domains(finding))
             for domain in sorted(covered_domains):
                 add_coverage_entry(
@@ -8718,7 +8827,7 @@ class NativeOrchestrator:
                 finished_at=now_iso(),
                 result_summary=summary,
                 coverage={
-                    "mode": "web",
+                    "mode": "codex",
                     "engine": "codex",
                     "endpoints": len(endpoints),
                     "requests": len(traffic_index),
@@ -8775,7 +8884,7 @@ class NativeOrchestrator:
                     resp_headers = json.loads(raw_resp or "{}")
                 except (ValueError, TypeError):
                     resp_headers = {}
-            traffic_index[path] = {
+            traffic_index[_traffic_index_key(str(row.get("method") or "GET"), path)] = {
                 "exchange_id": row["id"],
                 "method": row["method"],
                 "url": row["url"],
@@ -8797,74 +8906,13 @@ class NativeOrchestrator:
                 if str(finding.get("status") or "").upper() == "CONFIRMED":
                     continue
                 matches = _findings_matching_exchanges(finding, traffic_index)
-                verdict = _agent_verify_finding(
-                    {**finding, "_matches": matches}
+                verdict = await _agent_verify_with_retests(
+                    verify_client,
+                    finding=finding,
+                    matches=matches,
+                    identities=identities,
+                    target=target,
                 )
-                if verdict.get("status") != "verified" and matches:
-                    try:
-                        retest = await _agent_retest(
-                            verify_client,
-                            target=target,
-                            finding={**finding, "_matches": matches},
-                            identities=identities,
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        retest = {
-                            "status": "needs_review",
-                            "validator": "agent-loop-retest",
-                            "reason": f"复测异常：{exc}",
-                        }
-                    if retest is not None:
-                        verdict = retest
-                if (
-                    verdict.get("status") != "verified"
-                    and matches
-                    and len(identities) >= 2
-                ):
-                    cross = await _agent_cross_identity_retest(
-                        verify_client,
-                        finding={**finding, "_matches": matches},
-                        matches=matches,
-                        identities=identities,
-                        target=target,
-                    )
-                    if cross is not None:
-                        verdict = cross
-                if verdict.get("status") != "verified" and matches:
-                    echo = await _agent_write_echo_retest(
-                        verify_client,
-                        finding={**finding, "_matches": matches},
-                        matches=matches,
-                        identities=identities,
-                        target=target,
-                    )
-                    if echo is not None:
-                        verdict = echo
-                if verdict.get("status") != "verified" and matches:
-                    reflected = await _agent_reflected_xss_retest(
-                        verify_client,
-                        finding={**finding, "_matches": matches},
-                        matches=matches,
-                        target=target,
-                    )
-                    if reflected is not None:
-                        verdict = reflected
-                if verdict.get("status") != "verified" and matches:
-                    http_diff = await _verify_http_by_bucket(
-                        verify_client,
-                        _issue_bucket(str(finding.get("title") or "")),
-                        matches,
-                    )
-                    if (
-                        http_diff is not None
-                        and http_diff.get("status") == "verified"
-                    ):
-                        verdict = http_diff
-                if verdict.get("status") != "verified" and matches:
-                    if _issue_bucket(str(finding.get("title") or "")) == "ssrf":
-                        oob = await _verify_oob_ssrf(verify_client, matches)
-                        if oob is not None:
-                            verdict = oob
                 merge_finding_evidence(
                     finding["id"], {"independent_verification": verdict}
                 )
@@ -8991,6 +9039,24 @@ class NativeOrchestrator:
 
     async def resume_codex(self, task_id: str, message: str) -> None:
         """操作员消息 → 续跑 Codex 会话（exec resume），并复用证据校验。"""
+        if task_id in self._resuming:
+            return
+        running = self._running.get(task_id)
+        if running is not None and not running.done():
+            add_event(
+                task_id,
+                "agent",
+                "续聊延后",
+                "任务主循环仍在运行，本次消息未启动并行续聊。",
+            )
+            return
+        self._resuming.add(task_id)
+        try:
+            await self._resume_codex_locked(task_id, message)
+        finally:
+            self._resuming.discard(task_id)
+
+    async def _resume_codex_locked(self, task_id: str, message: str) -> None:
         task = get_task(task_id)
         if not task:
             return
@@ -9068,6 +9134,7 @@ class NativeOrchestrator:
 
         reply = ""
         timed_out = False
+        resume_thread = thread_id
         try:
             prompt_text = (
                 message
@@ -9149,14 +9216,17 @@ class NativeOrchestrator:
         except (ValueError, RuntimeError, httpx.HTTPError, OSError) as exc:
             add_event(task_id, "error", "Codex 续聊失败", str(exc))
         finally:
+            latest = get_task(task_id) or {}
+            latest_coverage = dict(latest.get("coverage") or coverage)
+            if resume_thread:
+                latest_coverage["codex_thread_id"] = resume_thread
             restored: dict[str, Any] = {
                 "status": previous_status,
                 "phase": "resume-done",
                 "progress": 100,
                 "finished_at": now_iso(),
+                "coverage": latest_coverage,
             }
-            if reply:
-                restored["result_summary"] = f"【对操作员消息的回复】\n{reply[:3800]}"
             update_task(task_id, **restored)
 
     async def _run_external(

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   CheckCircle2,
   Clock3,
@@ -48,19 +48,31 @@ export function TasksPage({
 
   const counts = overview.task_status_counts;
   const hasMore = pagedTasks.length < total;
+  const orgRef = useRef(organizationId);
 
   useEffect(() => {
+    const orgChanged = orgRef.current !== organizationId;
+    orgRef.current = organizationId;
     let cancelled = false;
-    setStatus("ALL");
-    setQueryDraft("");
-    setApplied({ status: "ALL", query: "" });
+    if (orgChanged) {
+      setStatus("ALL");
+      setQueryDraft("");
+      setApplied({ status: "ALL", query: "" });
+    }
     setPagedTasks(organizationId ? tasks : []);
     setTotal(organizationId ? overview.tasks_total : 0);
     setError("");
     if (!organizationId) return;
     setLoading(true);
+    const filters = orgChanged ? { status: "ALL", query: "" } : applied;
     void endpoints
-      .tasksPage({ organization_id: organizationId, limit: 30, offset: 0 })
+      .tasksPage({
+        organization_id: organizationId,
+        limit: 30,
+        offset: 0,
+        status: filters.status === "ALL" ? undefined : filters.status,
+        query: filters.query || undefined,
+      })
       .then((page) => {
         if (cancelled) return;
         setPagedTasks(page.items);
@@ -76,7 +88,7 @@ export function TasksPage({
     return () => {
       cancelled = true;
     };
-  }, [organizationId]);
+  }, [organizationId, overview.tasks_total]);
 
   async function filterTasks(event: React.FormEvent) {
     event.preventDefault();

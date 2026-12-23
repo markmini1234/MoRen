@@ -1251,9 +1251,11 @@ export function ConversationRun({
             <Sparkles size={14} />
             问主 Agent（只读问答，不影响任务）
             <em>
-              {qaMessages.some((item) => item.role === "assistant")
-                ? `${qaMessages.filter((item) => item.role === "assistant").length} 条回答`
-                : "点开提问"}
+              {qaOpen
+                ? "收起"
+                : qaMessages.some((item) => item.role === "assistant")
+                  ? `${qaMessages.filter((item) => item.role === "assistant").length} 条回答`
+                  : "点开提问"}
             </em>
           </button>
           {qaOpen && (

@@ -43,23 +43,26 @@ async def _fetch_identity(
         "Accept": "*/*",
         **headers,
     }
-    async with client.stream("GET", url, headers=request_headers) as response:
-        body = bytearray()
-        async for chunk in response.aiter_bytes():
-            remaining = MAX_ACCESS_RESPONSE_BYTES - len(body)
-            if remaining <= 0:
-                break
-            body.extend(chunk[:remaining])
-            if len(chunk) >= remaining:
-                break
-        digest = hashlib.sha256(bytes(body)).hexdigest()
-        return AccessResponse(
-            role=role,
-            status=response.status_code,
-            content_type=response.headers.get("content-type", "").split(";", 1)[0],
-            content_length=len(body),
-            body_sha256=digest,
-        )
+    try:
+        async with client.stream("GET", url, headers=request_headers) as response:
+            body = bytearray()
+            async for chunk in response.aiter_bytes():
+                remaining = MAX_ACCESS_RESPONSE_BYTES - len(body)
+                if remaining <= 0:
+                    break
+                body.extend(chunk[:remaining])
+                if len(chunk) >= remaining:
+                    break
+            digest = hashlib.sha256(bytes(body)).hexdigest()
+            return AccessResponse(
+                role=role,
+                status=response.status_code,
+                content_type=response.headers.get("content-type", "").split(";", 1)[0],
+                content_length=len(body),
+                body_sha256=digest,
+            )
+    except httpx.InvalidURL as exc:
+        raise ValueError(f"请求 URL 无效：{url}") from exc
 
 
 async def compare_identity_access(
