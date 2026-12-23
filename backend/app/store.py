@@ -556,6 +556,25 @@ def upsert_finding(
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(task_id, fingerprint) DO UPDATE SET
               updated_at = excluded.updated_at,
+              status = CASE
+                WHEN excluded.status = 'CONFIRMED' THEN 'CONFIRMED'
+                WHEN findings.status = 'CONFIRMED' THEN findings.status
+                WHEN excluded.status IN ('FALSE_POSITIVE', 'FIXED')
+                  THEN excluded.status
+                ELSE findings.status
+              END,
+              severity = CASE
+                WHEN (
+                  CASE excluded.severity
+                    WHEN 'CRITICAL' THEN 5 WHEN 'HIGH' THEN 4 WHEN 'MEDIUM' THEN 3
+                    WHEN 'LOW' THEN 2 WHEN 'INFO' THEN 1 ELSE 0 END
+                ) > (
+                  CASE findings.severity
+                    WHEN 'CRITICAL' THEN 5 WHEN 'HIGH' THEN 4 WHEN 'MEDIUM' THEN 3
+                    WHEN 'LOW' THEN 2 WHEN 'INFO' THEN 1 ELSE 0 END
+                ) THEN excluded.severity
+                ELSE findings.severity
+              END,
               evidence = CASE
                 WHEN findings.status = 'CONFIRMED' AND excluded.status != 'CONFIRMED'
                   THEN findings.evidence

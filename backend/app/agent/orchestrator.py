@@ -34,6 +34,7 @@ from ..coverage_matrix import (
 )
 from ..domain_assessment import assess_domain_surface
 from ..finding_dedupe import (
+    canonical_finding_fingerprint as _canonical_finding_fingerprint,
     finding_signature as _finding_signature,
     issue_bucket as _issue_bucket,
     titles_similar as _titles_similar,
@@ -7912,10 +7913,9 @@ class NativeOrchestrator:
                     "traffic_exchange_id": exch.get("exchange_id", ""),
                     "engine": "agent_loop",
                 }
-                al_signature = _finding_signature(str(item.get("title") or ""), endpoint)
-                fingerprint = hashlib.sha256(
-                    f"agent-loop|{target}|{al_signature[0]}|{al_signature[1]}".encode()
-                ).hexdigest()[:16]
+                fingerprint = _canonical_finding_fingerprint(
+                    target, str(item.get("title") or ""), endpoint
+                )
                 saved = upsert_finding(
                     task_id=task_id,
                     project_id=task["project_id"],
@@ -8249,9 +8249,9 @@ class NativeOrchestrator:
                         continue
                     accepted_titles.append(title_text)
                     accepted_sigs.add(signature)
-                    fingerprint = hashlib.sha256(
-                        f"codex|{target}|{signature[0]}|{signature[1]}".encode()
-                    ).hexdigest()[:16]
+                    fingerprint = _canonical_finding_fingerprint(
+                        target, title_text, endpoint
+                    )
                     upsert_finding(
                         task_id=task_id,
                         project_id=task["project_id"],

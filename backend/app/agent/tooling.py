@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 
 from .. import config as config_module
 from ..scope import target_is_authorized, validate_safe_path
+from ..finding_dedupe import canonical_finding_fingerprint
 from ..tool_guard import enforce_tool_guard
 from .rule_policy import (
     SEMGREP_PACKS,
@@ -874,7 +875,9 @@ def _nuclei_finding(asset: str, record: dict[str, Any]) -> ToolFinding:
         impact=str(info.get("description") or "目标响应命中了平台内置的暴露检测模板。")[:500],
         remediation=remediation,
         source="Nuclei",
-        fingerprint=_hash_fingerprint(category, asset, endpoint),
+        fingerprint=canonical_finding_fingerprint(
+            asset, fallback_title, endpoint
+        ),
     )
 
 

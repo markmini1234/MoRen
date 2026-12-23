@@ -20,6 +20,13 @@ def safe_code_fence(content: str) -> str:
 
 
 _SEVERITY_ORDER = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]
+_SEVERITY_LABELS = {
+    "CRITICAL": "严重",
+    "HIGH": "高危",
+    "MEDIUM": "中危",
+    "LOW": "低危",
+    "INFO": "信息",
+}
 
 
 def render_markdown_report(
@@ -31,7 +38,9 @@ def render_markdown_report(
     gated = reconcile_findings(findings)
     confirmed = gated["confirmed"]
     unconfirmed = gated["unconfirmed"]
-    severity_counts = Counter(finding["severity"] for finding in confirmed)
+    all_findings = [*confirmed, *unconfirmed]
+    severity_counts = Counter(finding["severity"] for finding in all_findings)
+    executions = tool_executions or []
     scope_text = "、".join(f"`{scope}`" for scope in task["scope_snapshot"]) or "未记录"
     scope_paragraph = (
         f"本次测试目标为 `{task['target']}`（任务模式：{task.get('mode', 'web')}），"
@@ -39,22 +48,33 @@ def render_markdown_report(
         f"（授权依据：{organization['authorization_ref']}）；"
         f"执行区间：{task['created_at']} 至 {task['finished_at'] or '未完成'}。"
     )
-    if confirmed:
-        sev_desc = "、".join(
-            f"{sev} {severity_counts[sev]} 项"
-            for sev in _SEVERITY_ORDER
-            if severity_counts.get(sev)
+    severity_text = "、".join(
+        f"{_SEVERITY_LABELS[severity]} {severity_counts.get(severity, 0)} 个"
+        for severity in _SEVERITY_ORDER
+    )
+    if executions:
+        tool_names = {str(item.get("tool_name") or "") for item in executions}
+        completed = sum(
+            1
+            for item in executions
+            if str(item.get("status") or "").upper() == "COMPLETED"
         )
-        result_paragraph = (
-            f"本轮共产生 {len(confirmed) + len(unconfirmed)} 项结构化发现，"
-            f"其中 {len(confirmed)} 项通过 PoC 门禁已确认（{sev_desc}），"
-            f"{len(unconfirmed)} 项待复核，去重合并 {gated['duplicates_merged']} 条。"
+        failed = sum(
+            1
+            for item in executions
+            if str(item.get("status") or "").upper() == "FAILED"
+        )
+        tool_text = (
+            f"本轮共使用 {len(tool_names)} 种工具/方法，执行 {len(executions)} 次，"
+            f"成功 {completed} 次、失败 {failed} 次。"
         )
     else:
-        result_paragraph = (
-            f"本轮共产生 {len(unconfirmed)} 项结构化发现，均未通过 PoC 门禁确认为漏洞，"
-            f"已全部列入待复核；去重合并 {gated['duplicates_merged']} 条。"
-        )
+        tool_text = "本轮未记录工具/方法执行统计。"
+    result_paragraph = (
+        f"本轮共发现 {len(all_findings)} 个漏洞：{severity_text}；"
+        f"其中经 PoC 门禁确认 {len(confirmed)} 个，待复核 {len(unconfirmed)} 个，"
+        f"去重合并 {gated['duplicates_merged']} 条。{tool_text}"
+    )
     lines = [
         "# AI 渗透测试报告",
         "",
@@ -86,35 +106,8 @@ def render_markdown_report(
         )
     lines.extend(
         [
-            "## 工具执行与覆盖边界",
+            "## 漏洞详情（已确认，计入报告）",
             "",
-        ]
-    )
-    executions = tool_executions or []
-    if executions:
-        for execution in executions:
-            lines.append(
-                f"- {execution['tool_name']}：{execution['status']}，"
-                f"{execution['finding_count']} 条发现，{execution['duration_ms']} ms"
-                + (f"，错误：{execution['error']}" if execution.get("error") else "")
-            )
-    else:
-        lines.append("- 未记录外部工具执行，结果来自原生证据探针。")
-    limitations = (task.get("coverage") or {}).get("limitations", [])
-    if limitations:
-        lines.extend(f"- 覆盖限制：{item}" for item in limitations)
-    lines.extend(
-        [
-            "",
-            "## 发现统计",
-        "",
-        f"- 已确认（经 PoC 门禁计入）：{len(confirmed)}",
-        f"- 待复核（未形成可复现 PoC，未计入确认）：{len(unconfirmed)}",
-        f"- 真去重合并：{gated['duplicates_merged']} 条",
-        f"- 已确认项严重级别：{dict(severity_counts)}",
-        "",
-        "## 漏洞详情（已确认，计入报告）",
-        "",
         ]
     )
     if not confirmed:
@@ -163,6 +156,25 @@ def render_markdown_report(
         lines.append(
             f"- {finding['title']}（{finding['severity']}，{finding['endpoint']}，状态 {finding['status']}）"
         )
+    lines.extend(
+        [
+            "",
+            "## 工具执行与覆盖边界",
+            "",
+        ]
+    )
+    if executions:
+        for execution in executions:
+            lines.append(
+                f"- {execution['tool_name']}：{execution['status']}，"
+                f"{execution['finding_count']} 条发现，{execution['duration_ms']} ms"
+                + (f"，错误：{execution['error']}" if execution.get("error") else "")
+            )
+    else:
+        lines.append("- 未记录外部工具执行，结果来自原生证据探针。")
+    limitations = (task.get("coverage") or {}).get("limitations", [])
+    if limitations:
+        lines.extend(f"- 覆盖限制：{item}" for item in limitations)
     lines.extend(
         [
             "",

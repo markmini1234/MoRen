@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 
 from ..scope import target_is_authorized, validate_safe_path
+from ..finding_dedupe import canonical_finding_fingerprint
 from .tooling import ToolFinding, ToolRunResult
 
 
@@ -99,9 +100,6 @@ async def compare_identity_access(
     findings: list[ToolFinding] = []
     suspicious = expect_low_denied and 200 <= low.status < 300
     if suspicious:
-        finding_key = (
-            f"broken-access-control|{target}|{path}|{high.role}|{low.role}"
-        )
         findings.append(
             ToolFinding(
                 rule_id="identity-access-parity",
@@ -140,7 +138,9 @@ async def compare_identity_access(
                 impact="若该路径的业务策略确实禁止低权限身份访问，攻击者可直接获得越权数据或操作入口。",
                 remediation="在服务端统一执行对象级与功能级授权校验，并为高低权限身份补充回归测试。",
                 source="L2 Access Compare",
-                fingerprint=hashlib.sha256(finding_key.encode()).hexdigest()[:24],
+                fingerprint=canonical_finding_fingerprint(
+                    target, "低权限身份可能访问受保护路径", path
+                ),
             )
         )
     duration_ms = int((time.monotonic() - started) * 1000)

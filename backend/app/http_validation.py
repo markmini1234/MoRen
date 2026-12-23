@@ -13,6 +13,7 @@ from .agent.request_spec import (
     PlannedProbe,
 )
 from .agent.scanner import FindingCandidate
+from .finding_dedupe import canonical_finding_fingerprint
 from .traffic_store import (
     get_traffic_exchange,
     read_traffic_exchange_body,
@@ -708,10 +709,7 @@ def evaluate_probe_case(
                 },
                 impact=impact,
                 remediation=remediation,
-                fingerprint=hashlib.sha256(
-                    f"http-validation|{kind}|{target}|{test.path}|"
-                    f"{materialized.marker}|object-write".encode()
-                ).hexdigest()[:16],
+                fingerprint=canonical_finding_fingerprint(target, title, test.path),
             )
             return [candidate], {
                 "comparator_version": COMPARATOR_VERSION,
@@ -1030,9 +1028,7 @@ def evaluate_probe_case(
         evidence=evidence,
         impact=impact,
         remediation=remediation,
-        fingerprint=hashlib.sha256(
-            f"http-validation|{kind}|{target}|{test.path}|{materialized.marker}".encode()
-        ).hexdigest()[:24],
+        fingerprint=canonical_finding_fingerprint(target, title, test.path),
     )
     return [candidate], {
         "comparator_version": COMPARATOR_VERSION,

@@ -24,8 +24,7 @@ from ..scope import target_is_authorized
 from ..store import get_settings, get_task, list_findings, upsert_finding
 from ..tool_guard import evaluate_tool_guard
 from ..traffic_store import list_traffic_page, record_traffic_exchange
-from ..finding_dedupe import finding_signature
-import hashlib
+from ..finding_dedupe import canonical_finding_fingerprint
 import os
 
 
@@ -398,12 +397,9 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "engine": "codex",
         }
         severity = str(args.get("severity", "medium")).upper()
-        signature_path, signature_bucket = finding_signature(
-            str(args.get("title", "")), endpoint
+        fingerprint = canonical_finding_fingerprint(
+            task["target"], str(args.get("title", "")), endpoint
         )
-        fingerprint = hashlib.sha256(
-            f"codex|{task['target']}|{signature_path}|{signature_bucket}".encode()
-        ).hexdigest()[:16]
         saved = upsert_finding(
             task_id=task_id,
             project_id=task["project_id"],

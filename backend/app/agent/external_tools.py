@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from ..scope import target_is_authorized
+from ..finding_dedupe import canonical_finding_fingerprint
 from .tooling import (
     TOOL_DESCRIPTORS,
     ToolFinding,
@@ -114,10 +115,11 @@ async def execute_nmap(target: str, work_dir: Path) -> ToolRunResult:
                 "不能仅凭版本字符串自动认定 CVE 受影响。"
             ),
         }
+        title = f"开放端口 {port_id}/{protocol}（{service_name}）"
         findings.append(
             ToolFinding(
                 rule_id="open-tcp-port",
-                title=f"开放端口 {port_id}/{protocol}（{service_name}）",
+                title=title,
                 severity="LOW",
                 status="NEEDS_REVIEW",
                 category="network-exposure",
@@ -128,7 +130,7 @@ async def execute_nmap(target: str, work_dir: Path) -> ToolRunResult:
                 impact="开放服务会扩大攻击面，是否构成风险取决于资产边界和服务配置。",
                 remediation="核对端口暴露必要性，在防火墙或安全组层限制来源，并保持服务补丁更新。",
                 source="Nmap",
-                fingerprint=_fingerprint("network-exposure", target, endpoint),
+                fingerprint=canonical_finding_fingerprint(target, title, endpoint),
             )
         )
     return ToolRunResult(
@@ -338,10 +340,11 @@ async def execute_zap(target: str, scopes: list[str], work_dir: Path) -> ToolRun
                     continue
                 path = urlsplit(uri).path or "/"
                 cwe = f"CWE-{alert.get('cweid')}" if alert.get("cweid") else ""
+                title = str(alert.get("alert") or "ZAP Alert")[:180]
                 findings.append(
                     ToolFinding(
                         rule_id=f"zap-{alert.get('pluginid')}",
-                        title=str(alert.get("alert") or "ZAP Alert")[:180],
+                        title=title,
                         severity=severity,
                         status="NEEDS_REVIEW",
                         category="zap-baseline",
@@ -359,7 +362,7 @@ async def execute_zap(target: str, scopes: list[str], work_dir: Path) -> ToolRun
                         impact=str(alert.get("desc") or "")[:500],
                         remediation=str(alert.get("solution") or "按 ZAP 建议修复并复测。")[:500],
                         source="OWASP ZAP",
-                        fingerprint=_fingerprint("zap", alert.get("pluginid"), target, path),
+                        fingerprint=canonical_finding_fingerprint(target, title, path),
                     )
                 )
     return ToolRunResult(
@@ -510,10 +513,11 @@ async def execute_strix(
                 or item.get("description")
                 or ""
             )[:600]
+        title = str(item.get("title") or report_id)[:180]
         findings.append(
             ToolFinding(
                 rule_id=report_id,
-                title=str(item.get("title") or report_id)[:180],
+                title=title,
                 severity=severity,
                 status="NEEDS_REVIEW",
                 category=str(item.get("category") or "strix-report")[:100],
@@ -528,7 +532,11 @@ async def execute_strix(
                     or "按 Strix 报告复核并修复，修复后执行复测。"
                 )[:800],
                 source="Strix",
-                fingerprint=_fingerprint("strix", report_id, asset, endpoint),
+                fingerprint=(
+                    _fingerprint("strix", report_id, asset, endpoint)
+                    if evidence["evidence_kind"] == "source"
+                    else canonical_finding_fingerprint(asset, title, endpoint)
+                ),
             )
         )
     return ToolRunResult(

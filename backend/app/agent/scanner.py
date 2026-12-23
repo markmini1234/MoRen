@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 import httpx
 
 from ..scope import target_is_authorized, validate_safe_path
+from ..finding_dedupe import canonical_finding_fingerprint
 from .request_spec import PlannedProbe
 
 
@@ -1008,9 +1009,9 @@ def analyze_pages(
                 continue
             seen_titles.add(candidate["title"])
             candidate["endpoint"] = page.path
-            candidate["fingerprint"] = hashlib.sha256(
-                f"{candidate['category']}|{target}|{page.path}|{candidate['title']}".encode()
-            ).hexdigest()[:24]
+            candidate["fingerprint"] = canonical_finding_fingerprint(
+                target, str(candidate["title"]), page.path
+            )
             findings.append(FindingCandidate(**candidate))
 
     for candidate_key, page in (("headers", base), ("cookies", base), ("server", base)):
@@ -1022,8 +1023,8 @@ def analyze_pages(
             candidate = _server_banner_candidate(page)
         if candidate:
             candidate["endpoint"] = page.path
-            candidate["fingerprint"] = hashlib.sha256(
-                f"{candidate['category']}|{target}|{candidate_key}".encode()
-            ).hexdigest()[:24]
+            candidate["fingerprint"] = canonical_finding_fingerprint(
+                target, str(candidate["title"]), page.path
+            )
             findings.append(FindingCandidate(**candidate))
     return findings, probe_reports

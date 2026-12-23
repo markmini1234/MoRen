@@ -41,10 +41,17 @@ def test_report_preserves_statuses_scope_and_evidence() -> None:
 
     report = render_markdown_report(task, organization, findings)
 
-    assert "授权范围快照" in report
-    assert "`http://127.0.0.1:8000`" in report
+    assert "本次测试目标为 `http://127.0.0.1:8000/lab/demo`" in report
+    assert "授权范围：`http://127.0.0.1:8000`" in report
+    assert "本轮共发现 1 个漏洞" in report
+    assert "严重 0 个、高危 1 个、中危 0 个、低危 0 个、信息 0 个" in report
+    assert "经 PoC 门禁确认 1 个，待复核 0 个" in report
     assert "验证状态：CONFIRMED" in report
     assert "JWT_SECRET=<redacted>" in report
+    assert report.index("## 执行摘要") < report.index("## 漏洞详情（已确认，计入报告）")
+    assert report.index("## 漏洞详情（已确认，计入报告）") < report.index(
+        "## 待复核（未形成可复现 PoC，未计入确认）"
+    )
 
 
 def test_evidence_cannot_break_out_of_markdown_code_fence() -> None:
@@ -143,3 +150,49 @@ def test_poc_gate_excludes_unconfirmed_and_dedupes() -> None:
     assert s["runs"][0]["results"] == []
     md = render_markdown_report(task, organization, [only_unconfirmed])
     assert "待复核" in md and "未计入确认" in md
+
+
+def test_report_summary_counts_tools_and_orders_sections() -> None:
+    task = {
+        "id": "task_tools",
+        "mode": "web",
+        "status": "COMPLETED",
+        "target": "http://127.0.0.1:8000",
+        "model_used": "",
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "finished_at": "2026-01-01T00:05:00+00:00",
+        "result_summary": "",
+        "scope_snapshot": ["http://127.0.0.1:8000"],
+        "coverage": {},
+    }
+    organization = {
+        "name": "本地授权靶场",
+        "authorization_ref": "LAB-ONLY",
+    }
+    base = {
+        "id": "v1", "task_id": "task_tools", "project_id": "p", "organization_id": "o",
+        "title": "SQL 注入", "severity": "HIGH", "status": "NEEDS_REVIEW", "category": "sqli",
+        "cwe": "CWE-89", "cve": "", "asset": "http://127.0.0.1:8000", "endpoint": "GET /search",
+        "impact": "", "remediation": "", "source": "Codex Agent", "evidence": {}, "created_at": "",
+        "updated_at": "",
+    }
+    findings = [
+        base,
+        {**base, "id": "v2", "title": "调试接口泄露明文口令", "severity": "CRITICAL"},
+        {**base, "id": "v3", "title": "服务指纹与版本信息暴露", "severity": "LOW"},
+    ]
+    tools = [
+        {"tool_name": "Nuclei", "status": "COMPLETED", "finding_count": 1, "duration_ms": 1200, "error": ""},
+        {"tool_name": "Nuclei", "status": "COMPLETED", "finding_count": 0, "duration_ms": 800, "error": ""},
+        {"tool_name": "Nmap", "status": "FAILED", "finding_count": 0, "duration_ms": 300, "error": "timeout"},
+    ]
+    report = render_markdown_report(task, organization, findings, tools)
+
+    assert "本轮共发现 3 个漏洞" in report
+    assert "严重 1 个、高危 1 个、中危 0 个、低危 1 个、信息 0 个" in report
+    assert "经 PoC 门禁确认 0 个，待复核 3 个" in report
+    assert "本轮共使用 2 种工具/方法，执行 3 次，成功 2 次、失败 1 次" in report
+    assert "## 执行摘要" in report
+    assert "## 漏洞详情（已确认，计入报告）" in report
+    assert "## 待复核（未形成可复现 PoC，未计入确认）" in report
+    assert "## 工具执行与覆盖边界" in report
