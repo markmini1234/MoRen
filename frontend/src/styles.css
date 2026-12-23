@@ -9999,3 +9999,97 @@ a {
 .general-chat-msg.pending .general-chat-content {
   color: var(--muted);
 }
+
+.qa-panel {
+  margin: 0 0 10px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.02);
+}
+.qa-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  cursor: pointer;
+  font-size: 13px;
+  text-align: left;
+}
+.qa-toggle em {
+  margin-left: auto;
+  font-style: normal;
+  opacity: 0.6;
+  font-size: 12px;
+}
+.qa-body {
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  padding: 10px 12px 12px;
+}
+.qa-feed {
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.qa-message {
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: rgba(255, 255, 255, 0.03);
+  font-size: 13px;
+}
+.qa-message.assistant {
+  background: rgba(120, 200, 160, 0.07);
+}
+.qa-message header {
+  display: flex;
+  justify-content: space-between;
+  opacity: 0.65;
+  font-size: 11px;
+  margin-bottom: 4px;
+}
+.qa-message p {
+  margin: 0;
+  white-space: pre-wrap;
+}
+.qa-form {
+  display: flex;
+  gap: 8px;
+  align-items: flex-end;
+}
+.qa-form textarea {
+  flex: 1;
+  resize: vertical;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(0, 0, 0, 0.2);
+  color: inherit;
+  padding: 8px 10px;
+  font-size: 13px;
+}
+
+.steer-mode-toggle {
+  display: inline-flex;
+  gap: 4px;
+  margin-left: 8px;
+}
+.steer-mode-toggle button {
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: transparent;
+  color: inherit;
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+  opacity: 0.7;
+}
+.steer-mode-toggle button.active {
+  background: rgba(212, 175, 55, 0.18);
+  border-color: rgba(212, 175, 55, 0.5);
+  opacity: 1;
+}

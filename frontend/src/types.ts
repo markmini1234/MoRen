@@ -920,3 +920,12 @@ export interface BootstrapData {
   organization_overviews: Record<string, Overview>;
   tools: ToolInfo[];
 }
+
+
+export interface TaskQaMessage {
+  id: string;
+  task_id: string;
+  role: "operator" | "assistant";
+  content: string;
+  created_at: string;
+}

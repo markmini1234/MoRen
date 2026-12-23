@@ -61,6 +61,16 @@ CREATE TABLE IF NOT EXISTS tasks (
   finished_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS task_qa_messages (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  role TEXT NOT NULL,
+  content TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_qa_task ON task_qa_messages(task_id, created_at);
+
 CREATE TABLE IF NOT EXISTS task_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -626,6 +636,12 @@ def initialize_database(path: Path | None = None) -> None:
     migrate_database(db_path)
     connection = connect(db_path)
     try:
+        ensure_column(
+            connection,
+            "task_steering_messages",
+            "mode",
+            "TEXT NOT NULL DEFAULT 'immediate'",
+        )
         timestamp = now_iso()
         project = connection.execute("SELECT id FROM projects LIMIT 1").fetchone()
         if not project:

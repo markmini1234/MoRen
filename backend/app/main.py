@@ -133,6 +133,7 @@ from .sources import register_source
 from .store import (
     activate_model_profile,
     add_event,
+    add_task_qa_message,
     add_worker_control,
     answer_operator_question,
     create_approval,
@@ -171,6 +172,7 @@ from .store import (
     list_organizations,
     list_runtime_intents,
     list_runtime_workers,
+    list_task_qa_messages,
     list_schedules,
     list_semantic_edges,
     list_sources,
@@ -1046,7 +1048,11 @@ async def add_task_steering(
             status_code=409,
             detail="当前任务类型不使用运行中提示",
         )
-    message = add_task_steering_record(task_id, payload.message)
+    message = add_task_steering_record(
+        task_id,
+        payload.message,
+        payload.mode,
+    )
     audit(
         task["project_id"],
         "本地操作员",
@@ -1085,10 +1091,42 @@ async def send_task_message(
         task_id,
         {"message": payload.message[:300]},
     )
+    update_task(
+        task_id,
+        status="RUNNING",
+        phase="resume",
+        progress=50,
+        error="",
+        finished_at=None,
+    )
     asyncio.create_task(
         orchestrator.resume_codex(task_id, payload.message)
     )
     return {"ok": True, "queued": True}
+
+
+@app.get("/api/tasks/{task_id}/qa")
+async def get_task_qa(task_id: str) -> list[dict[str, Any]]:
+    if not get_task(task_id):
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return list_task_qa_messages(task_id)
+
+
+@app.post("/api/tasks/{task_id}/qa", status_code=201)
+async def ask_task_question(
+    task_id: str,
+    payload: TaskSteeringCreate,
+) -> dict[str, Any]:
+    task = get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    question = payload.message.strip()
+    if len(question) < 2:
+        raise HTTPException(status_code=400, detail="问题太短")
+    add_task_qa_message(task_id, "operator", question)
+    answer = await orchestrator.answer_task_question(task_id, question)
+    add_task_qa_message(task_id, "assistant", answer)
+    return {"answer": answer, "messages": list_task_qa_messages(task_id)}
 
 
 @app.post("/api/tasks/{task_id}/continue", status_code=201)

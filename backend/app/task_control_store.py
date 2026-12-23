@@ -112,16 +112,21 @@ def close_pending_operator_questions(task_id: str, *, reason: str = "") -> None:
     )
 
 
-def add_task_steering(task_id: str, message: str) -> dict[str, Any]:
+def add_task_steering(
+    task_id: str,
+    message: str,
+    mode: str = "immediate",
+) -> dict[str, Any]:
+    normalized_mode = mode if mode in {"immediate", "queue"} else "immediate"
     message_id = new_id("steer")
     timestamp = now_iso()
     execute(
         """
         INSERT INTO task_steering_messages
-          (id, task_id, message, status, created_at)
-        VALUES (?, ?, ?, 'pending', ?)
+          (id, task_id, message, mode, status, created_at)
+        VALUES (?, ?, ?, ?, 'pending', ?)
         """,
-        (message_id, task_id, message.strip()[:2000], timestamp),
+        (message_id, task_id, message.strip()[:2000], normalized_mode, timestamp),
     )
     row = fetch_one(
         "SELECT * FROM task_steering_messages WHERE id = ?",
@@ -334,3 +339,31 @@ def add_blackboard_entry(
         ),
     )
     return entry_id
+
+
+def add_task_qa_message(task_id: str, role: str, content: str) -> dict[str, Any]:
+    qa_id = new_id("qa")
+    timestamp = now_iso()
+    execute(
+        """
+        INSERT INTO task_qa_messages (id, task_id, role, content, created_at)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (qa_id, task_id, role, str(content).strip()[:8000], timestamp),
+    )
+    row = fetch_one("SELECT * FROM task_qa_messages WHERE id = ?", (qa_id,))
+    if row is None:
+        raise RuntimeError("问答消息写入后无法读取")
+    return row
+
+
+def list_task_qa_messages(task_id: str, limit: int = 100) -> list[dict[str, Any]]:
+    return fetch_all(
+        """
+        SELECT * FROM task_qa_messages
+        WHERE task_id = ?
+        ORDER BY created_at ASC, rowid ASC
+        LIMIT ?
+        """,
+        (task_id, limit),
+    )

@@ -112,6 +112,7 @@ class OperatorAnswerCreate(BaseModel):
 
 class TaskSteeringCreate(BaseModel):
     message: str = Field(min_length=4, max_length=2000)
+    mode: str = Field(default="immediate")
 
     @field_validator("message")
     @classmethod

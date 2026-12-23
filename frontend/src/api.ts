@@ -33,6 +33,7 @@ import type {
   TaskKnowledgeMatch,
   ToolInfo,
   WorkerControl,
+  TaskQaMessage,
 } from "./types";
 
 export class ApiError extends Error {
@@ -172,6 +173,12 @@ export const endpoints = {
       method: "POST",
       body: JSON.stringify({ message }),
     }),
+  taskQa: (id: string) => api<TaskQaMessage[]>(`/api/tasks/${id}/qa`),
+  askTask: (id: string, message: string) =>
+    api<{ answer: string; messages: TaskQaMessage[] }>(`/api/tasks/${id}/qa`, {
+      method: "POST",
+      body: JSON.stringify({ message }),
+    }),
   cancelTask: (id: string) =>
     api<TaskDetail>(`/api/tasks/${id}/cancel`, {
       method: "POST",
@@ -221,17 +228,18 @@ export const endpoints = {
   },
   taskRuntime: (taskId: string) =>
     api<TaskDetail["runtime"]>(`/api/tasks/${taskId}/runtime`),
-  steerTask: (taskId: string, message: string) =>
+  steerTask: (taskId: string, message: string, mode: "immediate" | "queue" = "immediate") =>
     api<{
       id: string;
       task_id: string;
       message: string;
       status: "pending";
+      mode: "immediate" | "queue";
       created_at: string;
       applied_at: null;
     }>(`/api/tasks/${taskId}/steering`, {
       method: "POST",
-      body: JSON.stringify({ message }),
+      body: JSON.stringify({ message, mode }),
     }),
   answerOperatorQuestion: (questionId: string, answer: string) =>
     api<{

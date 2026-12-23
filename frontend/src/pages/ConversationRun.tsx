@@ -24,6 +24,7 @@ import {
 import { Logo } from "../components/Logo";
 import { ApprovalActions } from "../components/ApprovalActions";
 import { OperatorQuestionCard } from "../components/OperatorQuestionCard";
+import { endpoints } from "../api";
 import {
   findingStatusLabel,
   formatDate,
@@ -38,6 +39,7 @@ import type {
   PlanStep,
   TaskDetail,
   TaskEvent,
+  TaskQaMessage,
 } from "../types";
 
 interface ConversationRunProps {
@@ -45,7 +47,11 @@ interface ConversationRunProps {
   streamConnected: boolean;
   onRetest: (taskId: string) => Promise<void>;
   onCancel: (taskId: string) => Promise<void>;
-  onSteerTask: (taskId: string, message: string) => Promise<void>;
+  onSteerTask: (
+    taskId: string,
+    message: string,
+    mode?: "immediate" | "queue",
+  ) => Promise<void>;
   onSendTaskMessage: (taskId: string, message: string) => Promise<void>;
   onContinueTask: (taskId: string, message: string) => Promise<void>;
   onSteerWorker: (
@@ -1015,6 +1021,12 @@ export function ConversationRun({
   const [busy, setBusy] = useState(false);
   const [actionBusy, setActionBusy] = useState("");
   const [error, setError] = useState("");
+  const [qaMessages, setQaMessages] = useState<TaskQaMessage[]>([]);
+  const [qaInput, setQaInput] = useState("");
+  const [qaBusy, setQaBusy] = useState(false);
+  const [qaError, setQaError] = useState("");
+  const [qaOpen, setQaOpen] = useState(false);
+  const [steerMode, setSteerMode] = useState<"immediate" | "queue">("immediate");
   const head = conversation[conversation.length - 1];
   const latestEventCount = head?.events.length ?? 0;
 
@@ -1024,6 +1036,22 @@ export function ConversationRun({
       behavior: "smooth",
     });
   }, [conversation.length, latestEventCount, head?.status]);
+
+  useEffect(() => {
+    if (!head?.id) return;
+    let disposed = false;
+    endpoints
+      .taskQa(head.id)
+      .then((items) => {
+        if (!disposed) setQaMessages(items);
+      })
+      .catch(() => {
+        if (!disposed) setQaMessages([]);
+      });
+    return () => {
+      disposed = true;
+    };
+  }, [head?.id]);
 
   if (!head) return null;
 
@@ -1046,7 +1074,7 @@ export function ConversationRun({
     setError("");
     try {
       if (running) {
-        await onSteerTask(head.id, cleaned);
+        await onSteerTask(head.id, cleaned, steerMode);
       } else if (terminal) {
         const hasCodexThread =
           head.engine === "codex" &&
@@ -1067,6 +1095,25 @@ export function ConversationRun({
       );
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function submitQa(event: FormEvent) {
+    event.preventDefault();
+    const cleaned = qaInput.trim();
+    if (cleaned.length < 2 || qaBusy) return;
+    setQaBusy(true);
+    setQaError("");
+    try {
+      const result = await endpoints.askTask(head.id, cleaned);
+      setQaMessages(result.messages);
+      setQaInput("");
+    } catch (caught) {
+      setQaError(
+        caught instanceof Error ? caught.message : "提问失败，请检查服务端状态",
+      );
+    } finally {
+      setQaBusy(false);
     }
   }
 
@@ -1195,6 +1242,67 @@ export function ConversationRun({
           ))}
         </div>
 
+        <section className={`qa-panel ${qaOpen ? "open" : ""}`}>
+          <button
+            type="button"
+            className="qa-toggle"
+            onClick={() => setQaOpen((value) => !value)}
+          >
+            <Sparkles size={14} />
+            问主 Agent（只读问答，不影响任务）
+            <em>
+              {qaMessages.some((item) => item.role === "assistant")
+                ? `${qaMessages.filter((item) => item.role === "assistant").length} 条回答`
+                : "点开提问"}
+            </em>
+          </button>
+          {qaOpen && (
+            <div className="qa-body">
+              {qaMessages.length > 0 && (
+                <div className="qa-feed">
+                  {qaMessages.map((item) => (
+                    <article key={item.id} className={`qa-message ${item.role}`}>
+                      <header>
+                        <strong>
+                          {item.role === "operator" ? "操作员" : "主 Agent"}
+                        </strong>
+                        <time>{formatDate(item.created_at)}</time>
+                      </header>
+                      <p>{item.content}</p>
+                    </article>
+                  ))}
+                </div>
+              )}
+              {qaError && <div className="inline-error">{qaError}</div>}
+              <form className="qa-form" onSubmit={submitQa}>
+                <textarea
+                  rows={2}
+                  value={qaInput}
+                  onChange={(event) => setQaInput(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (
+                      event.key === "Enter" &&
+                      !event.shiftKey &&
+                      !event.nativeEvent.isComposing
+                    ) {
+                      event.preventDefault();
+                      event.currentTarget.form?.requestSubmit();
+                    }
+                  }}
+                  placeholder="问一个与任务进度无关的问题，例如：API Recon 为什么返回 403？"
+                />
+                <button
+                  type="submit"
+                  className="btn btn-ghost"
+                  disabled={qaBusy || qaInput.trim().length < 2}
+                >
+                  {qaBusy ? "回答中…" : "提问"}
+                </button>
+              </form>
+            </div>
+          )}
+        </section>
+
         {error && (
           <div className="inline-error conversation-inline-error">
             <CircleAlert size={15} />
@@ -1207,27 +1315,54 @@ export function ConversationRun({
             <span>
               <Sparkles size={14} />
               {running
-                ? "补充指令会进入主控 Agent 的下一轮规划"
+                ? steerMode === "queue"
+                  ? "补充指令会排队，等当前轮结束后生效；提问请用上方「问主 Agent」"
+                  : "补充指令会打断当前轮并注入主 Agent；只想提问请用上方「问主 Agent」"
                 : "基于本轮结论继续深挖同一目标"}
             </span>
             <em>
               {running
-                ? "运行中纠偏"
+                ? steerMode === "queue"
+                  ? "运行中纠偏（排队）"
+                  : "运行中纠偏（会打断）"
                 : terminal
                   ? "创建同线程下一轮"
                   : "等待任务结束"}
             </em>
+            {running && (
+              <span className="steer-mode-toggle">
+                <button
+                  type="button"
+                  className={steerMode === "immediate" ? "active" : ""}
+                  onClick={() => setSteerMode("immediate")}
+                >
+                  立即注入
+                </button>
+                <button
+                  type="button"
+                  className={steerMode === "queue" ? "active" : ""}
+                  onClick={() => setSteerMode("queue")}
+                >
+                  排队
+                </button>
+              </span>
+            )}
           </div>
           <textarea
             rows={3}
             value={message}
             onChange={(event) => setMessage(event.target.value)}
             onKeyDown={(event) => {
-              if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+              if (
+                event.key === "Enter" &&
+                !event.shiftKey &&
+                !event.nativeEvent.isComposing
+              ) {
                 event.preventDefault();
                 event.currentTarget.form?.requestSubmit();
               }
             }}
+            title="回车发送，Shift+回车换行"
             disabled={!steerable || busy}
             placeholder={
               running

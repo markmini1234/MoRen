@@ -217,7 +217,7 @@ export default function App() {
       if (syncTimer !== null) window.clearTimeout(syncTimer);
       source.close();
     };
-  }, [activeTaskId, refreshDataSafely]);
+  }, [activeTaskId, activeTask?.status, refreshDataSafely]);
 
   const selectedOrganization = useMemo(
     () => boot?.organizations.find((organization) => organization.id === selectedOrgId),
@@ -355,8 +355,12 @@ export default function App() {
     void refreshDataSafely();
   }
 
-  async function steerTask(taskId: string, message: string) {
-    await endpoints.steerTask(taskId, message);
+  async function steerTask(
+    taskId: string,
+    message: string,
+    mode: "immediate" | "queue" = "immediate",
+  ) {
+    await endpoints.steerTask(taskId, message, mode);
     const [detail, thread] = await Promise.all([
       endpoints.task(taskId),
       endpoints.taskConversation(taskId),

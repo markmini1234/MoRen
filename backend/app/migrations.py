@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 
-LATEST_SCHEMA_VERSION = 24
+LATEST_SCHEMA_VERSION = 25
 
 
 @dataclass(frozen=True)
@@ -676,6 +676,24 @@ AUTH_PROFILE_LOGIN_MIGRATION = Migration(
 )
 
 
+TASK_QA_MESSAGES_MIGRATION = Migration(
+    version=25,
+    name="task_qa_messages",
+    statements=(
+        """
+        CREATE TABLE IF NOT EXISTS task_qa_messages (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          role TEXT NOT NULL,
+          content TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_task_qa_task ON task_qa_messages(task_id, created_at)",
+    ),
+)
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     INDEX_MIGRATION,
     DUAL_GRAPH_MIGRATION,
@@ -700,6 +718,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     OPERATOR_QUESTION_MIGRATION,
     UNLIMITED_BUDGET_MIGRATION,
     AUTH_PROFILE_LOGIN_MIGRATION,
+    TASK_QA_MESSAGES_MIGRATION,
 )
 
 

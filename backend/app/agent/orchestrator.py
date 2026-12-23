@@ -6,6 +6,7 @@ import json
 import re
 import sys
 import time
+from collections import Counter
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
@@ -89,6 +90,7 @@ from ..store import (
     find_pending_scoped_tool_approval,
     find_rejected_scoped_tool_approval,
     get_auth_profile_secret,
+    get_events,
     get_mcp_server_secret,
     get_organization,
     get_settings,
@@ -8307,8 +8309,31 @@ class NativeOrchestrator:
                 return [
                     str(item.get("message") or "")
                     for item in list_task_steering(task_id, status="pending")
-                    if str(item.get("message") or "").strip()
+                    if (str(item.get("mode") or "immediate") == "immediate")
+                    and str(item.get("message") or "").strip()
                 ]
+
+            def _pending_codex_queue() -> tuple[list[str], str]:
+                queued = [
+                    item
+                    for item in list_task_steering(task_id, status="pending")
+                    if (str(item.get("mode") or "immediate") == "queue")
+                    and str(item.get("message") or "").strip()
+                ]
+                return [str(item["id"]) for item in queued], "；".join(
+                    str(item.get("message") or "") for item in queued
+                )
+
+            def _pending_codex_immediate() -> tuple[list[str], str]:
+                immediate = [
+                    item
+                    for item in list_task_steering(task_id, status="pending")
+                    if (str(item.get("mode") or "immediate") == "immediate")
+                    and str(item.get("message") or "").strip()
+                ]
+                return [str(item["id"]) for item in immediate], "；".join(
+                    str(item.get("message") or "") for item in immediate
+                )
 
             async def _run_codex_pass(
                 run_prompt: str,
@@ -8377,6 +8402,7 @@ class NativeOrchestrator:
             thread_id = str(result.get("thread_id") or "")
             passes_done = 1
             steering_passes = 0
+            queued_passes = 0
             while True:
                 elapsed = time.monotonic() - started_ts
                 remaining: int | None = None
@@ -8385,7 +8411,7 @@ class NativeOrchestrator:
                     if remaining <= 30:
                         stop_reason = "budget"
                         break
-                steering_ids, steering_note = _pending_steering(task_id)
+                steering_ids, steering_note = _pending_codex_immediate()
                 if steering_ids and steering_passes < 5:
                     apply_task_steering(steering_ids)
                     steering_passes += 1
@@ -8397,12 +8423,37 @@ class NativeOrchestrator:
                         {"steering_ids": steering_ids},
                     )
                     steering_prompt = (
-                        f"操作员在运行中补充了指令（目标 {target}）：\n{steering_note}\n"
-                        "请据此调整方向继续验证，已报告的问题不要重复；"
-                        "每验证一条漏洞立即 report_finding；最终仍回复 JSON（summary+findings）。"
+                        f"操作员在运行中补充了指令/问题（目标 {target}）：\n{steering_note}\n"
+                        "如果这是提问，请先直接、简短地回答（可结合 get_state 与已记录流量），"
+                        "不要为此额外发无关请求；如果这是纠偏指令，请按此调整方向继续验证。"
+                        "已报告的问题不要重复；每验证一条漏洞立即 report_finding；"
+                        "最终仍回复 JSON（summary+findings）。"
                     )
                     result = await _run_codex_pass(
                         steering_prompt,
+                        thread_id or None,
+                        timeout_override=remaining,
+                    )
+                    thread_id = str(result.get("thread_id") or "") or thread_id
+                    passes_done += 1
+                    if result.get("timed_out"):
+                        stop_reason = "timeout"
+                        break
+                    continue
+                queue_ids, queue_note = _pending_codex_queue()
+                if queue_ids and queued_passes < 5:
+                    apply_task_steering(queue_ids)
+                    queued_passes += 1
+                    add_event(
+                        task_id,
+                        "agent",
+                        "操作员排队指令已生效",
+                        queue_note[:800],
+                        {"steering_ids": queue_ids},
+                    )
+                    result = await _run_codex_pass(
+                        f"操作员有一条排队指令（不打断上一轮，已在本轮结束后应用）：\n{queue_note}\n"
+                        "请据此继续验证；每验证一条漏洞立即 report_finding；最终仍回复 JSON。",
                         thread_id or None,
                         timeout_override=remaining,
                     )
@@ -8832,6 +8883,112 @@ class NativeOrchestrator:
                             },
                         )
 
+    async def answer_task_question(self, task_id: str, question: str) -> str:
+        """只读旁路问答：不写任务事件、不改状态，用独立 Codex 会话只读回答。"""
+        task = get_task(task_id)
+        if not task:
+            return "任务不存在。"
+        findings = list_findings(task_id=task_id, limit=50)
+        coverage = task.get("coverage") or {}
+        events = get_events(task_id, after_id=0, limit=3000)
+        snapshot: list[str] = [
+            f"任务：{task['id']}",
+            f"目标：{task['target']}",
+            f"状态：{task['status']} / 阶段 {task.get('phase')} / 进度 {task.get('progress')}%",
+            f"结果摘要：{str(task.get('result_summary') or '无')[:800]}",
+        ]
+        if task.get("error"):
+            snapshot.append(f"当前错误：{str(task['error'])[:400]}")
+        coverage_keys = (
+            "passes",
+            "stop_reason",
+            "requests",
+            "findings",
+            "confirmed",
+            "needs_review",
+            "elapsed_seconds",
+        )
+        snapshot.append(
+            "运行统计："
+            + json.dumps(
+                {key: coverage.get(key) for key in coverage_keys if key in coverage},
+                ensure_ascii=False,
+            )
+        )
+        limitations = coverage.get("limitations") or []
+        if limitations:
+            snapshot.append(
+                "覆盖限制：" + "；".join(str(item)[:160] for item in limitations[:8])
+            )
+        if findings:
+            snapshot.append(f"已登记发现 {len(findings)} 条（最多列 20 条）：")
+            for finding in findings[:20]:
+                snapshot.append(
+                    f"- [{finding['severity']}/{finding['status']}] "
+                    f"{str(finding['title'])[:100]} @ {str(finding['endpoint'])[:140]}"
+                )
+        else:
+            snapshot.append("已登记发现：0 条")
+        keyword_hits = ("403", "401", "user-agent", " ua", "waf", "recon", "login", "失败", "错误", "超时")
+        key_events = [
+            event
+            for event in events
+            if any(
+                hit in f"{event['title']} {event.get('detail') or ''}".lower()
+                for hit in keyword_hits
+            )
+        ][-40:]
+        if key_events:
+            snapshot.append("关键事件（含 401/403/UA/WAF/登录/失败 等关键词，最多 40 条）：")
+            for event in key_events:
+                snapshot.append(
+                    f"- [{event['type']}] {str(event['title'])[:50]}：{str(event.get('detail') or '')[:160]}"
+                )
+        recent = events[-50:]
+        if recent:
+            snapshot.append("最近执行事件（旧→新，最多 50 条）：")
+            for event in recent:
+                snapshot.append(
+                    f"- [{event['type']}] {str(event['title'])[:50]}：{str(event.get('detail') or '')[:140]}"
+                )
+        traffic_rows, _ = list_traffic_page(task_id=task_id, limit=500)
+        if traffic_rows:
+            status_counts: Counter[tuple[str, int]] = Counter(
+                (str(row.get("method") or ""), int(row.get("response_status") or 0))
+                for row in traffic_rows
+            )
+            snapshot.append(
+                "已记录请求统计（方法/状态码：次数）："
+                + "，".join(f"{method} {status}: {count}" for (method, status), count in status_counts.most_common(12))
+            )
+            path_counts = Counter(
+                urlsplit(str(row.get("url") or "")).path or "/"
+                for row in traffic_rows
+            )
+            snapshot.append(
+                "请求最多的路径："
+                + "，".join(f"{path}: {count}" for path, count in path_counts.most_common(10))
+            )
+        prompt = (
+            "你是只读的问答助手，只能回答操作员关于下列任务的问题；不要执行工具、不要发网络请求、不要修改任何状态。"
+            "只根据快照作答，未记录的就明确说“未记录”，不要编造。用中文、尽量简短。\n\n"
+            "=== 任务快照 ===\n"
+            + "\n".join(snapshot)
+            + f"\n\n=== 操作员问题 ===\n{question}\n"
+        )
+        settings = get_settings(include_secret=True)
+        model = resolve_codex_model(str(settings.get("model_name") or ""))
+        workspace = str(config.data_dir / "workspaces" / task_id / "qa")
+        result = await run_codex_agent(
+            prompt,
+            cwd=workspace,
+            sandbox="read-only",
+            model=model or None,
+            timeout_seconds=120,
+            python_bin=sys.executable,
+        )
+        return str(result.get("reply") or "").strip() or "（问答助手未返回内容）"
+
     async def resume_codex(self, task_id: str, message: str) -> None:
         """操作员消息 → 续跑 Codex 会话（exec resume），并复用证据校验。"""
         task = get_task(task_id)
@@ -8883,8 +9040,31 @@ class NativeOrchestrator:
             return [
                 str(item.get("message") or "")
                 for item in list_task_steering(task_id, status="pending")
-                if str(item.get("message") or "").strip()
+                if (str(item.get("mode") or "immediate") == "immediate")
+                and str(item.get("message") or "").strip()
             ]
+
+        def _pending_resume_queue() -> tuple[list[str], str]:
+            queued = [
+                item
+                for item in list_task_steering(task_id, status="pending")
+                if (str(item.get("mode") or "immediate") == "queue")
+                and str(item.get("message") or "").strip()
+            ]
+            return [str(item["id"]) for item in queued], "；".join(
+                str(item.get("message") or "") for item in queued
+            )
+
+        def _pending_resume_immediate() -> tuple[list[str], str]:
+            immediate = [
+                item
+                for item in list_task_steering(task_id, status="pending")
+                if (str(item.get("mode") or "immediate") == "immediate")
+                and str(item.get("message") or "").strip()
+            ]
+            return [str(item["id"]) for item in immediate], "；".join(
+                str(item.get("message") or "") for item in immediate
+            )
 
         reply = ""
         timed_out = False
@@ -8915,7 +9095,7 @@ class NativeOrchestrator:
                         task_id, "agent", "Codex 主 Agent 回复", reply[:1200]
                     )
                 resume_thread = str(result.get("thread_id") or "") or resume_thread
-                steering_ids, steering_note = _pending_steering(task_id)
+                steering_ids, steering_note = _pending_resume_immediate()
                 if steering_ids and not timed_out:
                     apply_task_steering(steering_ids)
                     add_event(
@@ -8927,6 +9107,21 @@ class NativeOrchestrator:
                     )
                     prompt_text = (
                         f"操作员补充：{steering_note}\n"
+                        "请据此继续验证；最终仍回复简短结论。"
+                    )
+                    continue
+                queue_ids, queue_note = _pending_resume_queue()
+                if queue_ids:
+                    apply_task_steering(queue_ids)
+                    add_event(
+                        task_id,
+                        "agent",
+                        "操作员排队指令已生效",
+                        queue_note[:800],
+                        {"steering_ids": queue_ids},
+                    )
+                    prompt_text = (
+                        f"操作员有一条排队补充：{queue_note}\n"
                         "请据此继续验证；最终仍回复简短结论。"
                     )
                     continue

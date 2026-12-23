@@ -34,6 +34,7 @@ from .source_store import (
 )
 from .task_control_store import (
     add_blackboard_entry,
+    add_task_qa_message,
     add_task_steering,
     add_worker_control,
     answer_operator_question,
@@ -44,6 +45,7 @@ from .task_control_store import (
     get_operator_question,
     list_operator_questions,
     list_task_checkpoints,
+    list_task_qa_messages,
     list_task_steering,
     list_worker_controls,
     process_worker_controls,
@@ -53,6 +55,7 @@ from .task_control_store import (
 
 __all__ = [
     "add_blackboard_entry",
+    "add_task_qa_message",
     "add_task_steering",
     "add_worker_control",
     "answer_operator_question",
@@ -71,6 +74,7 @@ __all__ = [
     "list_operator_questions",
     "list_sources",
     "list_task_checkpoints",
+    "list_task_qa_messages",
     "list_task_steering",
     "list_worker_controls",
     "process_worker_controls",
