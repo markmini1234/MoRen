@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -119,6 +120,8 @@ async def run_codex_agent(
     on_event: Any = None,
     output_schema: dict[str, Any] | None = None,
     resume_thread: str | None = None,
+    steering_provider: Any = None,
+    steering_poll_seconds: float = 3.0,
 ) -> dict[str, Any]:
     """以 Codex 作为主 Agent 运行时，通过 stdio MCP 工具网关出手。"""
 
@@ -234,19 +237,38 @@ async def run_codex_agent(
                 state["steps"].append(step)
 
     timed_out = False
+    steering_messages: list[str] = []
     consume_task = asyncio.create_task(_consume_stdout())
     wait_task = asyncio.create_task(process.wait())
-    _done, pending = await asyncio.wait(
-        {consume_task, wait_task},
-        timeout=timeout_seconds,
-    )
-    if pending:
-        timed_out = True
+    deadline = time.monotonic() + max(1, timeout_seconds)
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            timed_out = True
+            break
+        slice_seconds = (
+            min(steering_poll_seconds, remaining) if steering_provider else remaining
+        )
+        _done, pending = await asyncio.wait(
+            {consume_task, wait_task}, timeout=max(0.1, slice_seconds)
+        )
+        if not pending:
+            break
+        if steering_provider is not None:
+            try:
+                pending_messages = steering_provider()
+            except Exception:  # noqa: BLE001 - 纠偏读取失败不阻断主流程
+                pending_messages = []
+            if pending_messages:
+                steering_messages = [str(message) for message in pending_messages]
+                break
+    if timed_out or steering_messages:
         process.kill()
         await process.wait()
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
+        for task in (consume_task, wait_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(consume_task, wait_task, return_exceptions=True)
     stderr_bytes = await process.stderr.read() if process.stderr else b""
     stderr = stderr_bytes.decode("utf-8", errors="replace")
     final_messages = state["final_messages"]
@@ -257,6 +279,7 @@ async def run_codex_agent(
         "thread_id": state["thread_id"],
         "usage": state["usage"],
         "timed_out": timed_out,
+        "steering": steering_messages,
         "exit_code": process.returncode,
         "binary": binary,
         "stderr_tail": stderr[-1500:] if process.returncode else "",

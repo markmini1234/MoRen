@@ -94,6 +94,7 @@ from ..store import (
     get_settings,
     get_source,
     get_task,
+    list_auth_profiles,
     list_findings,
     list_mcp_servers,
     list_model_profiles,
@@ -8123,10 +8124,12 @@ class NativeOrchestrator:
                 "反射 XSS）；需要原始报文（XML/XXE/JSON 原样）时用 raw_body + content_type；"
                 "自定义头（Origin/Referer 做 CSRF 对照）放 headers；带登录态时传 login 返回的 session；"
                 "文件/XXE 上传用 files=[{field,filename,content,content_type}]。\n"
-                "- login(username,password)：自动尝试常见登录路径，返回可复用的 session 句柄；"
-                "之后 probe 直接传 session=句柄（不要手抄令牌）。\n"
+                "- login(username,password,path?,headers?,totp?)：尝试常见登录路径并用用户名/口令登录，"
+                "返回可复用的 session 句柄；之后 probe 直接传 session=句柄（不要手抄令牌）。\n"
+                "- probe 会自动保存响应里的 Set-Cookie 并返回 session 句柄；大响应可用 "
+                "body_offset/body_limit 分段读取（默认只返回前 4000 字符，整段过大时务必分段读全）。\n"
                 "- report_finding(title,severity,endpoint,evidence)：登记一条待复核发现\n"
-                "- get_state()：查看已记录的流量与发现\n"
+                "- get_state()：查看已记录的流量、端点、会话与发现\n"
                 "要求：多轮、系统性覆盖以下域，逐类都要真正发请求验证，不要浅尝辄止：\n"
                 " 1) 认证与会话（弱口令/SQL 登录绕过/JWT 篡改如 alg=none/令牌可伪造/会话固定）；\n"
                 " 2) 越权(IDOR/BOLA/BFLA)与账号接管（改他人密码后用新口令登录验证）；\n"
@@ -8146,6 +8149,25 @@ class NativeOrchestrator:
                 '{"summary":"...","findings":[{"title":"","severity":"critical|high|medium|low",'
                 '"endpoint":"","evidence":""}]}（与输出 schema 一致）。'
             )
+
+            try:
+                auth_profiles = list_auth_profiles(
+                    organization_id=organization["id"]
+                )
+            except Exception:  # noqa: BLE001 - 读取失败时不影响匿名测试
+                auth_profiles = []
+            if auth_profiles:
+                profile_lines = "\n".join(
+                    f"- {profile.get('name')}（{profile.get('role')}），"
+                    f"session=auth:{profile.get('id')}"
+                    for profile in auth_profiles
+                )
+                prompt += (
+                    "\n操作员已在授权单位预置以下认证身份（Cookie/自定义头），"
+                    "请优先用 get_state 核对，然后通过 probe(session=auth:<id>) 复用对应身份：\n"
+                    f"{profile_lines}\n"
+                    "如果某个身份可以访问需要登录的接口，请务必在该身份下验证越权/IDOR 等认证后漏洞。\n"
+                )
 
             def on_event(event: dict[str, Any]) -> None:
                 if event.get("type") != "item.completed":
@@ -8281,6 +8303,13 @@ class NativeOrchestrator:
                     added += 1
                 return added
 
+            def _pending_codex_steering() -> list[str]:
+                return [
+                    str(item.get("message") or "")
+                    for item in list_task_steering(task_id, status="pending")
+                    if str(item.get("message") or "").strip()
+                ]
+
             async def _run_codex_pass(
                 run_prompt: str,
                 resume_thread: str | None,
@@ -8298,6 +8327,7 @@ class NativeOrchestrator:
                     on_event=on_event,
                     output_schema=output_schema,
                     resume_thread=resume_thread,
+                    steering_provider=_pending_codex_steering,
                 )
                 if pass_result.get("timed_out"):
                     add_event(
@@ -8309,6 +8339,7 @@ class NativeOrchestrator:
                 elif (
                     pass_result.get("exit_code") not in (0, None)
                     and not str(pass_result.get("reply") or "").strip()
+                    and not pass_result.get("steering")
                 ):
                     raise RuntimeError(
                         "Codex 运行失败（exit "
@@ -8345,11 +8376,8 @@ class NativeOrchestrator:
             )
             thread_id = str(result.get("thread_id") or "")
             passes_done = 1
-            while (
-                passes_done < max_passes
-                and thread_id
-                and not result.get("timed_out")
-            ):
+            steering_passes = 0
+            while True:
                 elapsed = time.monotonic() - started_ts
                 remaining: int | None = None
                 if total_budget:
@@ -8357,6 +8385,39 @@ class NativeOrchestrator:
                     if remaining <= 30:
                         stop_reason = "budget"
                         break
+                steering_ids, steering_note = _pending_steering(task_id)
+                if steering_ids and steering_passes < 5:
+                    apply_task_steering(steering_ids)
+                    steering_passes += 1
+                    add_event(
+                        task_id,
+                        "agent",
+                        "操作员纠偏已注入",
+                        steering_note[:800],
+                        {"steering_ids": steering_ids},
+                    )
+                    steering_prompt = (
+                        f"操作员在运行中补充了指令（目标 {target}）：\n{steering_note}\n"
+                        "请据此调整方向继续验证，已报告的问题不要重复；"
+                        "每验证一条漏洞立即 report_finding；最终仍回复 JSON（summary+findings）。"
+                    )
+                    result = await _run_codex_pass(
+                        steering_prompt,
+                        thread_id or None,
+                        timeout_override=remaining,
+                    )
+                    thread_id = str(result.get("thread_id") or "") or thread_id
+                    passes_done += 1
+                    if result.get("timed_out"):
+                        stop_reason = "timeout"
+                        break
+                    continue
+                if result.get("timed_out"):
+                    stop_reason = "timeout"
+                    break
+                if passes_done >= max_passes or not thread_id:
+                    stop_reason = "covered" if not thread_id else stop_reason
+                    break
                 if max_requests:
                     try:
                         _, current_requests = list_traffic_page(
@@ -8377,7 +8438,7 @@ class NativeOrchestrator:
                     head = (
                         f"你接手一个正在进行的长任务（接续上文的全新会话）。目标 {target}。\n"
                         f"{summary_text}\n"
-                        "请先用 login 重新建立会话再继续（工具：query/raw_body/session）。\n"
+                        "请先查看 get_state 的 sessions 与端点，用已有 session 或 login 重新建立会话再继续。\n"
                     )
                     resume_for_pass = None
                     mode_note = "摘要续跑"
@@ -8412,8 +8473,6 @@ class NativeOrchestrator:
                 )
                 thread_id = str(result.get("thread_id") or "") or thread_id
                 passes_done += 1
-            if result.get("timed_out") and stop_reason == "done":
-                stop_reason = "timeout"
             # 复用 Evidence Verifier：静态复判 + 安全复测
             rows, _ = list_traffic_page(task_id=task_id, limit=500)
             traffic_index: dict[str, dict[str, Any]] = {}
@@ -8810,41 +8869,100 @@ class NativeOrchestrator:
                     str(item.get("text") or "")[:600],
                 )
 
+        previous_status = str(task.get("status") or "COMPLETED")
+        update_task(
+            task_id,
+            status="RUNNING",
+            phase="resume",
+            progress=50,
+            error="",
+            finished_at=None,
+        )
+
+        def _pending_resume_steering() -> list[str]:
+            return [
+                str(item.get("message") or "")
+                for item in list_task_steering(task_id, status="pending")
+                if str(item.get("message") or "").strip()
+            ]
+
+        reply = ""
+        timed_out = False
         try:
-            result = await run_codex_agent(
-                message,
-                cwd=workspace,
-                sandbox="read-only",
-                model=model or None,
-                timeout_seconds=900,
-                mcp_env={"AIPENTEST_TASK_ID": task_id},
-                python_bin=sys.executable,
-                on_event=on_event,
-                resume_thread=thread_id,
+            prompt_text = (
+                message
+                + "\n\n（提示：get_state 的 sessions 里含操作员预置的认证身份 auth:<id>，"
+                "可直接 probe(session=...) 复用；大响应用 body_offset/body_limit 分段读取。）"
             )
-            reply = str(result.get("reply") or "").strip()
-            if result.get("timed_out"):
+            resume_thread = thread_id
+            for _ in range(4):
+                result = await run_codex_agent(
+                    prompt_text,
+                    cwd=workspace,
+                    sandbox="read-only",
+                    model=model or None,
+                    timeout_seconds=900,
+                    mcp_env={"AIPENTEST_TASK_ID": task_id},
+                    python_bin=sys.executable,
+                    on_event=on_event,
+                    resume_thread=resume_thread,
+                    steering_provider=_pending_resume_steering,
+                )
+                reply = str(result.get("reply") or "").strip()
+                timed_out = bool(result.get("timed_out"))
+                if reply:
+                    add_event(
+                        task_id, "agent", "Codex 主 Agent 回复", reply[:1200]
+                    )
+                resume_thread = str(result.get("thread_id") or "") or resume_thread
+                steering_ids, steering_note = _pending_steering(task_id)
+                if steering_ids and not timed_out:
+                    apply_task_steering(steering_ids)
+                    add_event(
+                        task_id,
+                        "agent",
+                        "操作员纠偏已注入",
+                        steering_note[:800],
+                        {"steering_ids": steering_ids},
+                    )
+                    prompt_text = (
+                        f"操作员补充：{steering_note}\n"
+                        "请据此继续验证；最终仍回复简短结论。"
+                    )
+                    continue
+                break
+            if timed_out:
                 add_event(
                     task_id,
                     "tool",
                     "Codex 续聊超时",
                     "续聊触发超时，已保留已有结果。",
                 )
-            elif result.get("exit_code") not in (0, None) and not reply:
+            elif (
+                not reply
+                and not timed_out
+                and result.get("exit_code") not in (0, None)
+                and not result.get("steering")
+            ):
                 add_event(
                     task_id,
                     "error",
                     "Codex 续聊失败",
                     str(result.get("stderr_tail") or "")[:300],
                 )
-                return
-            elif reply:
-                add_event(
-                    task_id, "agent", "Codex 主 Agent 回复", reply[:1200]
-                )
             await self._verify_codex_findings(task)
         except (ValueError, RuntimeError, httpx.HTTPError, OSError) as exc:
             add_event(task_id, "error", "Codex 续聊失败", str(exc))
+        finally:
+            restored: dict[str, Any] = {
+                "status": previous_status,
+                "phase": "resume-done",
+                "progress": 100,
+                "finished_at": now_iso(),
+            }
+            if reply:
+                restored["result_summary"] = f"【对操作员消息的回复】\n{reply[:3800]}"
+            update_task(task_id, **restored)
 
     async def _run_external(
         self,

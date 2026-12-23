@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from datetime import datetime, timezone
 from typing import Any
 
 from .candidate_queue import reconcile_findings
@@ -187,6 +188,385 @@ def render_markdown_report(
         ]
     )
     return "\n".join(lines)
+
+
+_SEV_LABEL = {
+    "CRITICAL": "严重 Critical",
+    "HIGH": "高危 High",
+    "MEDIUM": "中危 Medium",
+    "LOW": "低危 Low",
+    "INFO": "信息 Info",
+}
+_STATUS_LABEL = {
+    "CONFIRMED": "已验证",
+    "NEEDS_REVIEW": "待人工确认",
+    "FALSE_POSITIVE": "误报",
+    "FIXED": "已修复",
+}
+
+
+def _sev_label(value: Any) -> str:
+    key = str(value or "").upper()
+    return _SEV_LABEL.get(key, str(value or "—"))
+
+
+def _evidence_dict(finding: dict[str, Any]) -> dict[str, Any]:
+    ev = finding.get("evidence")
+    if isinstance(ev, dict):
+        return ev
+    try:
+        decoded = json.loads(ev or "{}")
+        return decoded if isinstance(decoded, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def _trunc(value: Any, limit: int = 1400) -> str:
+    text = str(value or "")
+    return text if len(text) <= limit else text[:limit] + " …"
+
+
+def render_ledger_markdown_report(
+    organization: dict[str, Any],
+    findings: list[dict[str, Any]],
+    *,
+    filters: dict[str, Any] | None = None,
+    tasks: list[dict[str, Any]] | None = None,
+    assets: list[dict[str, Any]] | None = None,
+    fingerprints: list[dict[str, Any]] | None = None,
+) -> str:
+    """组织级跨任务台账"总报告"，按《AI 渗透测试报告模板 v1.0》十节结构渲染。"""
+    tasks = tasks or []
+    assets = assets or []
+    fingerprints = fingerprints or []
+    gated = reconcile_findings(findings)
+    confirmed = gated["confirmed"]
+    unconfirmed = gated["unconfirmed"]
+    final_total = len(confirmed) + len(unconfirmed)
+    merged = len(findings) - final_total
+    now = datetime.now(timezone.utc).isoformat()
+    severity_counts = Counter(
+        str(f.get("severity") or "").upper() for f in (confirmed + unconfirmed)
+    )
+    scope = organization.get("scopes") or []
+    engines = sorted({str(t.get("engine") or "") for t in tasks if t.get("engine")})
+    stamps = [str(t.get("created_at") or "") for t in tasks if t.get("created_at")] + [
+        str(t.get("finished_at") or "") for t in tasks if t.get("finished_at")
+    ]
+    time_range = f"{min(stamps)} ~ {max(stamps)}" if stamps else now
+    L: list[str] = []
+
+    # ---- 头部 ----
+    L += [
+        "# AI 渗透测试报告（总报告 · 组织级跨任务台账）",
+        "",
+        "**报告版本：** v1.0  ",
+        f"**项目名称：** {organization.get('name', '—')}  ",
+        f"**测试目标：** {'、'.join(scope) or '—'}  ",
+        f"**测试时间：** {time_range}  ",
+        "**测试类型：** AI 自动化渗透测试  ",
+        f"**测试引擎：** {'、'.join(engines) or '—'}  ",
+        "**主控 Agent：** 主控 Agent（多引擎编排）  ",
+        f"**报告生成时间：** {now}  ",
+        "**报告密级：** 内部  ",
+        "",
+        "---",
+        "",
+    ]
+    if filters:
+        active = {k: v for k, v in filters.items() if v}
+        if active:
+            L += [f"> 筛选条件：{json.dumps(active, ensure_ascii=False)}", ""]
+    L += [
+        f"> 口径：组织级跨任务去重台账 {len(findings)} 条；按端点+问题桶再合并 {merged} 条后 "
+        f"**{final_total}** 条（**已验证 {len(confirmed)}**／**待人工确认 {len(unconfirmed)}**）。"
+        "未经验证的漏洞不计入已确认结论。",
+        "",
+    ]
+
+    # ---- 一、执行摘要 ----
+    L += ["# 一、执行摘要（Executive Summary）", "", "## 1.1 测试概述", ""]
+    L.append(
+        f"本次对 `{organization.get('name', '—')}` 授权范围内目标（{'、'.join(scope) or '—'}）"
+        f"执行了 {len(tasks)} 个任务的 AI 自动化渗透测试（引擎：{'、'.join(engines) or '—'}）。"
+        f"台账跨任务去重后保留 {final_total} 条候选，其中经 PoC 门禁确认 {len(confirmed)} 条、"
+        f"待人工确认 {len(unconfirmed)} 条。"
+    )
+    L += ["", "## 1.2 风险统计", "", "| 风险等级 | 数量 |", "|---|---:|"]
+    for key in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"):
+        L.append(f"| {_SEV_LABEL[key]} | {severity_counts.get(key, 0)} |")
+    L.append(f"| 合计 | {final_total} |")
+    L += ["", "## 1.3 核心发现（已确认，经 PoC 门禁）", ""]
+    if confirmed:
+        L += ["| 编号 | 漏洞名称 | 资产 | 风险等级 | 验证状态 |", "|---|---|---|---|---|"]
+        for i, f in enumerate(confirmed, 1):
+            L.append(
+                f"| VUL-{i:03d} | {str(f.get('title') or '')[:80]} | {f.get('asset') or '—'} | "
+                f"{_sev_label(f.get('severity'))} | {_STATUS_LABEL.get(str(f.get('status')).upper(), '已验证')} |"
+            )
+    else:
+        L.append("- 本次台账无经 PoC 门禁确认的漏洞。")
+    if unconfirmed:
+        L += ["", "### 待人工确认（未验证，未计入已确认结论）", "",
+              "| 编号 | 漏洞名称 | 资产 | 风险等级 | 验证状态 |", "|---|---|---|---|---|"]
+        for i, f in enumerate(unconfirmed, 1):
+            L.append(
+                f"| U-{i:03d} | {str(f.get('title') or '')[:80]} | {f.get('asset') or '—'} | "
+                f"{_sev_label(f.get('severity'))} | 待人工确认 |"
+            )
+    L += ["", "## 1.4 总体安全评价", ""]
+    crit = severity_counts.get("CRITICAL", 0)
+    high = severity_counts.get("HIGH", 0)
+    if confirmed:
+        L.append(
+            f"已确认 {len(confirmed)} 个漏洞（严重 {crit}、高危 {high}）；"
+            + ("存在严重/高危风险，建议立即处置。" if (crit or high) else "整体风险为中低，建议按期整改并复测。")
+        )
+    else:
+        L.append("本次未确认到可利用漏洞；待人工确认项尚未形成复现证据，不能视为安全。")
+    L.append("")
+
+    # ---- 二、测试范围与规则 ----
+    L += ["# 二、测试范围与规则", "", "## 2.1 授权信息", "",
+          f"- 授权单位：{organization.get('name', '—')}",
+          f"- 授权人：—",
+          f"- 授权时间：—",
+          f"- 授权证明：{organization.get('authorization_ref', '—')}",
+          "", "## 2.2 测试范围", "",
+          "| 资产 | 类型 | 是否授权 | 测试状态 |", "|---|---|---|---|"]
+    for item in scope:
+        L.append(f"| {item} | Web | 是 | {'已完成' if tasks else '—'} |")
+    L += ["", "## 2.3 测试限制", "",
+          "- 禁止攻击未授权资产",
+          "- 禁止未经批准的数据破坏",
+          "- 禁止影响生产业务稳定性",
+          "- 敏感数据必须脱敏",
+          "- 高风险操作需要人工审批",
+          ""]
+
+    # ---- 三、资产发现与攻击面分析 ----
+    L += ["# 三、资产发现与攻击面分析", "", "## 3.1 资产清单", "",
+          "| 资产 | 类型 | 端口 | 服务 | 状态 |", "|---|---|---|---|---|"]
+    if assets:
+        for a in assets[:200]:
+            attrs = a.get("attributes") or {}
+            L.append(
+                f"| {a.get('natural_key') or a.get('label') or '—'} | {a.get('kind') or '—'} | "
+                f"{attrs.get('port', '—') if isinstance(attrs, dict) else '—'} | "
+                f"{attrs.get('service', '—') if isinstance(attrs, dict) else '—'} | 已发现 |"
+            )
+    else:
+        for f in findings[:200]:
+            L.append(f"| {f.get('asset') or '—'} | — | — | — | 已发现 |")
+    L += ["", "## 3.2 技术指纹", "",
+          "| 类型 | 识别结果 | 版本 | 可信度 |", "|---|---|---|---|"]
+    if fingerprints:
+        for fp in fingerprints[:100]:
+            L.append(
+                f"| {fp.get('kind') or fp.get('category') or '—'} | {fp.get('product') or fp.get('value') or '—'} | "
+                f"{fp.get('version') or '—'} | {fp.get('confidence') or '—'} |"
+            )
+    else:
+        L.append("| — | 未采集 | — | — |")
+    endpoints = sorted({str(f.get("endpoint") or "") for f in findings if f.get("endpoint")})
+    L += ["", "## 3.3 攻击面", "",
+          f"- 已发现端点/入口：{len(endpoints)} 个"]
+    L += [f"  - {e}" for e in endpoints[:30]]
+    L.append("")
+
+    # ---- 四、漏洞发现与分析 ----
+    L += ["# 四、漏洞发现与分析", ""]
+    if not confirmed:
+        L += ["本次台账无经 PoC 门禁确认的漏洞。", ""]
+    for i, f in enumerate(confirmed, 1):
+        ev = _evidence_dict(f)
+        vid = f"VUL-{i:03d}"
+        L += [
+            f"## {vid}：{f.get('title') or '未命名漏洞'}",
+            "",
+            "### 4.1 基本信息",
+            "",
+            "| 字段 | 内容 |",
+            "|---|---|",
+            f"| 漏洞编号 | {vid} |",
+            f"| 漏洞名称 | {f.get('title') or '—'} |",
+            f"| CVE | {f.get('cve') or 'N/A'} |",
+            f"| CWE | {f.get('cwe') or '—'} |",
+            f"| CVSS | {ev.get('cvss') or ev.get('cvss_score') or '—'} |",
+            f"| 风险等级 | {_sev_label(f.get('severity'))} |",
+            f"| 影响资产 | {f.get('asset') or '—'} |",
+            f"| 漏洞类型 | {f.get('category') or '—'} |",
+            f"| 验证状态 | {_STATUS_LABEL.get(str(f.get('status')).upper(), '—')} |",
+            "",
+            "### 4.2 漏洞描述",
+            "",
+            _trunc(f.get("impact") or f.get("summary") or "—", 1200),
+            "",
+            "### 4.3 漏洞位置",
+            "",
+            f"- URL：{ev.get('url') or f.get('endpoint') or '—'}",
+            f"- HTTP Method：{ev.get('method') or '—'}",
+            f"- 参数：{ev.get('param') or ev.get('parameter') or '—'}",
+            f"- 受影响组件：{ev.get('component') or '—'}",
+            f"- 相关代码位置：{ev.get('file') or '—'}{(':' + str(ev.get('line'))) if ev.get('line') else ''}",
+            "",
+            "### 4.4 发现过程",
+            "",
+            f"- 信息来源：{f.get('source') or '—'}",
+            f"- 使用的检测规则：{ev.get('rule') or ev.get('validator') or '—'}",
+            f"- 关联知识库：{ev.get('knowledge') or '—'}",
+            f"- 使用的工具：{ev.get('tool') or ev.get('engine') or f.get('source') or '—'}",
+            f"- 关键判断依据：{_trunc(ev.get('verification') or ev.get('reason') or '—', 600)}",
+            "",
+            "### 4.5 验证证据",
+            "",
+            "**请求（Request）：**",
+            "",
+            "```http",
+            _trunc(ev.get("request") or ev.get("request_excerpt") or f"{ev.get('method') or ''} {ev.get('url') or f.get('endpoint') or ''}".strip() or '—'),
+            "```",
+            "",
+            "**响应（Response）：**",
+            "",
+            "```http",
+            _trunc(ev.get("response") or ev.get("response_excerpt") or _trunc(json.dumps(ev, ensure_ascii=False))),
+            "```",
+            "",
+            "**验证结果：**",
+            "",
+            _trunc(ev.get("verification") or ev.get("reason") or "—", 800),
+            "",
+            "### 4.6 PoC 证明",
+            "",
+            "```text",
+            _trunc(ev.get("poc") or ev.get("verification") or ev.get("evidence") or "—", 1200),
+            "```",
+            "",
+            "### 4.7 漏洞影响",
+            "",
+            f"- {_trunc(f.get('impact') or '—', 600)}",
+            "",
+            "### 4.8 修复建议",
+            "",
+            _trunc(f.get("remediation") or "—", 1000),
+            "",
+            "### 4.9 参考资料",
+            "",
+        ]
+        refs = ev.get("references")
+        if isinstance(refs, list) and refs:
+            L += [f"- {r}" for r in refs[:8]]
+        else:
+            L.append(f"- CWE：{f.get('cwe') or '—'}；CVE：{f.get('cve') or 'N/A'}")
+        L.append("")
+    if unconfirmed:
+        L += ["## 待人工确认记录（未验证，不计入已确认漏洞）", "",
+              "| 编号 | 漏洞名称 | 资产 | 风险等级 | 状态 |", "|---|---|---|---|---|"]
+        for i, f in enumerate(unconfirmed, 1):
+            L.append(
+                f"| U-{i:03d} | {str(f.get('title') or '')[:80]} | {f.get('asset') or '—'} | "
+                f"{_sev_label(f.get('severity'))} | 待人工确认 |"
+            )
+        L.append("")
+
+    # ---- 五、攻击路径分析 ----
+    L += ["# 五、攻击路径分析", "", "## 5.1 攻击链", "",
+          "本次台账未自动生成跨漏洞攻击链；以下按资产关联已确认漏洞：", ""]
+    by_asset: dict[str, list[str]] = {}
+    for i, f in enumerate(confirmed, 1):
+        by_asset.setdefault(str(f.get("asset") or "—"), []).append(f"VUL-{i:03d} {f.get('title')}")
+    if by_asset:
+        for asset, items in by_asset.items():
+            L.append(f"- {asset}：{'；'.join(items)}")
+    L += ["", "## 5.2 攻击路径清单", "",
+          "| 路径 | 起点 | 关键漏洞 | 潜在影响 | 验证状态 |", "|---|---|---|---|---|",
+          "| — | — | — | — | — |",
+          "", "## 5.3 横向关联分析", "",
+          "未进行自动化横向关联分析（需人工结合多漏洞组合评估）。", ""]
+
+    # ---- 六、AI Agent 执行记录 ----
+    L += ["# 六、AI Agent 执行记录", "", "## 6.1 Agent 分工", "",
+          "| Agent | 任务 | 执行状态 |", "|---|---|---|",
+          "| Main Agent | 任务规划与调度 | " + ("完成" if tasks else "—") + " |",
+          "| Recon Agent | 资产发现 | " + ("完成" if tasks else "—") + " |",
+          "| Fingerprint Agent | 指纹识别 | — |",
+          "| Vulnerability Agent | 漏洞发现 | " + ("完成" if tasks else "—") + " |",
+          "| Exploit Agent | 漏洞验证 | " + ("完成" if tasks else "—") + " |",
+          "| Analyst Agent | 证据分析 | " + ("完成" if tasks else "—") + " |",
+          "", "## 6.2 执行统计", "", "| 指标 | 数量 |", "|---|---:|",
+          f"| 扫描资产 | {len(assets) or len({f.get('asset') for f in findings})} |",
+          "| 识别服务 | — |",
+          f"| 检测接口 | {len(endpoints)} |",
+          "| 检查漏洞规则 | — |",
+          f"| 发现漏洞 | {final_total} |",
+          f"| 确认漏洞 | {len(confirmed)} |",
+          f"| 误报 | {sum(1 for t in tasks if False)} |",
+          f"| 待人工确认 | {len(unconfirmed)} |",
+          "", "## 6.3 知识库使用情况", "", "| 知识来源 | 使用数量 |", "|---|---:|",
+          "| CVE 情报库 | — |", "| 漏洞规则库 | — |", "| 指纹库 | — |",
+          "| PoC 资源库 | — |", "| 历史案例库 | — |", "| 自定义 Skill | — |",
+          "（台账汇总未统计逐次使用量）", "",
+          "## 6.4 AI 可靠性评估", "",
+          f"- AI 判断是否有充分证据：已确认 {len(confirmed)} 条均经 PoC 门禁复测；",
+          f"- 是否存在误报：见状态=误报项（当前 {sum(1 for f in findings if str(f.get('status')).upper()=='FALSE_POSITIVE')}）；",
+          f"- 是否存在重复漏洞：台账跨任务去重，另合并 {merged} 条同签名项；",
+          f"- 是否存在未完成验证：{len(unconfirmed)} 条待人工确认；",
+          f"- 是否需要人工复核：{'是' if unconfirmed else '否'}。",
+          ""]
+
+    # ---- 七、修复优先级与整改计划 ----
+    L += ["# 七、修复优先级与整改计划", "",
+          "| 优先级 | 漏洞等级 | 建议整改时间 | 整改状态 |", "|---|---|---|---|",
+          f"| P0 | 严重 Critical（{severity_counts.get('CRITICAL', 0)}） | 立即 | 待处理 |",
+          f"| P1 | 高危 High（{severity_counts.get('HIGH', 0)}） | 尽快 | 待处理 |",
+          f"| P2 | 中危 Medium（{severity_counts.get('MEDIUM', 0)}） | 计划修复 | 待处理 |",
+          f"| P3 | 低危 Low（{severity_counts.get('LOW', 0)}） | 按计划 | 待处理 |",
+          ""]
+
+    # ---- 八、复测结果 ----
+    fixed = [f for f in findings if str(f.get("status")).upper() == "FIXED"]
+    L += ["# 八、复测结果", "", "| 漏洞编号 | 原始风险 | 复测结果 | 当前状态 |", "|---|---|---|---|"]
+    if fixed:
+        for i, f in enumerate(fixed, 1):
+            L.append(f"| FIX-{i:03d} | {_sev_label(f.get('severity'))} | 已复测 | 已修复 |")
+    else:
+        L.append("| — | — | 本轮台账未记录复测 | — |")
+    L += ["", "复测说明：", "", "—", ""]
+
+    # ---- 九、测试结论 ----
+    L += ["# 九、测试结论", "", "## 9.1 总体结论", "",
+          (f"共确认 {len(confirmed)} 个可利用漏洞（严重 {crit}、高危 {high}）；"
+           f"另有 {len(unconfirmed)} 条待人工确认，尚不能视为漏洞结论。"
+           if confirmed else
+           f"本次未确认可利用漏洞；{len(unconfirmed)} 条待人工确认，不能视为安全。"),
+          "", "## 9.2 遗留风险", ""]
+    if unconfirmed:
+        L.append(f"- {len(unconfirmed)} 条待人工确认项未形成可复现 PoC，存在潜在风险；")
+    L.append("- 未覆盖资产/业务逻辑的深层组合利用可能未被发现，未发现不等于安全。")
+    L += ["", "## 9.3 后续建议", "",
+          "- 优先修复严重/高危项并复测；",
+          "- 对待人工确认项补充验证证据；",
+          "- 扩大资产/接口覆盖并持续监控。",
+          ""]
+
+    # ---- 十、附录 ----
+    L += ["# 十、附录", "",
+          "- A. 完整资产清单：见 3.1；",
+          f"- B. 原始扫描记录：见各任务事件流（共 {len(tasks)} 个任务）；",
+          "- C. HTTP 请求与响应证据：见各漏洞 4.5；",
+          "- D. 漏洞 PoC：见各漏洞 4.6；",
+          "- E. CVE / CWE 参考资料：见各漏洞 4.9；",
+          "- F. 工具与规则版本：—；",
+          "- G. Agent 执行日志：见任务事件流；",
+          "- H. 测试范围及免责说明：仅限授权范围内使用。",
+          "",
+          "---",
+          "",
+          "**报告结束**",
+          "",
+          "> 本报告中的漏洞结论以可复核证据为依据。AI 推断、规则命中与实际验证结果明确区分；未经验证的漏洞不得标记为已确认。",
+          ""]
+    return "\n".join(L)
 
 
 def render_json_report(

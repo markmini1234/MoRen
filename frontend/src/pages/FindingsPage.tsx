@@ -21,7 +21,6 @@ export function FindingsPage({
   organizationId,
   findings,
   overview,
-  activeTask,
   onOpenFinding,
 }: FindingsPageProps) {
   const [pagedFindings, setPagedFindings] = useState(findings);
@@ -133,10 +132,22 @@ export function FindingsPage({
         title="成果与资产"
         description="统一管理去重后的漏洞清单与资产指纹；每次任务的原始证据仍然完整保留。"
         actions={
-          activeTask?.status === "COMPLETED" ? (
-            <a className="btn btn-gold" href={`/api/tasks/${activeTask.id}/report`}>
+          organizationId ? (
+            <a
+              className="btn btn-gold"
+              href={`/api/organizations/${organizationId}/findings-report${
+                (() => {
+                  const params = new URLSearchParams();
+                  if (applied.severity !== "ALL") params.set("severity", applied.severity);
+                  if (applied.status !== "ALL") params.set("status", applied.status);
+                  if (applied.query) params.set("query", applied.query);
+                  const qs = params.toString();
+                  return qs ? `?${qs}` : "";
+                })()
+              }`}
+            >
               <Download size={15} />
-                导出 Markdown 报告
+              导出 Markdown 报告
             </a>
           ) : undefined
         }

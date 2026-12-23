@@ -115,7 +115,12 @@ from .models import (
     TaskCreate,
     TaskSteeringCreate,
 )
-from .report import render_json_report, render_markdown_report, render_sarif_report
+from .report import (
+    render_json_report,
+    render_ledger_markdown_report,
+    render_markdown_report,
+    render_sarif_report,
+)
 from .scheduler import run_due_schedules, schedule_time
 from .scope import extract_targets, validate_targets
 from .security import (
@@ -1371,6 +1376,47 @@ async def export_task_report(
         report,
         media_type="text/markdown; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{task_id}-report.md"'},
+    )
+
+
+@app.get("/api/organizations/{organization_id}/findings-report")
+async def export_org_findings_report(
+    organization_id: str,
+    severity: str | None = Query(default=None),
+    status: str | None = Query(default=None),
+    query: str | None = Query(default=None),
+) -> Response:
+    organization = get_organization(organization_id)
+    if not organization:
+        raise HTTPException(status_code=404, detail="授权单位不存在")
+    findings, _total = list_findings_page(
+        limit=100000,
+        offset=0,
+        organization_id=organization_id,
+        severity=severity,
+        status=status,
+        query=query,
+        deduplicate=True,
+    )
+    tasks = list_tasks(limit=500, organization_id=organization_id)
+    assets = list_asset_inventory(organization_id, limit=500).get("items", [])
+    fingerprints = list_fingerprint_observations(organization_id=organization_id)
+    report = render_ledger_markdown_report(
+        organization,
+        findings,
+        filters={"severity": severity, "status": status, "query": query},
+        tasks=tasks,
+        assets=assets,
+        fingerprints=fingerprints,
+    )
+    return PlainTextResponse(
+        report,
+        media_type="text/markdown; charset=utf-8",
+        headers={
+            "Content-Disposition": (
+                f'attachment; filename="organization-{organization_id}-ledger-report.md"'
+            )
+        },
     )
 
 

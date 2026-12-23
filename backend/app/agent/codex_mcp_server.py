@@ -21,7 +21,14 @@ from ..agent.request_policy import (
     request_is_destructive_read,
 )
 from ..scope import target_is_authorized
-from ..store import get_settings, get_task, list_findings, upsert_finding
+from ..store import (
+    get_auth_profile_secret,
+    get_settings,
+    get_task,
+    list_auth_profiles,
+    list_findings,
+    upsert_finding,
+)
 from ..tool_guard import evaluate_tool_guard
 from ..traffic_store import list_traffic_page, record_traffic_exchange
 from ..finding_dedupe import canonical_finding_fingerprint
@@ -40,6 +47,72 @@ def _task() -> dict[str, Any]:
 # 复用，避免模型手抄超长 JWT 导致字符损坏。进程随单次 Codex 任务存活。
 _SESSIONS: dict[str, dict[str, Any]] = {}
 _SESSION_SEQ = [0]
+
+DEFAULT_BROWSER_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+def _new_session(
+    headers: dict[str, str] | None = None,
+    cookies: dict[str, str] | None = None,
+) -> str:
+    _SESSION_SEQ[0] += 1
+    session_id = f"s{_SESSION_SEQ[0]}"
+    _SESSIONS[session_id] = {
+        "headers": dict(headers or {}),
+        "cookies": dict(cookies or {}),
+    }
+    return session_id
+
+
+def _parse_cookie_header(value: str) -> dict[str, str]:
+    cookies: dict[str, str] = {}
+    for part in str(value or "").split(";"):
+        if "=" not in part:
+            continue
+        name, _, cookie_value = part.partition("=")
+        name = name.strip()
+        if name:
+            cookies[name] = cookie_value.strip()
+    return cookies
+
+
+def _profile_sessions(task: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """把授权单位下预置的认证身份转换成可复用 session（含 Cookie/自定义头）。"""
+    sessions: dict[str, dict[str, Any]] = {}
+    try:
+        profiles = list_auth_profiles(organization_id=task["organization_id"])
+    except Exception:  # noqa: BLE001 - 配置读取失败不影响匿名探测
+        return sessions
+    for profile in profiles:
+        secret = get_auth_profile_secret(str(profile["id"])) or {}
+        headers: dict[str, str] = {}
+        cookies: dict[str, str] = {}
+        for name, value in (secret.get("secret_headers") or {}).items():
+            if str(name).lower() == "cookie":
+                cookies.update(_parse_cookie_header(str(value)))
+            else:
+                headers[str(name)] = str(value)
+        sessions[f"auth:{profile['id']}"] = {
+            "headers": headers,
+            "cookies": cookies,
+            "name": str(profile.get("name") or ""),
+            "role": str(profile.get("role") or ""),
+        }
+    return sessions
+
+
+def _resolve_session(task: dict[str, Any], session_id: str) -> dict[str, Any] | None:
+    if not session_id:
+        return None
+    if session_id in _SESSIONS:
+        return _SESSIONS[session_id]
+    for key, session in _profile_sessions(task).items():
+        if session_id == key or session.get("name") == session_id:
+            return session
+    return None
 
 
 def _extract_token(data: Any) -> str:
@@ -103,22 +176,33 @@ def _tool_defs() -> list[dict[str, Any]]:
                     },
                     "session": {
                         "type": "string",
-                        "description": "login 返回的会话句柄，自动带上对应 Authorization/Cookie",
+                        "description": "会话句柄：login 返回，或 probe 自动保存 Set-Cookie 后返回，自动带上对应 Authorization/Cookie",
                     },
                     "token": {"type": "string"},
                     "body": {"type": "object"},
+                    "body_offset": {
+                        "type": "integer",
+                        "description": "读取响应正文的起始字符偏移，默认 0；大响应可分段读取",
+                    },
+                    "body_limit": {
+                        "type": "integer",
+                        "description": "本次返回的正文字符数上限，默认 4000，最大 20000",
+                    },
                 },
                 "required": ["path"],
             },
         },
         {
             "name": "login",
-            "description": "用用户名/口令登录（自动尝试常见登录路径），返回可复用的 session 句柄。",
+            "description": "用用户名/口令登录（自动尝试常见登录路径，可指定 path/headers/totp），返回可复用的 session 句柄。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "username": {"type": "string"},
                     "password": {"type": "string"},
+                    "totp": {"type": "string", "description": "可选：管理员登录所需的一次性验证码"},
+                    "path": {"type": "string", "description": "可选：显式指定登录接口路径"},
+                    "headers": {"type": "object", "description": "可选：附加请求头"},
                 },
                 "required": ["username", "password"],
             },
@@ -209,9 +293,11 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         cookies: dict[str, str] = {}
         session_id = str(args.get("session") or "").strip()
         if session_id:
-            session = _SESSIONS.get(session_id)
+            session = _resolve_session(task, session_id)
             if not session:
-                return {"error": f"未知 session={session_id}，请先 login 取得 session"}
+                return {
+                    "error": f"未知 session={session_id}，请先 login、用 probe 自动建立会话，或使用 get_state 返回的 auth:<id>"
+                }
             headers.update(session.get("headers") or {})
             cookies.update(session.get("cookies") or {})
         token = str(args.get("token") or "")
@@ -221,6 +307,7 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         if isinstance(extra_headers, dict):
             for key, value in extra_headers.items():
                 headers[str(key)] = str(value)
+        headers.setdefault("User-Agent", DEFAULT_BROWSER_UA)
 
         query = args.get("query")
         params = query if isinstance(query, dict) else None
@@ -297,42 +384,100 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             content_type=resp.headers.get("content-type", ""),
             request_headers=request_headers_meta,
         )
+        resp_cookies = {str(k): str(v) for k, v in resp.cookies.items()}
+        response_session = session_id
+        if resp_cookies:
+            if response_session and response_session in _SESSIONS:
+                _SESSIONS[response_session]["cookies"].update(resp_cookies)
+            else:
+                response_session = _new_session(cookies=resp_cookies)
+        text = resp.text
+        offset = max(0, int(args.get("body_offset") or 0))
+        limit = int(args.get("body_limit") or 4000)
+        limit = min(max(limit, 200), 20000)
         return {
             "status": resp.status_code,
-            "body": resp.text[:4000],
             "url": effective_url,
             "exchange_id": exchange["id"],
+            "headers": {str(k): str(v) for k, v in resp.headers.items()},
+            "body": text[offset : offset + limit],
+            "body_total_length": len(text),
+            "body_offset": offset,
+            "body_truncated": offset + limit < len(text),
+            "session": response_session or None,
         }
     if name == "login":
         username = str(args.get("username", "") or "")
         password = str(args.get("password", "") or "")
+        totp = str(args.get("totp", "") or "")
+        explicit_path = str(args.get("path", "") or "").strip()
+        login_headers: dict[str, str] = {}
+        extra_headers = args.get("headers")
+        if isinstance(extra_headers, dict):
+            for key, value in extra_headers.items():
+                login_headers[str(key)] = str(value)
+        login_headers.setdefault("User-Agent", DEFAULT_BROWSER_UA)
         token = ""
         used_path = ""
         cookies: dict[str, str] = {}
         last_status = 0
+        last_body = ""
+        attempts: list[dict[str, Any]] = []
         candidate_paths = (
-            "/rest/user/login",
-            "/users/v1/login",
-            "/api/auth/login",
-            "/api/login",
-            "/auth/login",
-            "/login",
-            "/signin",
+            (explicit_path,)
+            if explicit_path
+            else (
+                "/api/v1/auth/login",
+                "/api/v1/login",
+                "/api/auth/login",
+                "/api/login",
+                "/auth/login",
+                "/rest/user/login",
+                "/users/v1/login",
+                "/login",
+                "/signin",
+            )
         )
+        body_variants: list[dict[str, str]] = []
+        if totp:
+            body_variants = [
+                {"email": username, "password": password, "totp": totp},
+                {"username": username, "password": password, "totp": totp},
+            ]
+        else:
+            body_variants = [
+                {"email": username, "password": password},
+                {"username": username, "password": password},
+            ]
         with httpx.Client(timeout=10.0, follow_redirects=False) as client:
             for login_path in candidate_paths:
                 url = f"{target}{login_path}"
                 if not target_is_authorized(url, scopes):
                     continue
-                for body_variant in (
-                    {"email": username, "password": password},
-                    {"username": username, "password": password},
-                ):
+                for body_variant in body_variants:
                     try:
-                        resp = client.post(url, json=body_variant)
-                    except httpx.HTTPError:
+                        resp = client.post(url, json=body_variant, headers=login_headers)
+                    except httpx.HTTPError as exc:
+                        attempts.append({"path": login_path, "error": str(exc)[:200]})
                         continue
                     last_status = resp.status_code
+                    last_body = resp.text[:800]
+                    record_traffic_exchange(
+                        task_id=task_id,
+                        organization_id=task["organization_id"],
+                        tool_id="codex",
+                        method="POST",
+                        url=url,
+                        response_status=resp.status_code,
+                        response_headers=dict(resp.headers),
+                        response_body=resp.content,
+                        response_truncated=False,
+                        duration_ms=0,
+                        content_type=resp.headers.get("content-type", ""),
+                        request_headers={"authorization": "<redacted>"}
+                        if totp
+                        else {},
+                    )
                     data: Any = {}
                     if resp.headers.get("content-type", "").startswith(
                         "application/json"
@@ -342,7 +487,17 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                         except ValueError:
                             data = {}
                     token = _extract_token(data)
-                    resp_cookies = dict(resp.cookies)
+                    resp_cookies = {str(k): str(v) for k, v in resp.cookies.items()}
+                    attempts.append(
+                        {
+                            "path": login_path,
+                            "field": "totp" if totp else ("email" if "email" in body_variant else "username"),
+                            "status": resp.status_code,
+                            "code": str((data.get("error") or {}).get("code") or "")
+                            if isinstance(data, dict) and isinstance(data.get("error"), dict)
+                            else "",
+                        }
+                    )
                     if token or resp_cookies:
                         used_path = login_path
                         cookies = resp_cookies
@@ -354,42 +509,49 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 "got_token": False,
                 "session": None,
                 "status": last_status,
+                "body": last_body,
+                "attempts": attempts[-8:],
                 "reason": "所有候选登录路径均未返回令牌或 Cookie",
             }
-        _SESSION_SEQ[0] += 1
-        session_id = f"s{_SESSION_SEQ[0]}"
-        headers: dict[str, str] = {}
+        session_headers: dict[str, str] = {}
         if token:
-            headers["Authorization"] = f"Bearer {token}"
-        _SESSIONS[session_id] = {
-            "headers": headers,
-            "cookies": cookies,
-            "path_used": used_path,
-            "username": username,
-        }
+            session_headers["Authorization"] = f"Bearer {token}"
+        session_id = _new_session(headers=session_headers, cookies=cookies)
         return {
             "got_token": bool(token),
             "session": session_id,
             "auth_kind": "bearer" if token else "cookie",
             "path_used": used_path,
-            "token": token,
+            "status": last_status,
+            "body": last_body,
+            "attempts": attempts[-8:],
         }
     if name == "report_finding":
-        endpoint = str(args.get("endpoint", ""))
-        token = _PATH_TOKEN.search(endpoint)
-        template = token.group(0).rstrip("。.;；") if token else ""
+        raw_endpoint = str(args.get("endpoint") or "")
+        endpoint = re.sub(
+            r"^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+",
+            "",
+            raw_endpoint.strip(),
+            flags=re.IGNORECASE,
+        )
+        if "://" in endpoint:
+            match_path = urlsplit(endpoint).path or "/"
+        else:
+            token_match = _PATH_TOKEN.search(endpoint)
+            match_path = token_match.group(0) if token_match else endpoint
+        match_path = match_path.rstrip("。.;；")
         matched: dict[str, Any] | None = None
-        if template:
+        if match_path:
             for row in reversed(_codex_traffic(task_id)):
                 path = urlsplit(str(row.get("url") or "")).path or "/"
-                if _template_matches_path(template, path):
+                if _template_matches_path(match_path, path):
                     matched = row
                     break
         exchange_id = str(matched.get("id") or "") if matched else ""
         evidence = {
             "evidence_kind": "web",
             "method": matched.get("method", "") if matched else "",
-            "url": matched.get("url", endpoint) if matched else endpoint,
+            "url": matched.get("url", raw_endpoint) if matched else raw_endpoint,
             "status": int(matched.get("response_status") or 0) if matched else 0,
             "headers": {},
             "verification": str(args.get("evidence", "")),
@@ -418,17 +580,59 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             source="Codex Agent",
             fingerprint=fingerprint,
         )
-        return {"saved": True, "finding_id": saved["id"], "has_evidence": bool(exchange_id)}
+        return {
+            "saved": True,
+            "finding_id": saved["id"],
+            "has_evidence": bool(exchange_id),
+            "matched_exchange": exchange_id,
+        }
     if name == "get_state":
         traffic = _codex_traffic(task_id)
         findings = [
             f for f in list_findings(task_id=task_id, limit=200)
             if str(f.get("source") or "") == "Codex Agent"
         ]
+        endpoints: list[dict[str, Any]] = []
+        seen: set[tuple[str, str, int]] = set()
+        for row in reversed(traffic):
+            path = urlsplit(str(row.get("url") or "")).path or "/"
+            key = (
+                str(row.get("method") or ""),
+                path,
+                int(row.get("response_status") or 0),
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            endpoints.append(
+                {"method": key[0], "path": key[1], "status": key[2]}
+            )
+            if len(endpoints) >= 40:
+                break
+        profile_sessions = _profile_sessions(task)
+        session_list = [
+            {
+                "session": session_id,
+                "name": session.get("name") or "",
+                "role": session.get("role") or "",
+                "source": "auth_profile",
+            }
+            for session_id, session in profile_sessions.items()
+        ]
+        session_list.extend(
+            {"session": session_id, "name": "", "role": "", "source": "runtime"}
+            for session_id in sorted(_SESSIONS)
+        )
         return {
             "traffic_count": len(traffic),
+            "endpoints": endpoints,
+            "sessions": session_list,
             "findings": [
-                {"title": f.get("title"), "endpoint": f.get("endpoint")}
+                {
+                    "title": f.get("title"),
+                    "endpoint": f.get("endpoint"),
+                    "status": f.get("status"),
+                }
                 for f in findings
             ],
         }
