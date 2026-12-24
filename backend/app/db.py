@@ -128,6 +128,7 @@ CREATE TABLE IF NOT EXISTS settings (
   max_runtime_seconds INTEGER NOT NULL DEFAULT 0,
   max_model_calls INTEGER NOT NULL DEFAULT 0,
   auto_approve_session INTEGER NOT NULL DEFAULT 1,
+  codex_timeout_seconds INTEGER NOT NULL DEFAULT 3600,
   updated_at TEXT NOT NULL
 );
 

@@ -709,6 +709,7 @@ export const endpoints = {
     max_model_calls: number;
     worker_count?: number;
     auto_approve_session?: boolean;
+    codex_timeout_seconds?: number;
   }) =>
     api<ModelSettings>("/api/settings", {
       method: "PUT",

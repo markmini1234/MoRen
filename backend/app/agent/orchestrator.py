@@ -8514,13 +8514,17 @@ class NativeOrchestrator:
                         str(item.get("command") or item.get("command_line") or "")[:400],
                     )
 
-            timeout_seconds = int(
-                (task.get("task_config") or {}).get(
-                    "codex_timeout_seconds", 1200
-                )
-                or 1200
-            )
             platform_settings = get_settings(include_secret=True)
+            task_timeout = int(
+                (task.get("task_config") or {}).get("codex_timeout_seconds")
+                or ((task.get("task_config") or {}).get("budget") or {}).get(
+                    "codex_timeout_seconds"
+                )
+                or 0
+            )
+            timeout_seconds = task_timeout or int(
+                platform_settings.get("codex_timeout_seconds") or 3600
+            )
             codex_model = resolve_codex_model(
                 str(platform_settings.get("model_name") or "")
             )
@@ -8707,6 +8711,8 @@ class NativeOrchestrator:
             )
             started_ts = time.monotonic()
             stop_reason = "done"
+            timed_out_passes = 0
+            force_summary = False
             first_timeout = (
                 max(30, min(timeout_seconds, total_budget))
                 if total_budget
@@ -8753,8 +8759,9 @@ class NativeOrchestrator:
                     thread_id = str(result.get("thread_id") or "") or thread_id
                     passes_done += 1
                     if result.get("timed_out"):
+                        timed_out_passes += 1
+                        force_summary = True
                         stop_reason = "timeout"
-                        break
                     continue
                 queue_ids, queue_note = _pending_codex_queue()
                 if queue_ids and queued_passes < 5:
@@ -8776,14 +8783,21 @@ class NativeOrchestrator:
                     thread_id = str(result.get("thread_id") or "") or thread_id
                     passes_done += 1
                     if result.get("timed_out"):
+                        timed_out_passes += 1
+                        force_summary = True
                         stop_reason = "timeout"
-                        break
                     continue
                 if result.get("timed_out"):
+                    timed_out_passes += 1
+                    force_summary = True
                     stop_reason = "timeout"
+                    if passes_done >= max_passes or timed_out_passes >= max_passes:
+                        break
+                    result = {**result, "timed_out": False}
+                if passes_done >= max_passes:
                     break
-                if passes_done >= max_passes or not thread_id:
-                    stop_reason = "covered" if not thread_id else stop_reason
+                if not thread_id and not force_summary:
+                    stop_reason = "covered"
                     break
                 if max_requests:
                     try:
@@ -8801,11 +8815,17 @@ class NativeOrchestrator:
                     break
                 focus = ", ".join(missing) if missing else "挑战清单剩余项"
                 summary_text = _codex_progress_summary(task_id, endpoints)
-                if summarize_between:
+                if summarize_between or force_summary:
+                    timeout_note = (
+                        "上一轮因超时被中断，请从已收集的流量与发现继续，不要重复已报告的问题。\n"
+                        if force_summary
+                        else ""
+                    )
                     head = (
                         f"你接手一个正在进行的长任务（接续上文的全新会话）。目标 {target}。\n"
                         f"{summary_text}\n"
                         "请先查看 get_state 的 sessions 与端点，用已有 session 或 login 重新建立会话再继续。\n"
+                        + timeout_note
                     )
                     resume_for_pass = None
                     mode_note = "摘要续跑"

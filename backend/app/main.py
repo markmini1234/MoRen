@@ -2343,6 +2343,7 @@ async def write_settings(payload: ModelSettingsUpdate) -> dict[str, Any]:
             payload.max_model_calls,
             payload.worker_count,
             payload.auto_approve_session,
+            payload.codex_timeout_seconds,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

@@ -523,6 +523,7 @@ export default function App() {
     max_model_calls: number;
     worker_count?: number;
     auto_approve_session?: boolean;
+    codex_timeout_seconds?: number;
   }): Promise<ModelSettings> {
     const saved = await endpoints.saveSettings(payload);
     setBoot((current) => (current ? { ...current, settings: saved } : current));

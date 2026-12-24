@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 
-LATEST_SCHEMA_VERSION = 35
+LATEST_SCHEMA_VERSION = 36
 
 
 @dataclass(frozen=True)
@@ -868,6 +868,15 @@ FINDING_ATTACHMENT_MIGRATION = Migration(
 )
 
 
+CODEX_TIMEOUT_MIGRATION = Migration(
+    version=36,
+    name="codex_timeout_setting",
+    statements=(
+        "ALTER TABLE settings ADD COLUMN codex_timeout_seconds INTEGER NOT NULL DEFAULT 3600",
+    ),
+)
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     INDEX_MIGRATION,
     DUAL_GRAPH_MIGRATION,
@@ -903,6 +912,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     WORKER_COUNT_MIGRATION,
     REQUEST_BODY_MIGRATION,
     FINDING_ATTACHMENT_MIGRATION,
+    CODEX_TIMEOUT_MIGRATION,
 )
 
 
@@ -931,6 +941,7 @@ def _legacy_columns() -> tuple[tuple[str, str, str], ...]:
         ("settings", "max_runtime_seconds", "INTEGER NOT NULL DEFAULT 180"),
         ("settings", "max_model_calls", "INTEGER NOT NULL DEFAULT 4"),
         ("settings", "auto_approve_session", "INTEGER NOT NULL DEFAULT 1"),
+        ("settings", "codex_timeout_seconds", "INTEGER NOT NULL DEFAULT 3600"),
         ("mcp_servers", "transport", "TEXT NOT NULL DEFAULT 'streamable_http'"),
         ("mcp_servers", "bearer_token_env", "TEXT NOT NULL DEFAULT ''"),
         ("mcp_servers", "headers", "TEXT NOT NULL DEFAULT '{}'"),

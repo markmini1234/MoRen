@@ -405,6 +405,7 @@ class ModelSettingsUpdate(BaseModel):
     max_runtime_seconds: int = Field(default=0, ge=0)
     max_model_calls: int = Field(default=0, ge=0)
     worker_count: int = Field(default=2, ge=1, le=4)
+    codex_timeout_seconds: int = Field(default=3600, ge=60, le=21600)
     auto_approve_session: bool = True
 
     @field_validator("model_base_url")

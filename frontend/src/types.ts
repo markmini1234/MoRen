@@ -636,6 +636,7 @@ export interface ModelSettings {
   max_runtime_seconds: number;
   max_model_calls: number;
   worker_count: number;
+  codex_timeout_seconds: number;
   auto_approve_session?: number;
   updated_at: string;
 }

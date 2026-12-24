@@ -41,6 +41,7 @@ interface SettingsPageProps {
     max_model_calls: number;
     worker_count?: number;
     auto_approve_session?: boolean;
+    codex_timeout_seconds?: number;
   }) => Promise<ModelSettings>;
   onRefresh: () => Promise<void>;
 }
@@ -64,6 +65,9 @@ export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps)
   const [maxRuntime, setMaxRuntime] = useState(settings.max_runtime_seconds);
   const [maxModelCalls, setMaxModelCalls] = useState(settings.max_model_calls);
   const [workerCount, setWorkerCount] = useState(settings.worker_count ?? 2);
+  const [codexTimeout, setCodexTimeout] = useState(
+    settings.codex_timeout_seconds ?? 3600,
+  );
   const [autoApprove, setAutoApprove] = useState(
     settings.auto_approve_session !== 0,
   );
@@ -81,6 +85,7 @@ export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps)
     setMaxRuntime(settings.max_runtime_seconds);
     setMaxModelCalls(settings.max_model_calls);
     setWorkerCount(settings.worker_count ?? 2);
+    setCodexTimeout(settings.codex_timeout_seconds ?? 3600);
     setAutoApprove(settings.auto_approve_session !== 0);
   }, [settings]);
 
@@ -254,6 +259,7 @@ export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps)
         max_runtime_seconds: maxRuntime,
         max_model_calls: maxModelCalls,
         worker_count: workerCount,
+        codex_timeout_seconds: codexTimeout,
         auto_approve_session: autoApprove,
       });
       setBudgetMessage("任务默认预算已保存，将用于后续新任务。");
@@ -561,9 +567,24 @@ export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps)
                 }
               />
             </label>
+            <label className="field">
+              <span>Codex 单轮时长（秒）</span>
+              <input
+                type="number"
+                min={60}
+                max={21600}
+                value={codexTimeout}
+                onChange={(event) =>
+                  setCodexTimeout(
+                    Math.max(60, Math.min(21600, Number(event.target.value) || 3600)),
+                  )
+                }
+              />
+            </label>
           </div>
           <small>
-            0 表示不限制；新建任务默认使用不限预算，只有显式填写正数时才作为上限。并行 Worker 数范围 1–4，默认 2。
+            0 表示不限制；新建任务默认使用不限预算，只有显式填写正数时才作为上限。并行 Worker 数范围 1–4，默认 2；
+            Codex 单轮时长范围 60–21600 秒，默认 3600，超时后会自动转入下一轮补测而不是直接结束。
           </small>
           <label className="field" style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <input

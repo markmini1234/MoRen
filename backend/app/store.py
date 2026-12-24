@@ -1996,6 +1996,7 @@ def update_settings(
     max_model_calls: int,
     worker_count: int = 2,
     auto_approve_session: bool | None = None,
+    codex_timeout_seconds: int = 3600,
 ) -> dict[str, Any]:
     existing = get_settings(include_secret=True)
     key = existing["model_api_key"] if model_api_key is None else model_api_key.strip()
@@ -2012,6 +2013,7 @@ def update_settings(
             max_http_requests = ?, max_runtime_seconds = ?, max_model_calls = ?,
             worker_count = ?,
             auto_approve_session = ?,
+            codex_timeout_seconds = ?,
             updated_at = ?
         WHERE id = 1
         """,
@@ -2024,6 +2026,7 @@ def update_settings(
             max_model_calls,
             max(1, min(4, int(worker_count))),
             approve_value,
+            max(60, int(codex_timeout_seconds)),
             now_iso(),
         ),
     )
@@ -2064,6 +2067,7 @@ def update_settings(
             "max_runtime_seconds": max_runtime_seconds,
             "max_model_calls": max_model_calls,
             "worker_count": max(1, min(4, int(worker_count))),
+            "codex_timeout_seconds": max(60, int(codex_timeout_seconds)),
         },
     )
     return get_settings()
