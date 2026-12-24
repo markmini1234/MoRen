@@ -16,7 +16,18 @@ import { ApiError, endpoints } from "../api";
 import { Modal } from "../components/Modal";
 import { PageHeader } from "../components/PageHeader";
 import { formatDate } from "../labels";
+import {
+  getThemeMode,
+  setThemeMode,
+  type ThemeMode,
+} from "../theme";
 import type { BackupInfo, ModelProfile, ModelSettings } from "../types";
+
+const themeOptions: Array<{ mode: ThemeMode; title: string; note: string }> = [
+  { mode: "light", title: "白昼模式", note: "米白底 · 黑线网格 · 亮橙焦点" },
+  { mode: "dark", title: "暗夜模式", note: "原深色界面 · 低光环境" },
+  { mode: "system", title: "跟随系统", note: "按系统外观自动切换" },
+];
 
 interface SettingsPageProps {
   settings: ModelSettings;
@@ -28,12 +39,14 @@ interface SettingsPageProps {
     max_http_requests: number;
     max_runtime_seconds: number;
     max_model_calls: number;
+    worker_count?: number;
     auto_approve_session?: boolean;
   }) => Promise<ModelSettings>;
   onRefresh: () => Promise<void>;
 }
 
 export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps) {
+  const [themeMode, setThemeModeState] = useState<ThemeMode>(() => getThemeMode());
   const [profiles, setProfiles] = useState<ModelProfile[]>([]);
   const [profileModal, setProfileModal] = useState<{
     open: boolean;
@@ -50,6 +63,7 @@ export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps)
   const [maxRequests, setMaxRequests] = useState(settings.max_http_requests);
   const [maxRuntime, setMaxRuntime] = useState(settings.max_runtime_seconds);
   const [maxModelCalls, setMaxModelCalls] = useState(settings.max_model_calls);
+  const [workerCount, setWorkerCount] = useState(settings.worker_count ?? 2);
   const [autoApprove, setAutoApprove] = useState(
     settings.auto_approve_session !== 0,
   );
@@ -66,6 +80,7 @@ export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps)
     setMaxRequests(settings.max_http_requests);
     setMaxRuntime(settings.max_runtime_seconds);
     setMaxModelCalls(settings.max_model_calls);
+    setWorkerCount(settings.worker_count ?? 2);
     setAutoApprove(settings.auto_approve_session !== 0);
   }, [settings]);
 
@@ -101,6 +116,11 @@ export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps)
     setProfileApiKey("");
     setProfileError("");
     setProfileModal({ open: true, profile: null });
+  }
+
+  function chooseTheme(mode: ThemeMode) {
+    setThemeMode(mode);
+    setThemeModeState(mode);
   }
 
   function openEditProfile(profile: ModelProfile) {
@@ -233,6 +253,7 @@ export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps)
         max_http_requests: maxRequests,
         max_runtime_seconds: maxRuntime,
         max_model_calls: maxModelCalls,
+        worker_count: workerCount,
         auto_approve_session: autoApprove,
       });
       setBudgetMessage("任务默认预算已保存，将用于后续新任务。");
@@ -288,6 +309,55 @@ export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps)
 
       <div className="settings-grid">
         <div className="settings-main">
+        <section className="panel appearance-panel">
+          <header className="panel-head">
+            <div>
+              <span className="eyebrow">APPEARANCE</span>
+              <h2>外观主题</h2>
+            </div>
+            <span className="appearance-current">
+              当前：{themeOptions.find((option) => option.mode === themeMode)?.title}
+            </span>
+          </header>
+          <p className="appearance-intro">
+            白昼模式只改变界面观感，不影响任务执行、证据留存与报告内容。偏好仅保存在本机浏览器。
+          </p>
+          <div className="appearance-options">
+            {themeOptions.map((option) => (
+              <button
+                key={option.mode}
+                type="button"
+                className={`appearance-option ${
+                  themeMode === option.mode ? "active" : ""
+                }`}
+                aria-pressed={themeMode === option.mode}
+                onClick={() => chooseTheme(option.mode)}
+              >
+                <span
+                  className={`appearance-thumb thumb-${option.mode}`}
+                  aria-hidden="true"
+                >
+                  {option.mode === "system" ? (
+                    <em />
+                  ) : (
+                    <>
+                      <i />
+                      <b />
+                      <em />
+                    </>
+                  )}
+                </span>
+                <span className="appearance-copy">
+                  <strong>{option.title}</strong>
+                  <small>{option.note}</small>
+                </span>
+                {themeMode === option.mode && (
+                  <span className="appearance-check">已选择</span>
+                )}
+              </button>
+            ))}
+          </div>
+        </section>
         <section className="panel model-profiles-panel">
           <header className="panel-head">
             <div>
@@ -477,8 +547,24 @@ export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps)
                 onChange={(event) => setMaxModelCalls(Number(event.target.value))}
               />
             </label>
+            <label className="field">
+              <span>并行 Worker 数</span>
+              <input
+                type="number"
+                min={1}
+                max={4}
+                value={workerCount}
+                onChange={(event) =>
+                  setWorkerCount(
+                    Math.max(1, Math.min(4, Number(event.target.value) || 1)),
+                  )
+                }
+              />
+            </label>
           </div>
-          <small>0 表示不限制；新建任务默认使用不限预算，只有显式填写正数时才作为上限。</small>
+          <small>
+            0 表示不限制；新建任务默认使用不限预算，只有显式填写正数时才作为上限。并行 Worker 数范围 1–4，默认 2。
+          </small>
           <label className="field" style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <input
               type="checkbox"

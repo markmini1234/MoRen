@@ -6,6 +6,31 @@
     <meta name="theme-color" content="#0d0c0a" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <title>墨刃 · AI 渗透测试平台</title>
+    <script>
+      (function () {
+        try {
+          var mode = localStorage.getItem("aipentest.theme") || "dark";
+          var light =
+            mode === "light" ||
+            (mode === "system" &&
+              window.matchMedia("(prefers-color-scheme: light)").matches);
+          document.documentElement.dataset.theme = light ? "light" : "dark";
+          document.documentElement.dataset.themeMode = mode;
+          document
+            .querySelector('meta[name="theme-color"]')
+            ?.setAttribute("content", light ? "#f4f3ee" : "#0d0c0a");
+          if (light) {
+            var link = document.createElement("link");
+            link.id = "aipentest-swiss-theme";
+            link.rel = "stylesheet";
+            link.href = "/assets/swiss.css?v=20261224a";
+            document.head.appendChild(link);
+          }
+        } catch (error) {
+          document.documentElement.dataset.theme = "dark";
+        }
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

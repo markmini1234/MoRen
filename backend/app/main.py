@@ -90,6 +90,7 @@ from .models import (
     ExternalRunCreate,
     FindingTrafficBind,
     FindingUpdate,
+    FindingReproduction,
     FingerprintReviewRequest,
     HypothesisStatusUpdate,
     KnowledgeBulkReviewRequest,
@@ -101,6 +102,7 @@ from .models import (
     KnowledgeReviewRequest,
     KnowledgeSourceImportRequest,
     McpServerCreate,
+    McpServerBindingUpdate,
     McpServerUpdate,
     ModelProfileCreate,
     ModelProfileUpdate,
@@ -161,6 +163,7 @@ from .store import (
     get_settings,
     get_source,
     get_task,
+    get_task_exploration_graph,
     list_approvals,
     list_audit_logs,
     list_auth_profiles,
@@ -185,10 +188,12 @@ from .store import (
     review_attack_edge,
     revoke_approval_grant,
     set_mcp_server_enabled,
+    set_mcp_server_agent_binding,
     set_schedule_enabled,
     task_detail,
     tool_inventory,
     update_finding_status,
+    update_finding_reproduction,
     update_mcp_probe,
     update_model_profile,
     update_organization,
@@ -658,8 +663,27 @@ async def add_mcp_server(payload: McpServerCreate) -> dict[str, Any]:
         stdio_image=payload.stdio_image,
         description=payload.description,
         category=payload.category or "custom",
+        agent_keys=payload.agent_keys,
+        skill_keys=payload.skill_keys,
+        deferred=payload.deferred,
         enabled=payload.enabled,
     )
+
+
+@app.patch("/api/mcp/servers/{server_id}/binding")
+async def update_mcp_binding(
+    server_id: str,
+    payload: McpServerBindingUpdate,
+) -> dict[str, Any]:
+    server = set_mcp_server_agent_binding(
+        server_id,
+        agent_keys=payload.agent_keys,
+        skill_keys=payload.skill_keys,
+        deferred=payload.deferred,
+    )
+    if not server:
+        raise HTTPException(status_code=404, detail="MCP 服务不存在")
+    return server
 
 
 @app.patch("/api/mcp/servers/{server_id}")
@@ -1548,6 +1572,27 @@ async def get_finding_by_id(finding_id: str) -> dict[str, Any]:
     return finding
 
 
+@app.get("/api/tasks/{task_id}/exploration-graph")
+async def get_exploration_graph(task_id: str) -> dict[str, Any]:
+    if not get_task(task_id):
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return get_task_exploration_graph(task_id)
+
+
+@app.put("/api/findings/{finding_id}/reproduction")
+async def change_finding_reproduction(
+    finding_id: str,
+    payload: FindingReproduction,
+) -> dict[str, Any]:
+    finding = update_finding_reproduction(
+        finding_id,
+        payload.model_dump(),
+    )
+    if not finding:
+        raise HTTPException(status_code=404, detail="发现不存在")
+    return finding
+
+
 @app.patch("/api/findings/{finding_id}")
 async def change_finding_status(finding_id: str, payload: FindingUpdate) -> dict[str, Any]:
     try:
@@ -2216,6 +2261,7 @@ async def write_settings(payload: ModelSettingsUpdate) -> dict[str, Any]:
             payload.max_http_requests,
             payload.max_runtime_seconds,
             payload.max_model_calls,
+            payload.worker_count,
             payload.auto_approve_session,
         )
     except ValueError as exc:

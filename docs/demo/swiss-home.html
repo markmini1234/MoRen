@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>AIPentest · 浅色瑞士极简首页 Demo</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --paper: #F4F3EE;
+      --ink: #111111;
+      --muted: #77746D;
+      --orange: #FF4500;
+      --line: #111111;
+    }
+    html, body {
+      width: 1440px;
+      height: 1260px;
+      background: var(--paper);
+      color: var(--ink);
+      font-family: "Helvetica Neue", "PingFang SC", "Noto Sans SC", Arial, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    .page {
+      width: 1440px;
+      height: 1260px;
+      padding: 58px 72px 46px;
+      display: flex;
+      flex-direction: column;
+    }
+    .meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      padding-bottom: 20px;
+      border-bottom: 1.5px solid var(--line);
+      font-size: 21px;
+      font-weight: 800;
+      letter-spacing: -0.01em;
+    }
+    .meta-right {
+      font-size: 17px;
+      letter-spacing: 0.03em;
+    }
+    .hero {
+      padding: 40px 0 36px;
+      border-bottom: 1.5px solid var(--line);
+    }
+    .hero h1 {
+      font-size: 104px;
+      line-height: 1.06;
+      font-weight: 900;
+      letter-spacing: -0.045em;
+    }
+    .dot {
+      display: inline-block;
+      width: 26px;
+      height: 26px;
+      background: var(--orange);
+      margin-left: 8px;
+      vertical-align: baseline;
+    }
+    .subtitle {
+      margin-top: 22px;
+      font-size: 22px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+    }
+    .subtitle span {
+      color: var(--muted);
+      margin: 0 14px;
+      font-weight: 400;
+    }
+    .focus {
+      padding: 36px 0 34px;
+      border-bottom: 1.5px solid var(--line);
+    }
+    .focus-line {
+      display: flex;
+      align-items: flex-end;
+      gap: 30px;
+    }
+    .focus-number {
+      font-family: "Helvetica Neue", Arial, sans-serif;
+      font-size: 228px;
+      line-height: 0.86;
+      font-weight: 900;
+      letter-spacing: -0.06em;
+      color: var(--orange);
+      font-variant-numeric: tabular-nums;
+    }
+    .badge {
+      background: var(--ink);
+      color: var(--paper);
+      font-size: 30px;
+      font-weight: 800;
+      padding: 14px 24px 16px;
+      margin-bottom: 18px;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+    }
+    .focus-caption {
+      margin-top: 22px;
+      font-size: 23px;
+      font-weight: 600;
+    }
+    .focus-caption em {
+      font-style: normal;
+      color: var(--muted);
+      margin-left: 18px;
+      font-weight: 400;
+    }
+    .grid2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      border-bottom: 1.5px solid var(--line);
+    }
+    .cell {
+      padding: 34px 0 36px;
+    }
+    .cell + .cell {
+      border-left: 1.5px solid var(--line);
+      padding-left: 56px;
+    }
+    .cell-number {
+      font-size: 116px;
+      line-height: 0.95;
+      font-weight: 900;
+      letter-spacing: -0.055em;
+      font-variant-numeric: tabular-nums;
+    }
+    .cell-label {
+      margin-top: 18px;
+      font-size: 22px;
+      font-weight: 600;
+    }
+    .cell-note {
+      margin-top: 4px;
+      font-size: 18px;
+      color: var(--muted);
+    }
+    .section-title {
+      margin: 34px 0 8px;
+      font-size: 25px;
+      font-weight: 900;
+      letter-spacing: -0.01em;
+    }
+    .section-title i {
+      display: inline-block;
+      width: 14px;
+      height: 14px;
+      background: var(--orange);
+      margin-left: 10px;
+      transform: rotate(45deg) translateY(-2px);
+    }
+    .table {
+      border-top: 1.5px solid var(--line);
+    }
+    .row {
+      display: grid;
+      grid-template-columns: 260px 1fr;
+      align-items: baseline;
+      padding: 17px 0;
+      border-bottom: 1px solid var(--line);
+      font-size: 21px;
+    }
+    .row-key { font-weight: 800; }
+    .row-val { font-weight: 500; }
+    .row-val b { font-weight: 900; }
+    .row-val .sep { color: var(--muted); margin: 0 14px; }
+    .row-val .accent { color: var(--orange); font-weight: 900; }
+    .footer {
+      margin-top: auto;
+      padding-top: 26px;
+      border-top: 1.5px solid var(--line);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 18px;
+      font-weight: 600;
+    }
+    .footer-left { color: var(--muted); font-weight: 500; }
+    .mark { display: inline-flex; gap: 8px; align-items: center; }
+    .bar { width: 82px; height: 11px; background: var(--orange); }
+    .sq { width: 11px; height: 11px; background: var(--orange); }
+  </style>
+</head>
+<body>
+  <main class="page">
+    <header class="meta">
+      <div>AIPENTEST · 授权渗透测试平台</div>
+      <div class="meta-right">NATIVE AGENT / EVIDENCE FIRST / AUTHORIZED ONLY</div>
+    </header>
+
+    <section class="hero">
+      <h1>让漏洞发现<br/>有证据地思考<span class="dot"></span></h1>
+      <div class="subtitle">多引擎智能体<span>·</span>证据门禁<span>·</span>跨任务台账</div>
+    </section>
+
+    <section class="focus">
+      <div class="focus-line">
+        <div class="focus-number">556</div>
+        <div class="badge">32 项已证据确认</div>
+      </div>
+      <div class="focus-caption">结构化漏洞台账<em>跨任务按指纹去重 · 原始证据完整保留</em></div>
+    </section>
+
+    <section class="grid2">
+      <div class="cell">
+        <div class="cell-number">14,885</div>
+        <div class="cell-label">知识中枢活跃条目</div>
+        <div class="cell-note">43 个来源 · 1,645 载荷 · 4,642 剧本</div>
+      </div>
+      <div class="cell">
+        <div class="cell-number">4,811</div>
+        <div class="cell-label">检测规则与模板</div>
+        <div class="cell-note">Semgrep / Nuclei / 自定义验证器</div>
+      </div>
+    </section>
+
+    <div class="section-title">风险分布与能力矩阵<i></i></div>
+    <section class="table">
+      <div class="row"><div class="row-key">严重 / 高危</div><div class="row-val"><b>12</b> 严重 <span class="sep">/</span> <b>45</b> 高危 <span class="sep">/</span> 456 中危 <span class="sep">/</span> 40 低危 <span class="sep">/</span> 3 信息</div></div>
+      <div class="row"><div class="row-key">证据状态</div><div class="row-val"><span class="accent">32</span> 已确认 <span class="sep">/</span> 448 待人工复核 <span class="sep">/</span> 76 已修复</div></div>
+      <div class="row"><div class="row-key">执行引擎</div><div class="row-val">Native 流水线 <span class="sep">/</span> Agent Loop <span class="sep">/</span> Codex 主 Agent</div></div>
+      <div class="row"><div class="row-key">覆盖与门禁</div><div class="row-val">12 类问题域 <span class="sep">/</span> 身份会话 <span class="sep">/</span> PoC 复测 <span class="sep">/</span> 负例对照</div></div>
+      <div class="row"><div class="row-key">报告导出</div><div class="row-val">总报告模板 v1.0 <span class="sep">/</span> Markdown <span class="sep">/</span> 逐任务原始证据</div></div>
+    </section>
+
+    <footer class="footer">
+      <div class="footer-left">模型不能直接确认漏洞 · 未验证项单列待复核 · 仅在授权范围内执行</div>
+      <div class="mark"><span class="bar"></span><span class="sq"></span></div>
+    </footer>
+  </main>
+</body>
+</html>

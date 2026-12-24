@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 
-LATEST_SCHEMA_VERSION = 25
+LATEST_SCHEMA_VERSION = 33
 
 
 @dataclass(frozen=True)
@@ -693,6 +693,144 @@ TASK_QA_MESSAGES_MIGRATION = Migration(
     ),
 )
 
+FINGERPRINT_PACK_INDEX_MIGRATION = Migration(
+    version=26,
+    name="fingerprint_pack_index",
+    statements=(
+        "CREATE INDEX IF NOT EXISTS idx_knowledge_items_kind_status_product "
+        "ON knowledge_items(kind, status, product)",
+        "CREATE INDEX IF NOT EXISTS idx_knowledge_items_kind_status_title "
+        "ON knowledge_items(kind, status, title)",
+    ),
+)
+
+FINGERPRINT_MATCHER_MIGRATION = Migration(
+    version=27,
+    name="fingerprint_matchers",
+    statements=(
+        """
+        CREATE TABLE IF NOT EXISTS fingerprint_matchers (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          knowledge_item_id TEXT NOT NULL REFERENCES knowledge_items(id) ON DELETE CASCADE,
+          engine TEXT NOT NULL,
+          match_key TEXT NOT NULL DEFAULT '',
+          matcher_json TEXT NOT NULL,
+          product TEXT NOT NULL DEFAULT ''
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_fingerprint_matchers_engine_key "
+        "ON fingerprint_matchers(engine, match_key)",
+        "CREATE INDEX IF NOT EXISTS idx_fingerprint_matchers_item "
+        "ON fingerprint_matchers(knowledge_item_id)",
+    ),
+)
+
+KNOWLEDGE_FTS_MIGRATION = Migration(
+    version=28,
+    name="knowledge_fts_trigram",
+    statements=(
+        """
+        CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_fts USING fts5(
+          title, summary, product, external_id,
+          content='knowledge_items',
+          content_rowid='rowid',
+          tokenize='trigram'
+        )
+        """,
+        """
+        CREATE TRIGGER IF NOT EXISTS knowledge_items_ai AFTER INSERT ON knowledge_items BEGIN
+          INSERT INTO knowledge_fts(rowid, title, summary, product, external_id)
+          VALUES (new.rowid, new.title, new.summary, new.product, new.external_id);
+        END
+        """,
+        """
+        CREATE TRIGGER IF NOT EXISTS knowledge_items_ad AFTER DELETE ON knowledge_items BEGIN
+          INSERT INTO knowledge_fts(knowledge_fts, rowid, title, summary, product, external_id)
+          VALUES ('delete', old.rowid, old.title, old.summary, old.product, old.external_id);
+        END
+        """,
+        """
+        CREATE TRIGGER IF NOT EXISTS knowledge_items_au AFTER UPDATE ON knowledge_items BEGIN
+          INSERT INTO knowledge_fts(knowledge_fts, rowid, title, summary, product, external_id)
+          VALUES ('delete', old.rowid, old.title, old.summary, old.product, old.external_id);
+          INSERT INTO knowledge_fts(rowid, title, summary, product, external_id)
+          VALUES (new.rowid, new.title, new.summary, new.product, new.external_id);
+        END
+        """,
+        "INSERT INTO knowledge_fts(knowledge_fts) VALUES ('rebuild')",
+    ),
+)
+
+FINDING_REPRODUCTION_MIGRATION = Migration(
+    version=29,
+    name="finding_reproduction",
+    statements=(
+        "ALTER TABLE findings ADD COLUMN reproduction TEXT NOT NULL DEFAULT '{}'",
+    ),
+)
+
+EXPLORATION_GRAPH_MIGRATION = Migration(
+    version=30,
+    name="persistent_exploration_graph",
+    statements=(
+        """
+        CREATE TABLE IF NOT EXISTS exploration_nodes (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          kind TEXT NOT NULL CHECK (kind IN ('goal','intent','fact','finding','hint','checkpoint')),
+          title TEXT NOT NULL DEFAULT '',
+          payload_json TEXT NOT NULL DEFAULT '{}',
+          status TEXT NOT NULL DEFAULT 'open',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_exploration_nodes_task_kind "
+        "ON exploration_nodes(task_id, kind, updated_at DESC)",
+        """
+        CREATE TABLE IF NOT EXISTS exploration_edges (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          source_id TEXT NOT NULL REFERENCES exploration_nodes(id) ON DELETE CASCADE,
+          target_id TEXT NOT NULL REFERENCES exploration_nodes(id) ON DELETE CASCADE,
+          relation TEXT NOT NULL CHECK (relation IN ('derived_from','yields','proves','observed')),
+          evidence_json TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL,
+          UNIQUE(task_id, source_id, target_id, relation)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_exploration_edges_source "
+        "ON exploration_edges(task_id, source_id, relation)",
+        "CREATE INDEX IF NOT EXISTS idx_exploration_edges_target "
+        "ON exploration_edges(task_id, target_id, relation)",
+    ),
+)
+
+MCP_AGENT_BINDING_MIGRATION = Migration(
+    version=31,
+    name="mcp_agent_binding",
+    statements=(
+        "ALTER TABLE mcp_servers ADD COLUMN agent_keys_json TEXT NOT NULL DEFAULT '[]'",
+        "ALTER TABLE mcp_servers ADD COLUMN deferred INTEGER NOT NULL DEFAULT 0",
+    ),
+)
+
+MCP_SKILL_BINDING_MIGRATION = Migration(
+    version=32,
+    name="mcp_skill_binding",
+    statements=(
+        "ALTER TABLE mcp_servers ADD COLUMN skill_keys_json TEXT NOT NULL DEFAULT '[]'",
+    ),
+)
+
+WORKER_COUNT_MIGRATION = Migration(
+    version=33,
+    name="worker_count_setting",
+    statements=(
+        "ALTER TABLE settings ADD COLUMN worker_count INTEGER NOT NULL DEFAULT 2",
+    ),
+)
+
 
 MIGRATIONS: tuple[Migration, ...] = (
     INDEX_MIGRATION,
@@ -719,6 +857,14 @@ MIGRATIONS: tuple[Migration, ...] = (
     UNLIMITED_BUDGET_MIGRATION,
     AUTH_PROFILE_LOGIN_MIGRATION,
     TASK_QA_MESSAGES_MIGRATION,
+    FINGERPRINT_PACK_INDEX_MIGRATION,
+    FINGERPRINT_MATCHER_MIGRATION,
+    KNOWLEDGE_FTS_MIGRATION,
+    FINDING_REPRODUCTION_MIGRATION,
+    EXPLORATION_GRAPH_MIGRATION,
+    MCP_AGENT_BINDING_MIGRATION,
+    MCP_SKILL_BINDING_MIGRATION,
+    WORKER_COUNT_MIGRATION,
 )
 
 
@@ -885,7 +1031,11 @@ def migrate_database(
             try:
                 with connection:
                     for statement in migration.statements:
-                        connection.execute(statement)
+                        try:
+                            connection.execute(statement)
+                        except sqlite3.OperationalError as exc:
+                            if "duplicate column name" not in str(exc):
+                                raise
                     connection.execute(
                         """
                         INSERT INTO schema_migrations(version, name, applied_at)

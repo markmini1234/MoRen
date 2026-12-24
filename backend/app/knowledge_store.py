@@ -262,20 +262,27 @@ def list_knowledge_page(
         clauses.append("i.status = ?")
         params.append(status)
     if query and query.strip():
+        normalized_query = query.strip()
         escaped = (
-            query.strip()
+            normalized_query
             .replace("\\", "\\\\")
             .replace("%", "\\%")
             .replace("_", "\\_")
         )
         pattern = f"%{escaped}%"
-        clauses.append(
-            "(i.external_id LIKE ? ESCAPE '\\' OR i.title LIKE ? ESCAPE '\\' "
-            "OR i.summary LIKE ? ESCAPE '\\' OR i.cwe LIKE ? ESCAPE '\\' "
-            "OR i.product LIKE ? ESCAPE '\\' OR i.version_range LIKE ? ESCAPE '\\' "
-            "OR i.payload_json LIKE ? ESCAPE '\\')"
-        )
-        params.extend([pattern] * 7)
+        if len(normalized_query) >= 3:
+            fts_query = '"' + normalized_query.replace('"', '""') + '"'
+            clauses.append(
+                "i.rowid IN (SELECT rowid FROM knowledge_fts "
+                "WHERE knowledge_fts MATCH ?)"
+            )
+            params.append(fts_query)
+        else:
+            clauses.append(
+                "(i.external_id LIKE ? ESCAPE '\\' OR i.title LIKE ? ESCAPE '\\' "
+                "OR i.summary LIKE ? ESCAPE '\\' OR i.product LIKE ? ESCAPE '\\')"
+            )
+            params.extend([pattern] * 4)
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     total_row = fetch_one(
         f"SELECT COUNT(*) AS count FROM knowledge_items i {where}",
@@ -284,20 +291,19 @@ def list_knowledge_page(
     rows = fetch_all(
         f"""
         SELECT i.*, s.name AS source_name
-        FROM knowledge_items i
+        FROM (
+          SELECT i.id, i.status, i.updated_at, i.external_id
+          FROM knowledge_items i
+          {where}
+          ORDER BY
+            (i.status != 'active'),
+            i.updated_at DESC,
+            i.external_id ASC
+          LIMIT ? OFFSET ?
+        ) page
+        JOIN knowledge_items i ON i.id = page.id
         LEFT JOIN knowledge_sources s ON s.id = i.source_id
-        {where}
-        ORDER BY
-          CASE i.status
-            WHEN 'active' THEN 0
-            WHEN 'approved' THEN 1
-            WHEN 'testing' THEN 2
-            WHEN 'draft' THEN 3
-            ELSE 4
-          END,
-          i.updated_at DESC,
-          i.external_id ASC
-        LIMIT ? OFFSET ?
+        ORDER BY page.updated_at DESC, page.external_id ASC
         """,
         (*params, limit, offset),
     )

@@ -70,6 +70,12 @@ from ..learning_engine import build_task_learning
 from ..mcp_client import call_mcp_tool
 from ..mcp_stdio import call_stdio_mcp_tool
 from ..path_recon import MAX_PATH_PROBES, discover_paths
+from ..recon_pipeline import run_recon_pipeline
+from .runtime_bridge import (
+    finalize_surface_intents,
+    mark_path_intent,
+    seed_surface_intents,
+)
 from ..scope import target_is_authorized, validate_targets
 from ..session_auth import harvest_credentials, login_auth_profile
 from ..source_analysis.shannon import reconcile_source_findings
@@ -96,9 +102,11 @@ from ..store import (
     get_settings,
     get_source,
     get_task,
+    get_task_exploration_graph,
     list_auth_profiles,
     list_findings,
     list_mcp_servers,
+    list_mcp_servers_for_agent,
     list_model_profiles,
     list_runtime_intents,
     list_task_checkpoints,
@@ -3378,6 +3386,7 @@ class NativeOrchestrator:
         budget: dict[str, int],
         task_started: float,
         model_calls_used: int,
+        capability_context: dict[str, Any] | None = None,
     ) -> tuple[list[dict[str, Any]], int, int, dict[str, Any]]:
         mcp_config = (task.get("task_config") or {}).get("mcp") or {}
         enabled = bool(mcp_config.get("enabled"))
@@ -3393,7 +3402,15 @@ class NativeOrchestrator:
         if not enabled:
             return [], 0, 0, block
 
-        servers = list_mcp_servers()
+        unlocked_skills = [
+            str(item.get("name") or "")
+            for item in ((capability_context or {}).get("items") or [])
+            if item.get("kind") == "skill" and item.get("name")
+        ]
+        servers = list_mcp_servers_for_agent(
+            "worker",
+            unlocked_skills=unlocked_skills,
+        )
         available_tools = list_readonly_mcp_tools(servers)
         skip_reason = ""
         if not provider:
@@ -3758,7 +3775,43 @@ class NativeOrchestrator:
                 f"目标 {target} 已通过授权快照复核；仅执行同源 GET 请求。",
             )
 
+            auth_profiles, auth_headers_by_profile = (
+                await _task_auth_context(task, target)
+            )
+            primary_headers = next(iter(auth_headers_by_profile.values()), None)
             recon = await run_recon(target, task["scope_snapshot"])
+            if primary_headers:
+                try:
+                    auth_recon = await run_recon(
+                        target,
+                        task["scope_snapshot"],
+                        headers=primary_headers,
+                    )
+                except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+                    recon.summary["auth_surface"] = {
+                        "enabled": True,
+                        "error": str(exc)[:300],
+                    }
+                    coverage["limitations"].append(f"认证态首页侦察失败：{exc}")
+                else:
+                    new_paths = [
+                        path
+                        for path in auth_recon.discovered_paths
+                        if path not in recon.discovered_paths
+                    ]
+                    recon.discovered_paths = list(
+                        dict.fromkeys(
+                            [*recon.discovered_paths, *auth_recon.discovered_paths]
+                        )
+                    )
+                    recon.summary["auth_surface"] = {
+                        "enabled": True,
+                        "status": auth_recon.base.status,
+                        "title": auth_recon.title,
+                        "technologies": auth_recon.technologies,
+                        "new_paths": new_paths[:100],
+                        "new_path_count": len(new_paths),
+                    }
             _check_runtime_budget(budget, task_started, "资产侦察")
             for recon_page in (recon.base, recon.robots):
                 self._record_page_traffic(
@@ -3949,6 +4002,7 @@ class NativeOrchestrator:
                             "/robots.txt",
                             *recon.discovered_paths,
                         },
+                        headers=primary_headers,
                     )
                 except (httpx.HTTPError, RuntimeError, ValueError) as exc:
                     coverage["path_recon"] = {
@@ -4066,9 +4120,6 @@ class NativeOrchestrator:
                     ],
                     "coverage_gaps": recon.summary["coverage_gaps"],
                 },
-            )
-            auth_profiles, auth_headers_by_profile = (
-                await _task_auth_context(task, target)
             )
             recon.summary["auth_profiles"] = auth_profiles
             coverage["auth_sessions"] = auth_profiles
@@ -4250,10 +4301,16 @@ class NativeOrchestrator:
                     )
                 else:
                     try:
+                        api_kwargs = (
+                            {"headers": primary_headers}
+                            if primary_headers
+                            else {}
+                        )
                         api_result = await run_static_api_recon(
                             target,
                             task["scope_snapshot"],
                             max_requests=available_recon_requests,
+                            **api_kwargs,
                         )
                     except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as exc:
                         limitation = f"API Recon 失败：{exc}"
@@ -4382,6 +4439,7 @@ class NativeOrchestrator:
                             max_requests=seed_budget,
                             known_paths=seed_known,
                             seed_paths=api_discovered_paths,
+                            headers=primary_headers,
                         )
                     except (httpx.HTTPError, RuntimeError, ValueError) as exc:
                         coverage["path_recon"] = {
@@ -4770,6 +4828,7 @@ class NativeOrchestrator:
                 budget=budget,
                 task_started=task_started,
                 model_calls_used=model_calls_used,
+                capability_context=capability_context,
             )
             model_calls_used += mcp_model_calls
             coverage["mcp"] = mcp_coverage
@@ -5975,6 +6034,17 @@ class NativeOrchestrator:
                         current_hypotheses = list_task_hypotheses(task_id)
                         replan_context = {
                             "recon": recon.summary,
+                            "goals": [
+                                {
+                                    "id": node["id"],
+                                    "title": node["title"],
+                                    "status": node["status"],
+                                }
+                                for node in get_task_exploration_graph(task_id)[
+                                    "nodes"
+                                ]
+                                if node["kind"] == "goal"
+                            ],
                             "hypotheses": [
                                 {
                                     "id": hypothesis["id"],
@@ -6134,8 +6204,22 @@ class NativeOrchestrator:
                             )
                             break
 
+                    worker_count = max(
+                        1,
+                        min(
+                            4,
+                            int(
+                                (task.get("task_config") or {}).get(
+                                    "worker_count"
+                                )
+                                or get_settings(include_secret=True).get(
+                                    "worker_count", 2
+                                )
+                            ),
+                        ),
+                    )
                     claimed_workers: list[dict[str, Any]] = []
-                    for _ in range(2):
+                    for _ in range(worker_count):
                         intent = claim_runtime_intent(task_id)
                         if not intent:
                             break
@@ -7494,6 +7578,7 @@ class NativeOrchestrator:
             budget=budget,
             task_started=task_started,
             model_calls_used=model_calls_used,
+            capability_context=source_capability_context,
         )
         model_calls_used += mcp_model_calls
         coverage["mcp"] = mcp_block
@@ -7870,12 +7955,12 @@ class NativeOrchestrator:
             )
             endpoints: list[dict[str, Any]] = []
             try:
-                recon_result = await run_static_api_recon(
+                pipeline = await run_recon_pipeline(
+                    task,
                     target,
-                    task["scope_snapshot"],
-                    max_requests=6,
+                    max_requests=24,
                 )
-                for op in recon_result.get("operations") or []:
+                for op in pipeline.get("operations") or []:
                     endpoints.append(
                         {
                             "method": str(op.get("method") or "GET").upper(),
@@ -7887,20 +7972,27 @@ class NativeOrchestrator:
                 add_event(
                     task_id,
                     "tool",
-                    "API Recon 失败",
+                    "统一侦察失败",
                     f"{exc}；仍用空清单继续由模型试探。",
                 )
             add_event(
                 task_id,
                 "tool",
                 "Agent Loop 侦察完成",
-                f"收集到 {len(endpoints)} 个接口，交由模型自主规划测试。",
-                {"endpoints": len(endpoints)},
+                f"统一侦察收集到 {len(endpoints)} 个接口，交由模型自主规划测试。",
+                {"endpoints": len(endpoints), "pipeline": "base+api+domain+path+fingerprint"},
+            )
+            seed_surface_intents(
+                task_id,
+                [str(item.get("path") or "") for item in endpoints],
+                agent="agent_loop",
+                source="agent_loop",
             )
             update_task(task_id, phase="research", progress=35)
 
             host = urlsplit(target).hostname or ""
             traffic_index: dict[str, dict[str, Any]] = {}
+            executed_paths: set[str] = set()
             model_calls = 0
             system_prompt = (
                 "你是授权渗透测试员，目标 "
@@ -8015,6 +8107,16 @@ class NativeOrchestrator:
                         "body_text": resp.text,
                         "auth": bool(token),
                     }
+                    executed_paths.add(path)
+                    mark_path_intent(
+                        task_id,
+                        path=path,
+                        status="COMPLETED",
+                        result={
+                            "status": resp.status_code,
+                            "exchange_id": exchange["id"],
+                        },
+                    )
                     return {"status": resp.status_code, "body": resp.text[:600]}
                 return {"error": f"未知工具 {name}"}
 
@@ -8210,6 +8312,11 @@ class NativeOrchestrator:
                     confidence="low",
                 )
             _write_domain_surface_coverage(task_id, target, endpoints)
+            finalize_surface_intents(
+                task_id,
+                seen_paths=executed_paths,
+                reason="Agent Loop 结束：已按实际探测结果归档入口 Intent",
+            )
             summary = (
                 f"Agent Loop 完成：{model_calls} 次模型决策、{len(traffic_index)} 个受控请求、"
                 f"{len(persisted)} 条发现（已确认 {confirmed}，待复核 {needs_review}）。"
@@ -8268,8 +8375,10 @@ class NativeOrchestrator:
             update_task(task_id, status="RUNNING", phase="recon", progress=15)
             endpoints: list[dict[str, Any]] = []
             try:
-                recon_result = await run_static_api_recon(
-                    target, task["scope_snapshot"], max_requests=6
+                pipeline = await run_recon_pipeline(
+                    task,
+                    target,
+                    max_requests=24,
                 )
                 endpoints = [
                     {
@@ -8277,11 +8386,29 @@ class NativeOrchestrator:
                         "path": str(op.get("path") or ""),
                         "body_fields": list(op.get("body_fields") or []),
                     }
-                    for op in recon_result.get("operations") or []
+                    for op in pipeline.get("operations") or []
                 ]
             except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as exc:
-                add_event(task_id, "tool", "API Recon 失败", str(exc))
+                add_event(task_id, "tool", "统一侦察失败", str(exc))
+            else:
+                add_event(
+                    task_id,
+                    "tool",
+                    "Codex 统一侦察完成",
+                    f"统一侦察收集到 {len(endpoints)} 个接口、{len(pipeline.get('endpoints') or [])} 个路径。",
+                    {
+                        "tool": "recon-pipeline",
+                        "endpoints": len(pipeline.get("endpoints") or []),
+                        "operations": len(pipeline.get("operations") or []),
+                    },
+                )
             update_task(task_id, phase="research", progress=35)
+            seed_surface_intents(
+                task_id,
+                [str(item.get("path") or "") for item in endpoints],
+                agent="codex",
+                source="codex",
+            )
             workspace = str(config.data_dir / "workspaces" / task_id)
             prompt = (
                 f"任务：{_task_requirement(task)}\n"
@@ -8813,6 +8940,13 @@ class NativeOrchestrator:
                     confidence="low",
                 )
             _write_domain_surface_coverage(task_id, target, endpoints)
+            finalize_surface_intents(
+                task_id,
+                seen_paths=[
+                    key.split(" ", 1)[-1] for key in traffic_index
+                ],
+                reason="Codex 结束：已按实际流量归档入口 Intent",
+            )
             summary = (
                 f"Codex 主 Agent 完成（{passes_done} 轮，停止原因 {stop_reason}，"
                 f"用时 {int(time.monotonic() - started_ts)}s）："
@@ -9884,6 +10018,9 @@ class NativeOrchestrator:
                 "title": recon.title,
                 "technologies": recon.technologies,
                 "fingerprint": recon.fingerprint,
+                "headers": dict(recon.base.headers),
+                "body_excerpt": recon.base.text[:131072],
+                "favicon": recon.summary.get("favicon") or {},
                 "discovered_paths": recon.discovered_paths,
                 "domain_surface": recon.summary.get(
                     "domain_surface"

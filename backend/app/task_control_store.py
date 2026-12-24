@@ -137,6 +137,16 @@ def add_task_steering(
     )
     if row is None:
         raise RuntimeError("任务纠偏提示创建后无法读取")
+    from .store import upsert_exploration_node
+
+    upsert_exploration_node(
+        task_id,
+        node_id=f"hint:{message_id}",
+        kind="hint",
+        title=str(message)[:500],
+        payload={"steering_id": message_id, "source": "human"},
+        status="active",
+    )
     return row
 
 
@@ -304,6 +314,16 @@ def save_task_checkpoint(
             now_iso(),
         ),
     )
+    from .store import upsert_exploration_node
+
+    upsert_exploration_node(
+        task_id,
+        node_id=f"checkpoint:{checkpoint_id}",
+        kind="checkpoint",
+        title=stage,
+        payload={"checkpoint_id": checkpoint_id, "stage": stage, "state": state},
+        status="completed",
+    )
     return checkpoint_id
 
 
@@ -340,6 +360,22 @@ def add_blackboard_entry(
             source,
             now_iso(),
         ),
+    )
+    from .store import upsert_exploration_node
+
+    upsert_exploration_node(
+        task_id,
+        node_id=f"fact:{entry_id}",
+        kind="fact",
+        title=key,
+        payload={
+            "blackboard_id": entry_id,
+            "kind": kind,
+            "key": key,
+            "value": value,
+            "source": source,
+        },
+        status="confirmed",
     )
     return entry_id
 

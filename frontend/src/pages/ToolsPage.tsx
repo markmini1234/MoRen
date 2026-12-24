@@ -78,6 +78,16 @@ const capabilityRiskLabel = {
   high: "高影响",
 };
 
+const mcpAgentOptions: Array<{ key: string; label: string }> = [
+  { key: "orchestrator", label: "主控 Agent" },
+  { key: "recon", label: "Recon 侦察" },
+  { key: "vulnerability_analysis", label: "漏洞分析" },
+  { key: "vulnerability_research", label: "漏洞研究" },
+  { key: "exploit_validation", label: "利用验证" },
+  { key: "evidence_verifier", label: "证据复核" },
+  { key: "finding_reporter", label: "报告输出" },
+];
+
 export function ToolsPage({ tools }: ToolsPageProps) {
   const [tab, setTab] = useState<"runtime" | "skills" | "prompts" | "mcp">("runtime");
   const [catalog, setCatalog] = useState<McpCatalogItem[]>([]);
@@ -106,6 +116,11 @@ export function ToolsPage({ tools }: ToolsPageProps) {
   const [capabilityBusyId, setCapabilityBusyId] = useState("");
   const [selectedCapability, setSelectedCapability] =
     useState<AgentCapability | null>(null);
+  const [bindingServer, setBindingServer] = useState<McpServer | null>(null);
+  const [bindingAgentKeys, setBindingAgentKeys] = useState<string[]>([]);
+  const [bindingSkillKeys, setBindingSkillKeys] = useState<string[]>([]);
+  const [bindingDeferred, setBindingDeferred] = useState(false);
+  const [bindingBusy, setBindingBusy] = useState(false);
 
   async function loadMcp() {
     try {
@@ -188,6 +203,33 @@ export function ToolsPage({ tools }: ToolsPageProps) {
       setMcpError(caught instanceof Error ? caught.message : "MCP 操作失败");
     } finally {
       setBusyId("");
+    }
+  }
+
+  async function openBinding(server: McpServer) {
+    setBindingServer(server);
+    setBindingAgentKeys(server.agent_keys ?? []);
+    setBindingSkillKeys(server.skill_keys ?? []);
+    setBindingDeferred(Boolean(server.deferred));
+    if (!capabilityCatalog) await loadCapabilities();
+  }
+
+  async function saveBinding() {
+    if (!bindingServer) return;
+    setBindingBusy(true);
+    try {
+      await endpoints.updateMcpBinding(bindingServer.id, {
+        agent_keys: bindingAgentKeys,
+        skill_keys: bindingSkillKeys,
+        deferred: bindingDeferred,
+      });
+      setBindingServer(null);
+      await loadMcp();
+      setMcpError("");
+    } catch (caught) {
+      setMcpError(caught instanceof Error ? caught.message : "MCP 绑定保存失败");
+    } finally {
+      setBindingBusy(false);
     }
   }
 
@@ -713,6 +755,13 @@ export function ToolsPage({ tools }: ToolsPageProps) {
                           >
                             <Trash2 size={14} />
                           </button>
+                          <button
+                            className="icon-btn"
+                            onClick={() => void openBinding(server)}
+                            title="绑定 Agent 与技能（延迟解锁）"
+                          >
+                            <Bot size={14} />
+                          </button>
                         </div>
                       </footer>
                     </article>
@@ -1131,6 +1180,104 @@ export function ToolsPage({ tools }: ToolsPageProps) {
               </button>
             </div>
           </form>
+        </Modal>
+      )}
+
+      {bindingServer && (
+        <Modal
+          title={`绑定：${bindingServer.name}`}
+          eyebrow="MCP BINDING"
+          onClose={() => setBindingServer(null)}
+          wide
+        >
+          <div className="form-stack">
+            <div className="field">
+              <span>可见 Agent</span>
+              <div className="binding-option-grid">
+                {mcpAgentOptions.map((option) => (
+                  <label key={option.key} className="check-field">
+                    <input
+                      type="checkbox"
+                      checked={bindingAgentKeys.includes(option.key)}
+                      onChange={(event) =>
+                        setBindingAgentKeys((current) =>
+                          event.target.checked
+                            ? [...current, option.key]
+                            : current.filter((item) => item !== option.key),
+                        )
+                      }
+                    />
+                    {option.label}
+                  </label>
+                ))}
+              </div>
+              <small>
+                不勾选任何 Agent 表示对所有 Agent 可见；勾选后只有这些 Agent 才能看到该 MCP。
+              </small>
+            </div>
+
+            <label className="check-field">
+              <input
+                type="checkbox"
+                checked={bindingDeferred}
+                onChange={(event) => setBindingDeferred(event.target.checked)}
+              />
+              延迟解锁（默认隐藏，技能被调用后才出现在候选工具里）
+            </label>
+
+            {bindingDeferred && (
+              <div className="field">
+                <span>解锁技能</span>
+                <div className="binding-skill-list">
+                  {(capabilityCatalog?.items ?? [])
+                    .filter((item) => item.kind === "skill")
+                    .map((item) => (
+                      <label key={item.id} className="check-field">
+                        <input
+                          type="checkbox"
+                          checked={bindingSkillKeys.includes(item.name)}
+                          onChange={(event) =>
+                            setBindingSkillKeys((current) =>
+                              event.target.checked
+                                ? [...current, item.name]
+                                : current.filter((value) => value !== item.name),
+                            )
+                          }
+                        />
+                        {item.name}
+                      </label>
+                    ))}
+                  {(capabilityCatalog?.items ?? []).filter(
+                    (item) => item.kind === "skill",
+                  ).length === 0 && <small>尚未加载到技能包。</small>}
+                </div>
+                <small>
+                  延迟解锁必须至少绑定一个技能，否则该 MCP 不会进入任何任务的候选工具。
+                </small>
+              </div>
+            )}
+
+            <div className="modal-actions">
+              <button
+                className="btn btn-ghost"
+                type="button"
+                onClick={() => setBindingServer(null)}
+              >
+                取消
+              </button>
+              <button
+                className="btn btn-gold"
+                type="button"
+                disabled={
+                  bindingBusy ||
+                  (bindingDeferred && bindingSkillKeys.length === 0)
+                }
+                onClick={() => void saveBinding()}
+              >
+                {bindingBusy ? "保存中…" : "保存绑定"}
+              </button>
+            </div>
+          </div>
         </Modal>
       )}
 

@@ -521,6 +521,7 @@ export default function App() {
     max_http_requests: number;
     max_runtime_seconds: number;
     max_model_calls: number;
+    worker_count?: number;
     auto_approve_session?: boolean;
   }): Promise<ModelSettings> {
     const saved = await endpoints.saveSettings(payload);

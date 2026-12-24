@@ -244,6 +244,9 @@ class McpServerCreate(BaseModel):
     stdio_image: str = Field(default="", max_length=300)
     description: str = Field(default="", max_length=500)
     category: str = Field(default="custom", max_length=60)
+    agent_keys: list[str] = Field(default_factory=list, max_length=20)
+    skill_keys: list[str] = Field(default_factory=list, max_length=50)
+    deferred: bool = False
     enabled: bool = True
 
     @field_validator(
@@ -328,6 +331,12 @@ class McpServerUpdate(BaseModel):
     enabled: bool
 
 
+class McpServerBindingUpdate(BaseModel):
+    agent_keys: list[str] = Field(default_factory=list, max_length=20)
+    skill_keys: list[str] = Field(default_factory=list, max_length=50)
+    deferred: bool = False
+
+
 class ExternalRunCreate(BaseModel):
     organization_id: str
     tool_id: Literal["zap", "strix", "shannon", "pentagi"]
@@ -356,6 +365,21 @@ class FindingUpdate(BaseModel):
     status: FindingStatus
 
 
+class ReproductionStep(BaseModel):
+    request: str = Field(default="", max_length=20000)
+    response: str = Field(default="", max_length=20000)
+    expected: str = Field(default="", max_length=1200)
+    proves: str = Field(default="", max_length=1200)
+    exchange_id: str = Field(default="", max_length=80)
+
+
+class FindingReproduction(BaseModel):
+    entry_point: str = Field(default="", max_length=1000)
+    prerequisites: list[str] = Field(default_factory=list, max_length=20)
+    steps: list[ReproductionStep] = Field(default_factory=list, max_length=20)
+    provenance: str = Field(default="", max_length=2000)
+
+
 class TrafficBindingRef(BaseModel):
     exchange_id: str = Field(min_length=1, max_length=80)
     role: Literal["baseline", "proof", "verification", "supporting"] = "supporting"
@@ -373,6 +397,7 @@ class ModelSettingsUpdate(BaseModel):
     max_http_requests: int = Field(default=0, ge=0)
     max_runtime_seconds: int = Field(default=0, ge=0)
     max_model_calls: int = Field(default=0, ge=0)
+    worker_count: int = Field(default=2, ge=1, le=4)
     auto_approve_session: bool = True
 
     @field_validator("model_base_url")

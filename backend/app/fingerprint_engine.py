@@ -22,6 +22,20 @@ VERSION_PATTERN = re.compile(r"\d+(?:\.\d+){0,4}")
 CONDITION_PATTERN = re.compile(r"(<=|>=|<|>|==|=)?\s*v?(\d+(?:\.\d+)*)")
 MAX_MANIFEST_BYTES = 2 * 1024 * 1024
 MAX_DEPENDENCIES = 250
+SUPPORTED_MATCHER_ENGINES = (
+    "wappalyzer",
+    "kscan",
+    "fingerprinthub-web",
+    "goby",
+    "dismap",
+    "fofa",
+    "fingers",
+    "p1finger",
+    "tide",
+    "nuclei-http",
+    "ehole",
+    "whatweb",
+)
 
 
 def _decode_observation(row: dict[str, Any]) -> dict[str, Any]:
@@ -129,6 +143,383 @@ def _framework_candidates(task_id: str) -> list[dict[str, Any]]:
                         },
                     }
                 )
+    return candidates
+
+
+def _http_recon_context(task_id: str) -> dict[str, Any]:
+    for event in reversed(get_events(task_id, limit=1000)):
+        payload = event.get("payload") or {}
+        if payload.get("tool") != "http-recon":
+            continue
+        headers = {
+            str(key).lower(): str(value)
+            for key, value in (payload.get("headers") or {}).items()
+        }
+        body = str(payload.get("body_excerpt") or "")
+        title = str(payload.get("title") or "")
+        favicon = payload.get("favicon") or {}
+        return {
+            "headers": headers,
+            "header_text": "\n".join(f"{k}: {v}" for k, v in headers.items()),
+            "body": body,
+            "title": title,
+            "script_src": " ".join(
+                re.findall(
+                    r"""<script[^>]+src\s*=\s*["']([^"']+)["']""",
+                    body,
+                    re.IGNORECASE,
+                )
+            ),
+            "meta": " ".join(
+                re.findall(r"<meta\b[^>]*>", body, re.IGNORECASE)
+            ),
+            "favicon_hashes": {
+                f"{kind}:{value}"
+                for kind in ("md5", "mmh3")
+                if (value := favicon.get(kind)) not in (None, "")
+            },
+        }
+    return {
+        "headers": {},
+        "header_text": "",
+        "body": "",
+        "title": "",
+        "script_src": "",
+        "meta": "",
+        "favicon_hashes": set(),
+    }
+
+
+def _regex_search(pattern: str, text: str) -> bool:
+    if not pattern or not text:
+        return False
+    try:
+        return re.search(pattern, text, re.IGNORECASE) is not None
+    except re.error:
+        return False
+
+
+def _word_match(words: object, text: str, condition: str = "or") -> bool:
+    if not isinstance(words, list) or not words:
+        return False
+    results = [
+        str(word).lower() in text.lower()
+        for word in words
+        if str(word).strip()
+    ]
+    if not results:
+        return False
+    return all(results) if condition == "and" else any(results)
+
+
+def _field_text(field: str, context: dict[str, Any]) -> str:
+    lowered = field.lower()
+    if lowered in {"header", "headers"}:
+        return context.get("header_text", "")
+    if lowered in {"title"}:
+        return context.get("title", "")
+    if lowered in {"script", "scripts", "scriptsrc"}:
+        return context.get("script_src", "")
+    if lowered in {"meta"}:
+        return context.get("meta", "")
+    if lowered in {"body", "html", "response"}:
+        return context.get("body", "")
+    return ""
+
+
+def _eval_wappalyzer(matcher: dict[str, Any], context: dict[str, Any]) -> bool:
+    detections = matcher.get("detections")
+    if isinstance(detections, dict):
+        for field, patterns in detections.items():
+            text = _field_text(str(field), context)
+            if field == "headers" and isinstance(patterns, dict):
+                for header, pattern in patterns.items():
+                    if _regex_search(str(pattern), context["headers"].get(str(header).lower(), "")):
+                        return True
+            elif field == "cookies" and isinstance(patterns, dict):
+                cookie_text = context["headers"].get("set-cookie", "") + " " + context.get("body", "")
+                if any(_regex_search(str(pattern), cookie_text) for pattern in patterns.values()):
+                    return True
+            elif isinstance(patterns, list) and any(
+                _regex_search(str(pattern), text) for pattern in patterns
+            ):
+                return True
+        return False
+    field = str(matcher.get("field") or "")
+    value = str(matcher.get("value") or "")
+    if field == "js":
+        return False
+    if field == "headers":
+        key = str(matcher.get("key") or "").lower()
+        return _regex_search(value, context["headers"].get(key, context["header_text"]))
+    return _regex_search(value, _field_text(field, context))
+
+
+def _eval_kscan(matcher: dict[str, Any], context: dict[str, Any]) -> bool:
+    for rule in matcher.get("rules") or []:
+        if not isinstance(rule, dict):
+            continue
+        conditions = [item for item in rule.get("conditions") or [] if isinstance(item, dict)]
+        if not conditions:
+            continue
+        passed = True
+        for condition in conditions:
+            text = _field_text(str(condition.get("field") or ""), context)
+            value = str(condition.get("value") or "")
+            operator = str(condition.get("op") or "contains").lower()
+            if operator in {"contains", "contain"}:
+                matched = value.lower() in text.lower()
+            elif operator in {"regex", "matches"}:
+                matched = _regex_search(value, text)
+            elif operator in {"equals", "equal"}:
+                matched = text.strip().lower() == value.strip().lower()
+            else:
+                matched = False
+            if not matched:
+                passed = False
+                break
+        if passed:
+            return True
+    return False
+
+
+def _eval_fingerprinthub(matcher: dict[str, Any], context: dict[str, Any]) -> bool:
+    http = matcher.get("http")
+    if not isinstance(http, dict):
+        return False
+    for entry in http.get("matchers") or []:
+        if not isinstance(entry, dict):
+            continue
+        text = _field_text(str(entry.get("part") or "body"), context)
+        if entry.get("type") == "regex":
+            patterns = entry.get("regex") or []
+            if isinstance(patterns, list) and any(_regex_search(str(p), text) for p in patterns):
+                return True
+        elif entry.get("type") == "word":
+            if _word_match(
+                entry.get("words"),
+                text,
+                str(entry.get("condition") or "or").lower(),
+            ):
+                return True
+    return False
+
+
+def _eval_goby(matcher: dict[str, Any], context: dict[str, Any]) -> bool:
+    rules = [item for item in matcher.get("rules") or [] if isinstance(item, dict)]
+    if not rules:
+        return False
+    values: dict[str, bool] = {}
+    for rule in rules:
+        label = str(rule.get("label") or "")
+        text = _field_text(str(rule.get("field") or ""), context)
+        value = str(rule.get("value") or "")
+        matched = _regex_search(value, text) if rule.get("type") == "regex" else value.lower() in text.lower()
+        if rule.get("negate"):
+            matched = not matched
+        values[label] = matched
+    logic = str(matcher.get("logic") or "")
+    if "||" in logic:
+        return any(values.values())
+    if "&&" in logic:
+        return bool(values) and all(values.values())
+    return any(values.values())
+
+
+def _eval_dismap(matcher: dict[str, Any], context: dict[str, Any]) -> bool:
+    for entry in matcher.get("matchers") or []:
+        if not isinstance(entry, dict):
+            continue
+        text = _field_text(str(entry.get("field") or ""), context)
+        value = str(entry.get("value") or "")
+        if entry.get("type") == "regex":
+            if _regex_search(value, text):
+                return True
+        elif value.lower() in text.lower():
+            return True
+    return False
+
+
+def _eval_fofa(matcher: dict[str, Any], context: dict[str, Any]) -> bool:
+    expression = str(matcher.get("value") or "")
+    if not expression:
+        return False
+    clauses = re.findall(
+        r'(body|header|title|cert|product)\s*=\s*"((?:\\.|[^"])*)"',
+        expression,
+        re.IGNORECASE,
+    )
+    if not clauses:
+        return False
+    results = []
+    for field, raw_value in clauses:
+        value = raw_value.replace('\\"', '"').replace("\\\\", "\\")
+        text = _field_text(field, context)
+        results.append(bool(text) and value.lower() in text.lower())
+    if "&&" in expression and "||" not in expression:
+        return all(results)
+    return any(results)
+
+
+def _eval_fingers(matcher: dict[str, Any], context: dict[str, Any]) -> bool:
+    for rule in matcher.get("rules") or []:
+        regexps = rule.get("regexps") if isinstance(rule, dict) else None
+        if not isinstance(regexps, dict):
+            continue
+        for field, patterns in regexps.items():
+            text = _field_text(str(field), context)
+            if isinstance(patterns, list) and any(
+                _regex_search(str(pattern), text) for pattern in patterns
+            ):
+                return True
+    return False
+
+
+def _eval_p1finger(matcher: dict[str, Any], context: dict[str, Any]) -> bool:
+    for entry in matcher.get("matchers") or []:
+        if not isinstance(entry, dict):
+            continue
+        text = _field_text(str(entry.get("location") or "body"), context)
+        if _word_match(entry.get("words"), text, "or"):
+            return True
+    return False
+
+
+def _eval_nuclei_http(matcher: dict[str, Any], context: dict[str, Any]) -> bool:
+    for request in matcher.get("http") or []:
+        if not isinstance(request, dict):
+            continue
+        for entry in request.get("matchers") or []:
+            if not isinstance(entry, dict):
+                continue
+            text = _field_text(str(entry.get("part") or "body"), context)
+            if entry.get("type") == "regex":
+                patterns = entry.get("regex") or []
+                if isinstance(patterns, list) and any(
+                    _regex_search(str(pattern), text) for pattern in patterns
+                ):
+                    return True
+            elif entry.get("type") == "word":
+                if _word_match(
+                    entry.get("words"),
+                    text,
+                    str(entry.get("condition") or "or").lower(),
+                ):
+                    return True
+    return False
+
+
+def _eval_ehole(matcher: dict[str, Any], context: dict[str, Any]) -> bool:
+    text = _field_text(str(matcher.get("location") or "body"), context)
+    return _word_match(matcher.get("keywords"), text, "or")
+
+
+def _eval_whatweb(matcher: dict[str, Any], context: dict[str, Any]) -> bool:
+    for entry in matcher.get("matches") or []:
+        text = str(entry.get("text") or "") if isinstance(entry, dict) else ""
+        if text and (
+            text.lower() in context.get("body", "").lower()
+            or text.lower() in context.get("header_text", "").lower()
+        ):
+            return True
+    return False
+
+
+def _evaluate_matcher(engine: str, matcher: dict[str, Any], context: dict[str, Any]) -> bool:
+    if engine == "wappalyzer":
+        return _eval_wappalyzer(matcher, context)
+    if engine == "kscan":
+        return _eval_kscan(matcher, context)
+    if engine == "fingerprinthub-web":
+        return _eval_fingerprinthub(matcher, context)
+    if engine == "goby":
+        return _eval_goby(matcher, context)
+    if engine == "dismap":
+        return _eval_dismap(matcher, context)
+    if engine == "fofa":
+        return _eval_fofa(matcher, context)
+    if engine == "fingers":
+        return _eval_fingers(matcher, context)
+    if engine == "p1finger":
+        return _eval_p1finger(matcher, context)
+    if engine == "tide":
+        return _eval_fofa({"value": matcher.get("expr") or ""}, context)
+    if engine == "nuclei-http":
+        return _eval_nuclei_http(matcher, context)
+    if engine == "ehole":
+        return _eval_ehole(matcher, context)
+    if engine == "whatweb":
+        return _eval_whatweb(matcher, context)
+    return False
+
+
+def _matcher_candidates(task_id: str) -> list[dict[str, Any]]:
+    context = _http_recon_context(task_id)
+    if not (
+        context["body"]
+        or context["title"]
+        or context["header_text"]
+        or context["script_src"]
+        or context["favicon_hashes"]
+    ):
+        return []
+    rows: list[dict[str, Any]] = []
+    if context["favicon_hashes"]:
+        placeholders = ",".join("?" for _ in context["favicon_hashes"])
+        rows.extend(
+            fetch_all(
+                f"""
+                SELECT knowledge_item_id, engine, matcher_json
+                FROM fingerprint_matchers
+                WHERE engine = 'favicon' AND match_key IN ({placeholders})
+                LIMIT 200
+                """,
+                tuple(sorted(context["favicon_hashes"])),
+            )
+        )
+    placeholders = ",".join("?" for _ in SUPPORTED_MATCHER_ENGINES)
+    for row in fetch_all(
+        f"""
+        SELECT knowledge_item_id, engine, matcher_json
+        FROM fingerprint_matchers
+        WHERE engine IN ({placeholders})
+        LIMIT 150000
+        """,
+        SUPPORTED_MATCHER_ENGINES,
+    ):
+        try:
+            matcher = json.loads(row["matcher_json"])
+        except json.JSONDecodeError:
+            continue
+        if _evaluate_matcher(row["engine"], matcher, context):
+            rows.append(row)
+    candidates: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in rows[:100]:
+        item_id = str(row["knowledge_item_id"])
+        if item_id in seen:
+            continue
+        seen.add(item_id)
+        item = get_knowledge_item(item_id)
+        if not item:
+            continue
+        product = str(item.get("product") or item.get("title") or "").strip()
+        if not product:
+            continue
+        candidates.append(
+            {
+                "product": product[:120],
+                "version": "",
+                "confidence": 0.7,
+                "source_tool": f"matcher:{row['engine']}",
+                "evidence": {
+                    "kind": "matcher",
+                    "engine": row["engine"],
+                    "knowledge_item_id": item_id,
+                    "matcher": json.loads(row["matcher_json"]),
+                },
+            }
+        )
     return candidates
 
 
@@ -267,6 +658,7 @@ def sync_task_fingerprints(task_id: str) -> list[dict[str, Any]]:
         *_recon_candidates(task_id),
         *_framework_candidates(task_id),
         *_declared_dependencies(task),
+        *_matcher_candidates(task_id),
     ]
     current_keys = {
         (candidate["product"], candidate["version"], candidate["source_tool"])
@@ -474,13 +866,17 @@ def _related_knowledge(item_id: str) -> list[dict[str, Any]]:
     return related
 
 
+def _normalize_product(value: str) -> str:
+    return re.sub(r"[_\s-]+", " ", value.strip().lower()).strip()
+
+
 def match_product_version(
     observation_product: str,
     observation_version: str,
     item: dict[str, Any],
 ) -> dict[str, Any] | None:
     def normalize(value: str) -> str:
-        return re.sub(r"[_\s-]+", " ", value.strip().lower()).strip()
+        return _normalize_product(value)
 
     target = normalize(observation_product)
     candidates: list[tuple[str, str]] = []
@@ -508,6 +904,19 @@ def match_product_version(
                         str(affected_product.get("version_range") or ""),
                     )
                 )
+    payload = item.get("payload") or {}
+    aliases: list[str] = []
+    for value in (
+        payload.get("aliases"),
+        payload.get("alias"),
+        (payload.get("meta") or {}).get("aliases")
+        if isinstance(payload.get("meta"), dict)
+        else None,
+    ):
+        if isinstance(value, list):
+            aliases.extend(str(alias) for alias in value if str(alias).strip())
+    if not candidates and target in {normalize(alias) for alias in aliases}:
+        candidates.append((str(item.get("product") or ""), ""))
     if not candidates and normalize(str(item.get("product") or "")) == target:
         candidates.append(
             (
@@ -546,14 +955,44 @@ def match_knowledge_for_task(task_id: str) -> list[dict[str, Any]]:
     observations = sync_task_fingerprints(task_id)
     if not observations:
         return []
-    knowledge_rows = fetch_all(
+    products = sorted(
+        {
+            _normalize_product(str(observation.get("product") or ""))
+            for observation in observations
+            if str(observation.get("product") or "").strip()
+        }
+    )
+    fingerprint_rows: list[dict[str, Any]] = []
+    for start in range(0, len(products), 200):
+        chunk = products[start : start + 200]
+        placeholders = ",".join("?" for _ in chunk)
+        fingerprint_rows.extend(
+            fetch_all(
+                f"""
+                SELECT * FROM knowledge_items
+                WHERE status = 'active' AND kind = 'fingerprint'
+                  AND product IN ({placeholders})
+                ORDER BY confidence DESC, updated_at DESC
+                LIMIT 5000
+                """,
+                tuple(chunk),
+            )
+        )
+    vulnerability_rows = fetch_all(
         """
         SELECT * FROM knowledge_items
-        WHERE status = 'active' AND kind IN ('vulnerability', 'fingerprint')
+        WHERE status = 'active' AND kind = 'vulnerability'
         ORDER BY confidence DESC, updated_at DESC
         LIMIT 5000
         """
     )
+    knowledge_rows: list[dict[str, Any]] = []
+    seen_knowledge_ids: set[str] = set()
+    for row in [*fingerprint_rows, *vulnerability_rows]:
+        if row["id"] in seen_knowledge_ids:
+            continue
+        seen_knowledge_ids.add(row["id"])
+        knowledge_rows.append(row)
     matches: list[dict[str, Any]] = []
     for observation in observations:
         for row in knowledge_rows:

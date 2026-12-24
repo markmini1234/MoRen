@@ -219,6 +219,31 @@ def _tool_defs() -> list[dict[str, Any]]:
                     "severity": {"type": "string"},
                     "endpoint": {"type": "string"},
                     "evidence": {"type": "string"},
+                    "reproduction": {
+                        "type": "object",
+                        "description": "结构化复现：入口点、前置条件、按顺序的真实请求/响应、预期与证明，以及可选 exchange_id",
+                        "properties": {
+                            "entry_point": {"type": "string"},
+                            "prerequisites": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                            "steps": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "request": {"type": "string"},
+                                        "response": {"type": "string"},
+                                        "expected": {"type": "string"},
+                                        "proves": {"type": "string"},
+                                        "exchange_id": {"type": "string"},
+                                    },
+                                },
+                            },
+                            "provenance": {"type": "string"},
+                        },
+                    },
                 },
                 "required": ["title", "endpoint", "evidence"],
             },
@@ -630,6 +655,9 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "traffic_exchange_id": exchange_id,
             "engine": "codex",
         }
+        reproduction = args.get("reproduction")
+        if not isinstance(reproduction, dict):
+            reproduction = {}
         severity = str(args.get("severity", "medium")).upper()
         fingerprint = canonical_finding_fingerprint(
             task["target"], str(args.get("title", "")), endpoint
@@ -647,6 +675,7 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             asset=task["target"],
             endpoint=endpoint,
             evidence=evidence,
+            reproduction=reproduction,
             impact="由 Codex 主 Agent 提出，待复核。",
             remediation="按证据复核并修复。",
             source="Codex Agent",

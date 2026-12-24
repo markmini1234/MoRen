@@ -785,6 +785,7 @@ async def run_static_api_recon(
     scopes: list[str],
     *,
     max_requests: int = 6,
+    headers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     if max_requests < 1:
         raise ValueError("API Recon 请求预算不足")
@@ -815,6 +816,7 @@ async def run_static_api_recon(
         headers={
             "User-Agent": "AIPentest-API-Recon/0.2",
             "Accept": "text/html,application/json,application/yaml,application/javascript,*/*;q=0.8",
+            **(headers or {}),
         },
     ) as client:
         status, headers, html_bytes = await _fetch_limited(

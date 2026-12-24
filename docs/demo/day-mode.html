@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>设置 · 外观主题 Demo</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --paper: #F4F3EE;
+      --panel: #FBFAF6;
+      --ink: #111111;
+      --muted: #5C574E;
+      --muted-2: #827C70;
+      --line: rgba(17,17,17,.22);
+      --line-strong: rgba(17,17,17,.55);
+      --orange: #FF4500;
+    }
+    html, body {
+      width: 1440px; height: 1000px;
+      background: var(--paper); color: var(--ink);
+      font-family: "Helvetica Neue", "PingFang SC", "Noto Sans SC", Arial, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    .shell { display: flex; height: 1000px; }
+    .sidebar {
+      width: 238px; flex: 0 0 238px; height: 100%;
+      padding: 20px 12px 14px; border-right: 1.5px solid var(--ink);
+      display: flex; flex-direction: column;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; padding: 0 8px 20px; }
+    .brand-mark { width: 36px; height: 36px; border: 2px solid var(--orange); display: grid; place-items: center; font-weight: 900; font-size: 18px; }
+    .brand strong { display: block; font-size: 20px; font-weight: 900; letter-spacing: .08em; }
+    .brand span { display: block; margin-top: 2px; color: var(--muted); font-size: 10px; }
+    .org { border: 1px solid var(--ink); background: var(--panel); padding: 10px; margin-bottom: 18px; }
+    .org small { color: var(--muted); font-size: 10px; font-weight: 700; }
+    .org b { display: block; margin-top: 4px; font-size: 13px; }
+    .nav-caption { color: var(--muted); font-size: 11px; font-weight: 800; letter-spacing: .14em; padding: 0 12px 8px; }
+    .nav { display: grid; gap: 3px; }
+    .nav button {
+      display: flex; align-items: center; gap: 11px; height: 40px; padding: 0 12px;
+      border: 0; background: transparent; color: #4F4B44; font-size: 14px; font-weight: 650; text-align: left;
+    }
+    .nav button.active { background: var(--ink); color: var(--paper); border-left: 4px solid var(--orange); }
+    .nav .gap { height: 14px; }
+    .nav-divider { height: 1px; background: var(--line-strong); margin: 12px 8px; }
+    .side-spacer { flex: 1; }
+    .side-foot { color: var(--muted); font-size: 12px; font-weight: 650; padding: 0 6px 12px; }
+    .license { border: 1px solid var(--ink); background: #E4F2EA; padding: 8px 10px; font-size: 11px; font-weight: 700; }
+
+    .main { flex: 1; padding: 30px 36px; overflow: hidden; background-image: linear-gradient(rgba(17,17,17,.06) 1px, transparent 1px), linear-gradient(90deg, rgba(17,17,17,.06) 1px, transparent 1px); background-size: 48px 48px; }
+    .eyebrow { color: #C93A00; font-size: 10px; font-weight: 800; letter-spacing: .16em; }
+    h1 { margin-top: 8px; font-size: 46px; font-weight: 900; letter-spacing: -.045em; }
+    .desc { margin-top: 10px; color: var(--muted); font-size: 14px; font-weight: 550; }
+    .tabs { display: inline-flex; gap: 4px; margin: 22px 0 18px; border: 1px solid var(--ink); background: var(--panel); padding: 4px; }
+    .tabs span { padding: 8px 14px; font-size: 12px; font-weight: 700; color: var(--muted); }
+    .tabs span.active { background: var(--ink); color: var(--paper); }
+
+    .layout { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 18px; }
+    .card { border: 1px solid var(--line-strong); background: var(--panel); padding: 18px; }
+    .card-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding-bottom: 12px; border-bottom: 1.5px solid var(--ink); }
+    .card-head h2 { font-size: 20px; font-weight: 850; }
+    .card-head small { color: var(--muted); font-size: 11px; }
+
+    .themes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 16px; }
+    .theme { border: 1px solid var(--line-strong); background: var(--panel); padding: 10px; cursor: pointer; }
+    .theme.selected { border: 2px solid var(--orange); }
+    .thumb { height: 116px; border: 1px solid var(--ink); position: relative; overflow: hidden; }
+    .thumb.light { background: #F4F3EE; }
+    .thumb.light .bar { position: absolute; left: 10px; right: 10px; top: 10px; height: 8px; background: #111; }
+    .thumb.light .block { position: absolute; left: 10px; top: 30px; width: 40%; height: 46px; background: #FBFAF6; border: 1px solid #111; }
+    .thumb.light .orange { position: absolute; right: 10px; top: 30px; width: 34%; height: 46px; background: #FF4500; }
+    .thumb.light .row { position: absolute; left: 10px; right: 10px; bottom: 12px; height: 1px; background: #111; box-shadow: 0 8px 0 #111, 0 16px 0 #111; }
+    .thumb.dark { background: #0B0A08; }
+    .thumb.dark .bar { position: absolute; left: 10px; right: 10px; top: 10px; height: 8px; background: #EDE6D8; }
+    .thumb.dark .block { position: absolute; left: 10px; top: 30px; width: 40%; height: 46px; background: #171511; border: 1px solid #3A352D; }
+    .thumb.dark .orange { position: absolute; right: 10px; top: 30px; width: 34%; height: 46px; background: #D0AA61; }
+    .thumb.dark .row { position: absolute; left: 10px; right: 10px; bottom: 12px; height: 1px; background: #3A352D; box-shadow: 0 8px 0 #3A352D, 0 16px 0 #3A352D; }
+    .thumb.auto { background: linear-gradient(90deg, #F4F3EE 50%, #0B0A08 50%); }
+    .thumb.auto .mark { position: absolute; left: 50%; top: 50%; transform: translate(-50%,-50%); width: 30px; height: 30px; border: 1.5px solid #111; background: var(--orange); }
+    .theme-name { display: flex; align-items: center; justify-content: space-between; margin-top: 10px; font-size: 14px; font-weight: 800; }
+    .theme-name i { font-style: normal; font-size: 10px; font-weight: 800; color: var(--paper); background: var(--ink); padding: 3px 7px; }
+    .theme-note { margin-top: 4px; color: var(--muted); font-size: 11px; }
+
+    .preview { margin-top: 16px; border: 1px solid var(--line-strong); background: var(--panel); }
+    .preview-head { display: flex; justify-content: space-between; padding: 10px 12px; border-bottom: 1px solid var(--line); font-size: 11px; font-weight: 750; color: var(--muted); }
+    .preview-body { height: 190px; margin: 12px; border: 1px solid var(--ink); background: #F4F3EE; position: relative; overflow: hidden; }
+    .preview-body .title { position: absolute; left: 16px; top: 18px; font-size: 26px; font-weight: 900; letter-spacing: -.04em; }
+    .preview-body .title::after { content: ""; display: inline-block; width: 8px; height: 8px; background: var(--orange); margin-left: 5px; }
+    .preview-body .rule { position: absolute; left: 16px; right: 16px; top: 62px; height: 1.5px; background: #111; }
+    .preview-body .scope { position: absolute; left: 16px; right: 16px; top: 76px; height: 34px; border: 1px solid #111; background: #FBFAF6; }
+    .preview-body .scope::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 4px; background: var(--orange); }
+    .preview-body .box { position: absolute; left: 16px; right: 16px; top: 120px; height: 52px; border: 1.5px solid #111; background: #FBFAF6; }
+    .preview-body .chip { position: absolute; left: 26px; bottom: 62px; border: 1px solid #111; background: #F4F3EE; padding: 4px 8px; font-size: 9px; font-weight: 700; }
+
+    .side { display: grid; gap: 14px; align-content: start; }
+    .side .card h3 { font-size: 17px; font-weight: 850; }
+    .side .card p { margin-top: 8px; color: var(--muted); font-size: 12px; line-height: 1.7; }
+    .kv { margin-top: 12px; border-top: 1px solid var(--line); }
+    .kv div { display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 11px; }
+    .kv span { color: var(--muted); }
+    .kv b { font-weight: 800; }
+    .actions { display: flex; gap: 8px; margin-top: 14px; }
+    .btn { border: 1px solid var(--ink); background: var(--panel); padding: 10px 12px; font-size: 12px; font-weight: 750; }
+    .btn.primary { background: var(--orange); }
+    .tip { margin-top: 12px; padding: 10px; border-left: 4px solid var(--orange); background: #FFF3EC; color: #6C320F; font-size: 11px; line-height: 1.65; }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">M</div>
+        <div><strong>墨刃</strong><span>AI 攻防协同平台</span></div>
+      </div>
+      <div class="org"><small>授权单位</small><b>本地授权靶场</b></div>
+      <div class="nav-caption">工作台</div>
+      <nav class="nav">
+        <button>对话</button><button>任务</button><button>源码审计</button>
+        <button>成果与资产</button><button>单位与授权</button><button>技能·工具</button><button>审批与审计</button>
+      </nav>
+      <div class="nav-divider"></div>
+      <div class="nav-caption">资源</div>
+      <nav class="nav"><button>知识中枢</button><button>自动化</button></nav>
+      <div class="side-spacer"></div>
+      <div class="nav-divider"></div>
+      <div class="side-foot">设置　帮助　v0.1.0</div>
+      <div class="license">已授权 · 本地授权靶场</div>
+    </aside>
+
+    <main class="main">
+      <span class="eyebrow">SETTINGS / APPEARANCE</span>
+      <h1>外观主题</h1>
+      <p class="desc">白昼模式只改变界面观感，不影响任务执行、证据留存与报告内容。</p>
+      <div class="tabs"><span>模型与运行</span><span class="active">外观主题</span><span>数据与备份</span></div>
+
+      <div class="layout">
+        <div>
+          <section class="card">
+            <div class="card-head"><h2>选择显示模式</h2><small>切换后立即生效 · 本机记忆</small></div>
+            <div class="themes">
+              <div class="theme selected">
+                <div class="thumb light"><div class="bar"></div><div class="block"></div><div class="orange"></div><div class="row"></div></div>
+                <div class="theme-name">白昼模式 <i>当前</i></div>
+                <div class="theme-note">米白底 · 黑线网格 · 亮橙焦点</div>
+              </div>
+              <div class="theme">
+                <div class="thumb dark"><div class="bar"></div><div class="block"></div><div class="orange"></div><div class="row"></div></div>
+                <div class="theme-name">暗夜模式</div>
+                <div class="theme-note">原深色界面 · 低光环境</div>
+              </div>
+              <div class="theme">
+                <div class="thumb auto"><div class="mark"></div></div>
+                <div class="theme-name">跟随系统</div>
+                <div class="theme-note">按系统外观自动切换</div>
+              </div>
+            </div>
+          </section>
+
+          <section class="preview">
+            <div class="preview-head"><span>白昼模式预览</span><span>首页 · 对话</span></div>
+            <div class="preview-body">
+              <div class="title">让漏洞发现有证据地思考</div>
+              <div class="rule"></div>
+              <div class="scope"></div>
+              <div class="box"></div>
+              <div class="chip">主控 Agent 指令</div>
+            </div>
+          </section>
+        </div>
+
+        <div class="side">
+          <section class="card">
+            <h3>白昼模式说明</h3>
+            <p>采用浅色瑞士极简风格：米白纸面、1px 黑色网格、亮橙色作为唯一视觉焦点。所有页面统一，不改变任何业务能力。</p>
+            <div class="kv">
+              <div><span>适用范围</span><b>全站界面</b></div>
+              <div><span>生效方式</span><b>即时切换</b></div>
+              <div><span>偏好保存</span><b>本机浏览器</b></div>
+              <div><span>对任务影响</span><b>无</b></div>
+            </div>
+            <div class="actions"><button class="btn primary">应用白昼模式</button><button class="btn">恢复暗夜</button></div>
+            <div class="tip">建议保留暗夜模式作为默认；白昼模式用于白天、投屏和导出评审截图。</div>
+          </section>
+        </div>
+      </div>
+    </main>
+  </div>
+</body>
+</html>

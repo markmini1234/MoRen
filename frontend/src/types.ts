@@ -140,12 +140,28 @@ export interface Finding {
   asset: string;
   endpoint: string;
   evidence: Record<string, unknown>;
+  reproduction: FindingReproduction;
   impact: string;
   remediation: string;
   source: string;
   fingerprint: string;
   created_at: string;
   updated_at: string;
+}
+
+export interface ReproductionStep {
+  request: string;
+  response: string;
+  expected: string;
+  proves: string;
+  exchange_id?: string;
+}
+
+export interface FindingReproduction {
+  entry_point?: string;
+  prerequisites?: string[];
+  steps?: ReproductionStep[];
+  provenance?: string;
 }
 
 export interface TaskDetail extends Task {
@@ -558,6 +574,9 @@ export interface McpServer {
   stdio_image: string;
   description: string;
   category: string;
+  agent_keys: string[];
+  skill_keys: string[];
+  deferred: boolean;
   enabled: boolean;
   status: "unchecked" | "connected" | "error";
   last_error: string;
@@ -589,6 +608,7 @@ export interface ModelSettings {
   max_http_requests: number;
   max_runtime_seconds: number;
   max_model_calls: number;
+  worker_count: number;
   auto_approve_session?: number;
   updated_at: string;
 }

@@ -1,0 +1,1680 @@
+/* Swiss light theme override.
+   Roll back with ./scripts/rollback-ui-dark.sh */
+
+:root {
+  --paper: #f4f3ee;
+  --paper-2: #fbfaf6;
+  --ink: #111111;
+  --bg: #f4f3ee;
+  --bg-soft: #eceae2;
+  --sidebar: #f4f3ee;
+  --panel: #fbfaf6;
+  --panel-raised: #ffffff;
+  --panel-hover: #efede6;
+  --line: rgba(17, 17, 17, 0.24);
+  --line-strong: rgba(17, 17, 17, 0.55);
+  --text: #111111;
+  --muted: #5c574e;
+  --muted-2: #827c70;
+  --gold: #ff4500;
+  --gold-bright: #c93a00;
+  --gold-soft: rgba(255, 69, 0, 0.08);
+  --gold-line: rgba(255, 69, 0, 0.42);
+  --red: #b3362b;
+  --red-soft: rgba(179, 54, 43, 0.08);
+  --orange: #ff4500;
+  --yellow: #855a00;
+  --blue: #1b647f;
+  --green: #14764a;
+  --green-soft: rgba(20, 118, 74, 0.08);
+  --shadow: none;
+  color: var(--ink);
+  background: var(--paper);
+}
+
+html,
+body,
+#root {
+  background: var(--paper) !important;
+  color: var(--ink);
+}
+
+body {
+  background: var(--paper) !important;
+}
+
+::selection {
+  color: var(--ink);
+  background: var(--orange);
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 0;
+  background: rgba(17, 17, 17, 0.3);
+  background-clip: padding-box;
+}
+
+.app-shell {
+  color: var(--ink);
+  background-color: var(--paper);
+  background-image:
+    linear-gradient(rgba(17, 17, 17, 0.06) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(17, 17, 17, 0.06) 1px, transparent 1px);
+  background-size: 48px 48px;
+}
+
+.app-shell,
+.app-shell *,
+.app-shell *::before,
+.app-shell *::after {
+  border-radius: 0 !important;
+  box-shadow: none !important;
+}
+
+.app-shell *,
+.app-shell *::before,
+.app-shell *::after {
+  background-image: none !important;
+}
+
+.app-shell :focus-visible {
+  outline: 2px solid var(--orange) !important;
+  outline-offset: 2px;
+}
+
+.app-shell .spin,
+.app-shell .spinner {
+  border-radius: 50% !important;
+}
+
+/* Shell and navigation */
+.app-shell .sidebar {
+  border-right: 1.5px solid var(--ink);
+  background: var(--sidebar) !important;
+}
+
+.app-shell .brand {
+  padding-bottom: 18px;
+}
+
+.app-shell .brand-mark {
+  filter: none;
+}
+
+.app-shell .brand-mark path {
+  stroke: var(--orange) !important;
+}
+
+.app-shell .brand-mark circle {
+  fill: var(--orange) !important;
+}
+
+.app-shell .brand strong {
+  color: var(--ink);
+  font-size: 20px;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+}
+
+.app-shell .brand span {
+  color: var(--muted);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+}
+
+.app-shell .selector {
+  border: 1px solid var(--ink);
+  color: var(--ink);
+  background: var(--paper-2) !important;
+}
+
+.app-shell .selector:hover {
+  border-color: var(--orange);
+  background: var(--panel-hover) !important;
+}
+
+.app-shell .selector-copy small {
+  color: var(--muted);
+  font-weight: 700;
+}
+
+.app-shell .selector-copy b,
+.app-shell .selector-copy select {
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.app-shell .selector-copy select option,
+.app-shell option {
+  color: var(--ink);
+  background: var(--panel-raised);
+}
+
+.app-shell .add-org-btn {
+  border: 1px solid var(--ink);
+  color: var(--ink);
+  background: var(--paper-2) !important;
+}
+
+.app-shell .add-org-btn:hover {
+  border-color: var(--ink);
+  color: var(--ink);
+  background: var(--orange) !important;
+}
+
+.app-shell .nav-caption {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+}
+
+.app-shell .nav-item {
+  color: #4f4b44;
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.app-shell .nav-item:hover {
+  color: var(--ink);
+  background: rgba(17, 17, 17, 0.06) !important;
+}
+
+.app-shell .nav-item.active {
+  color: var(--paper);
+  background: var(--ink) !important;
+}
+
+.app-shell .nav-item.active::before {
+  width: 4px;
+  background: var(--orange);
+}
+
+.app-shell .nav-item em {
+  color: var(--ink);
+  background: var(--orange) !important;
+  font-weight: 800;
+}
+
+.app-shell .nav-divider {
+  height: 1px;
+  background: var(--line-strong);
+}
+
+.app-shell .sidebar-footer {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.app-shell .sidebar-footer small {
+  color: var(--muted-2);
+}
+
+.app-shell .license-pill {
+  border: 1px solid var(--ink);
+  color: var(--ink);
+  background: var(--panel-raised) !important;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.app-shell .license-pill.authorized {
+  border-color: var(--ink);
+  color: var(--ink);
+  background: #e4f2ea !important;
+}
+
+.app-shell .license-pill i {
+  background: var(--green);
+}
+
+/* Generic surfaces and typography */
+.app-shell .main-stage {
+  background: transparent !important;
+}
+
+.app-shell .panel,
+.app-shell .metric-card,
+.app-shell .finding-table,
+.app-shell .modal,
+.app-shell .finding-drawer,
+.app-shell .conversation-session-rail,
+.app-shell .general-chat,
+.app-shell .qa-panel,
+.app-shell .runtime-loop-panel,
+.app-shell .task-runtime-context,
+.app-shell .task-history,
+.app-shell .run-summary-card {
+  border: 1px solid var(--line-strong);
+  color: var(--ink);
+  background: var(--panel) !important;
+}
+
+.app-shell .panel-head h2,
+.app-shell .page-head h1,
+.app-shell .modal-head h2,
+.app-shell .conversation-head h1,
+.app-shell .session-rail-head h2,
+.app-shell .panel h3,
+.app-shell .runtime-loop-panel h2,
+.app-shell .runtime-loop-panel h3 {
+  color: var(--ink);
+}
+
+.app-shell .page-head h1 {
+  font-size: clamp(34px, 3.8vw, 54px);
+  font-weight: 900;
+  letter-spacing: -0.045em;
+}
+
+.app-shell .page-head p {
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 550;
+}
+
+.app-shell .panel-head h2 {
+  font-size: 20px;
+  font-weight: 850;
+}
+
+.app-shell .eyebrow {
+  color: var(--gold-bright);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.16em;
+}
+
+.app-shell .metric-card {
+  border-top: 3px solid var(--ink);
+}
+
+.app-shell .metric-card::after {
+  display: none;
+}
+
+.app-shell .metric-card span {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.app-shell .metric-card strong {
+  color: var(--ink);
+  font-size: 42px;
+  font-weight: 900;
+  letter-spacing: -0.04em;
+}
+
+.app-shell .metric-card.danger strong {
+  color: var(--red);
+}
+
+.app-shell .metric-card small {
+  color: var(--muted-2);
+  font-size: 11px;
+}
+
+.app-shell .page-tabs {
+  border: 1px solid var(--ink);
+  background: var(--paper-2) !important;
+}
+
+.app-shell .page-tabs button {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.app-shell .page-tabs button:hover {
+  color: var(--ink);
+}
+
+.app-shell .page-tabs button.active {
+  color: var(--paper);
+  background: var(--ink) !important;
+}
+
+.app-shell .page-tabs button.active em,
+.app-shell .page-tabs button em {
+  color: var(--ink);
+  background: var(--orange) !important;
+  font-weight: 800;
+}
+
+/* Buttons */
+.app-shell .btn {
+  min-height: 38px;
+  border-radius: 0;
+  font-size: 13px;
+  font-weight: 750;
+  transform: none !important;
+}
+
+.app-shell .btn-gold {
+  border: 1px solid var(--ink);
+  color: var(--ink);
+  background: var(--orange) !important;
+}
+
+.app-shell .btn-gold:hover:not(:disabled) {
+  border-color: var(--ink);
+  color: var(--ink);
+  background: #ff6525 !important;
+}
+
+.app-shell .btn-ghost {
+  border: 1px solid var(--line-strong);
+  color: var(--ink);
+  background: var(--paper-2) !important;
+}
+
+.app-shell .btn-ghost:hover:not(:disabled) {
+  border-color: var(--ink);
+  color: var(--ink);
+  background: var(--panel-hover) !important;
+}
+
+.app-shell .btn-danger {
+  border: 1px solid var(--red);
+  color: var(--red);
+  background: var(--red-soft) !important;
+}
+
+.app-shell .btn-success {
+  border: 1px solid var(--green);
+  color: var(--green);
+  background: var(--green-soft) !important;
+}
+
+.app-shell .icon-btn {
+  border: 1px solid var(--line-strong);
+  color: var(--ink);
+  background: var(--paper-2) !important;
+}
+
+.app-shell .icon-btn:hover {
+  border-color: var(--orange);
+  color: var(--gold-bright);
+  background: var(--gold-soft) !important;
+}
+
+/* Inputs */
+.app-shell .field > span {
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 750;
+}
+
+.app-shell .field input,
+.app-shell .field textarea,
+.app-shell .field select,
+.app-shell .search-field,
+.app-shell .filter-field,
+.app-shell .conversation-session-search,
+.app-shell .qa-form textarea,
+.app-shell .worker-steering-form input,
+.app-shell textarea,
+.app-shell input,
+.app-shell select {
+  border-color: var(--line-strong);
+  color: var(--ink);
+  background-color: var(--panel-raised) !important;
+}
+
+.app-shell input::placeholder,
+.app-shell textarea::placeholder {
+  color: var(--muted-2);
+}
+
+.app-shell .field small,
+.app-shell .field .hint,
+.app-shell .check-field {
+  color: var(--muted);
+}
+
+.app-shell .callout-gold {
+  border-color: var(--gold-line);
+  color: #6c320f;
+  background: var(--gold-soft) !important;
+}
+
+.app-shell .form-error,
+.app-shell .inline-error,
+.app-shell .error-banner {
+  border: 1px solid var(--red);
+  color: var(--red);
+  background: var(--red-soft) !important;
+}
+
+.app-shell .form-success {
+  border: 1px solid var(--green);
+  color: var(--green);
+  background: var(--green-soft) !important;
+}
+
+.app-shell .modal-backdrop,
+.app-shell .drawer-backdrop {
+  background: rgba(17, 17, 17, 0.34) !important;
+  backdrop-filter: none;
+}
+
+.app-shell .modal-head {
+  border-bottom: 1px solid var(--line-strong);
+}
+
+.app-shell .workspace-preview {
+  border-color: var(--line-strong);
+  background: var(--panel-raised) !important;
+}
+
+.app-shell .workspace-preview span,
+.app-shell .workspace-preview code {
+  color: var(--muted);
+}
+
+/* Findings and tables */
+.app-shell .severity-title,
+.app-shell .severity-title b,
+.app-shell .severity-legend span {
+  color: var(--muted);
+}
+
+.app-shell .severity-title b {
+  color: var(--ink);
+  font-weight: 900;
+}
+
+.app-shell .severity-ribbon {
+  background: #e3e0d7 !important;
+}
+
+.app-shell .finding-row {
+  border-bottom: 1px solid var(--line);
+  color: var(--ink);
+}
+
+.app-shell .finding-row:not(.finding-row-head):hover {
+  background: var(--panel-hover) !important;
+}
+
+.app-shell .finding-row-head {
+  color: var(--muted);
+  background: var(--bg-soft) !important;
+  font-weight: 800;
+}
+
+.app-shell .finding-main strong {
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 750;
+}
+
+.app-shell .finding-main small,
+.app-shell .endpoint-cell small {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.app-shell .endpoint-cell code {
+  color: #3f3b35;
+  font-size: 11px;
+}
+
+.app-shell .pagination-bar,
+.app-shell .empty-state,
+.app-shell .empty-state strong {
+  color: var(--muted);
+}
+
+.app-shell .empty-state svg {
+  color: var(--gold-bright);
+}
+
+/* Status badges */
+.app-shell .severity-badge,
+.app-shell .status-badge,
+.app-shell .task-state,
+.app-shell .tool-status,
+.app-shell .config-state,
+.app-shell .honest-badge {
+  border-width: 1px;
+  font-size: 10px;
+  font-weight: 800;
+}
+
+.app-shell .severity-badge.critical {
+  border-color: #9e2a20;
+  color: #8f2118;
+  background: #f6e4e0 !important;
+}
+
+.app-shell .severity-badge.high {
+  border-color: #b44b12;
+  color: #8d3b0e;
+  background: #fce9db !important;
+}
+
+.app-shell .severity-badge.medium {
+  border-color: #8a6a10;
+  color: #6e5408;
+  background: #f6efd2 !important;
+}
+
+.app-shell .severity-badge.low,
+.app-shell .severity-badge.info {
+  border-color: #286a83;
+  color: #1d566d;
+  background: #e1edf2 !important;
+}
+
+.app-shell .status-badge.confirmed {
+  border-color: #1b7048;
+  color: #105f3b;
+  background: #e2f1e9 !important;
+}
+
+.app-shell .status-badge.needs_review {
+  border-color: #b15415;
+  color: #7e3b0d;
+  background: #fbeadf !important;
+}
+
+.app-shell .status-badge.false_positive,
+.app-shell .status-badge.fixed {
+  border-color: var(--line-strong);
+  color: var(--muted);
+  background: var(--bg-soft) !important;
+}
+
+/* Workbench hero */
+.app-shell .hero-stage {
+  width: 100%;
+  margin: 0;
+  padding-top: clamp(34px, 6vh, 70px);
+}
+
+.app-shell .hero-watermark {
+  display: none;
+}
+
+.app-shell .hero-title {
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 16px;
+  margin-bottom: 20px;
+  padding-bottom: 20px;
+  border-bottom: 1.5px solid var(--ink);
+}
+
+.app-shell .hero-title > div {
+  min-width: 0;
+}
+
+.app-shell .hero-title h1 {
+  color: var(--ink);
+  font-size: clamp(30px, 3.3vw, 46px);
+  font-weight: 900;
+  line-height: 1.1;
+  letter-spacing: -0.045em;
+}
+
+.app-shell .hero-title h1 i {
+  color: var(--orange);
+  font-weight: 900;
+}
+
+.app-shell .hero-title h1 span {
+  color: var(--ink);
+  font-weight: 900;
+}
+
+.app-shell .hero-title h1::after {
+  display: inline-block;
+  width: 11px;
+  height: 11px;
+  margin-left: 6px;
+  background: var(--orange);
+  content: "";
+  vertical-align: baseline;
+}
+
+.app-shell .hero-title p {
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+}
+
+.app-shell .scope-banner {
+  border: 1px solid var(--ink);
+  color: var(--ink);
+  background: var(--panel) !important;
+}
+
+.app-shell .scope-accent,
+.app-shell .scope-banner.ready .scope-accent {
+  width: 4px;
+  background: var(--orange) !important;
+}
+
+.app-shell .scope-copy strong {
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 800;
+}
+
+.app-shell .scope-copy strong span {
+  color: var(--ink);
+  background: var(--orange) !important;
+  font-size: 10px;
+  font-weight: 800;
+}
+
+.app-shell .scope-copy p {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.app-shell .composer-shell {
+  border: 1.5px solid var(--ink);
+  color: var(--ink);
+  background: var(--panel) !important;
+}
+
+.app-shell .composer-shell:focus-within {
+  border-color: var(--orange);
+  outline: 2px solid rgba(255, 69, 0, 0.16);
+  outline-offset: 1px;
+}
+
+.app-shell .composer-label {
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+}
+
+.app-shell .composer-label svg {
+  color: var(--orange);
+}
+
+.app-shell .composer-hint {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.app-shell .composer-shell textarea {
+  color: var(--ink);
+  background: transparent !important;
+  font-size: 16px;
+  line-height: 1.7;
+}
+
+.app-shell .square-btn,
+.app-shell .target-pill,
+.app-shell .model-pill,
+.app-shell .execution-mode-pill,
+.app-shell .mcp-optin-pill {
+  border: 1px solid var(--line-strong);
+  color: var(--ink);
+  background: var(--paper-2) !important;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.app-shell .square-btn {
+  color: var(--ink);
+}
+
+.app-shell .square-btn:hover,
+.app-shell .target-pill:hover,
+.app-shell .model-pill:hover,
+.app-shell .execution-mode-pill:hover,
+.app-shell .mcp-optin-pill:hover {
+  border-color: var(--orange);
+  color: var(--ink);
+}
+
+.app-shell .model-pill.connected,
+.app-shell .mcp-optin-pill.active {
+  border-color: var(--orange);
+  color: var(--ink);
+  background: var(--gold-soft) !important;
+}
+
+.app-shell .target-pill > span {
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.app-shell .target-pill select,
+.app-shell .execution-mode-pill select {
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.app-shell .send-btn {
+  border: 1.5px solid var(--ink);
+  border-radius: 0 !important;
+  color: var(--ink);
+  background: var(--orange) !important;
+}
+
+.app-shell .send-btn:hover:not(:disabled) {
+  background: #ff6525 !important;
+  transform: none;
+}
+
+.app-shell .quick-row > span,
+.app-shell .safety-line,
+.app-shell .recent-title {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.app-shell .quick-row button {
+  border: 1px solid var(--line-strong);
+  color: var(--ink);
+  background: var(--paper-2) !important;
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.app-shell .quick-row button:hover {
+  border-color: var(--orange);
+  color: var(--gold-bright);
+  background: var(--gold-soft) !important;
+}
+
+.app-shell .recent-strip {
+  border-top-color: var(--line-strong);
+}
+
+.app-shell .recent-task {
+  border-color: var(--line-strong);
+  background: var(--panel) !important;
+}
+
+.app-shell .recent-task strong {
+  color: var(--ink);
+}
+
+.app-shell .recent-task small {
+  color: var(--muted);
+}
+
+/* Conversation workspace */
+.app-shell .chat-workspace {
+  gap: 20px;
+}
+
+.app-shell .conversation-session-rail {
+  border: 1.5px solid var(--ink);
+  background: var(--panel) !important;
+}
+
+.app-shell .session-rail-head {
+  border-bottom: 1px solid var(--line-strong);
+}
+
+.app-shell .session-rail-head h2 {
+  font-size: 22px;
+  font-weight: 900;
+  letter-spacing: -0.03em;
+}
+
+.app-shell .conversation-session-search {
+  border: 1px solid var(--line-strong);
+  color: var(--muted);
+  background: var(--panel-raised) !important;
+}
+
+.app-shell .conversation-session-search input {
+  color: var(--ink);
+  background: transparent !important;
+}
+
+.app-shell .conversation-session-item {
+  border: 1px solid transparent;
+  color: var(--muted);
+}
+
+.app-shell .conversation-session-item:hover {
+  border-color: var(--line-strong);
+  background: var(--panel-hover) !important;
+}
+
+.app-shell .conversation-session-item.active {
+  border-color: var(--ink);
+  border-left: 4px solid var(--orange);
+  background: var(--bg-soft) !important;
+}
+
+.app-shell .conversation-session-copy strong {
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 750;
+}
+
+.app-shell .conversation-session-copy small,
+.app-shell .conversation-session-copy em {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.app-shell .conversation-session-empty,
+.app-shell .conversation-session-empty strong,
+.app-shell .conversation-session-empty p {
+  color: var(--muted);
+}
+
+.app-shell .conversation-session-empty svg {
+  color: var(--orange);
+}
+
+.app-shell .session-rail-footer {
+  border-top: 1px solid var(--line-strong);
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.app-shell .conversation-head {
+  padding-bottom: 14px;
+  border-bottom: 1.5px solid var(--ink);
+}
+
+.app-shell .conversation-head h1 {
+  font-size: clamp(20px, 2vw, 26px);
+  font-weight: 900;
+  letter-spacing: -0.03em;
+}
+
+.app-shell .conversation-head p,
+.app-shell .conversation-head p > span {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.app-shell .general-chat-msg.user .general-chat-content {
+  border-color: var(--ink);
+  color: var(--ink);
+  background: var(--gold-soft) !important;
+}
+
+.app-shell .general-chat-content {
+  border-color: var(--line-strong);
+  color: var(--ink);
+  background: var(--panel-raised) !important;
+}
+
+.app-shell .general-chat-role {
+  color: var(--muted);
+  font-weight: 700;
+}
+
+/* Progress, runtime and timeline */
+.app-shell .progress-track,
+.app-shell .task-history-progress > i,
+.app-shell .agent-progress-track {
+  background: #dfdcd3 !important;
+}
+
+.app-shell .progress-track i,
+.app-shell .task-history-progress em,
+.app-shell .agent-progress-track i {
+  background: var(--orange) !important;
+}
+
+.app-shell .progress-copy,
+.app-shell .progress-copy b,
+.app-shell .plan-loading {
+  color: var(--ink);
+}
+
+.app-shell .timeline-card,
+.app-shell .runtime-list-card,
+.app-shell .runtime-worker-list article,
+.app-shell .runtime-intent-list article {
+  border-color: var(--line-strong);
+  color: var(--ink);
+  background: var(--panel-raised) !important;
+}
+
+.app-shell .timeline-card header strong,
+.app-shell .runtime-list-card strong,
+.app-shell .runtime-intent-list strong {
+  color: var(--ink);
+}
+
+.app-shell .timeline-card time,
+.app-shell .timeline-card p,
+.app-shell .runtime-list-card small,
+.app-shell .runtime-intent-list small,
+.app-shell .runtime-intent-list em,
+.app-shell .runtime-empty {
+  color: var(--muted);
+}
+
+.app-shell .stream-state,
+.app-shell .mini-stats,
+.app-shell .mini-stats span,
+.app-shell .mini-stats b {
+  color: var(--muted);
+}
+
+.app-shell .mini-stats b {
+  color: var(--ink);
+}
+
+/* Drawer and details */
+.app-shell .drawer-head,
+.app-shell .drawer-section,
+.app-shell .detail-kv > div {
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+
+.app-shell .drawer-head h2,
+.app-shell .drawer-section h3 {
+  color: var(--ink);
+}
+
+.app-shell .drawer-section p,
+.app-shell .detail-kv dt,
+.app-shell .detail-kv dd,
+.app-shell .drawer-meta {
+  color: var(--muted);
+}
+
+.app-shell pre,
+.app-shell code {
+  color: #28251f;
+  background-color: var(--bg-soft);
+}
+
+/* Board, knowledge, tools and settings shared surfaces */
+.app-shell .board-column,
+.app-shell .board-card,
+.app-shell .knowledge-card,
+.app-shell .tool-card,
+.app-shell .setting-card,
+.app-shell .org-card,
+.app-shell .source-card,
+.app-shell .approval-row,
+.app-shell .audit-row,
+.app-shell .coverage-cell,
+.app-shell .ledger-panel {
+  border-color: var(--line-strong);
+  color: var(--ink);
+  background: var(--panel) !important;
+}
+
+.app-shell .board-card h3,
+.app-shell .knowledge-card h3,
+.app-shell .tool-card h3,
+.app-shell .setting-card h3,
+.app-shell .org-card h3,
+.app-shell .source-card h3,
+.app-shell .approval-row strong,
+.app-shell .audit-row strong {
+  color: var(--ink);
+}
+
+.app-shell .board-card p,
+.app-shell .knowledge-card p,
+.app-shell .tool-card p,
+.app-shell .setting-card p,
+.app-shell .org-card p,
+.app-shell .source-card p,
+.app-shell .approval-row small,
+.app-shell .audit-row small {
+  color: var(--muted);
+}
+
+@media (max-width: 980px) {
+  .app-shell .sidebar {
+    border-right: 1.5px solid var(--ink);
+  }
+
+  .app-shell .mobile-bar {
+    border-bottom: 1px solid var(--ink);
+    color: var(--ink);
+    background: var(--paper) !important;
+  }
+}
+
+/* Legacy light-on-dark colors that must be re-anchored on paper */
+.app-shell .brand strong,
+.app-shell .mobile-brand strong,
+.app-shell .boot-screen h1,
+.app-shell .task-head h1,
+.app-shell .tool-summary h2,
+.app-shell .org-card h2,
+.app-shell .asset-card h2,
+.app-shell .intel-card h2,
+.app-shell .help-main h2,
+.app-shell .board-empty h2,
+.app-shell .approval-empty h2,
+.app-shell .roadmap-panel h2,
+.app-shell .runtime-card h2,
+.app-shell .footprint-card h3,
+.app-shell .policy-panel > div:first-child h2,
+.app-shell .model-profile-head strong,
+.app-shell .mcp-server-card strong,
+.app-shell .mcp-catalog-card h3,
+.app-shell .schedule-copy strong,
+.app-shell .source-card strong,
+.app-shell .source-capabilities strong,
+.app-shell .tool-card h3,
+.app-shell .capability-card h3,
+.app-shell .capability-detail h4,
+.app-shell .borrowed-head strong,
+.app-shell .stage-artifact-head strong,
+.app-shell .fingerprint-grid header strong,
+.app-shell .knowledge-match-list strong,
+.app-shell .hypothesis-head strong,
+.app-shell .chain-review-title strong,
+.app-shell .chain-relation-flow strong,
+.app-shell .approval-list strong,
+.app-shell .approval-scope-confirm strong,
+.app-shell .connector-list strong,
+.app-shell .source-registry-grid article > strong,
+.app-shell .live-result-card > strong,
+.app-shell .live-capability-grid article > strong,
+.app-shell .knowledge-item-card > strong,
+.app-shell .intel-source strong,
+.app-shell .help-steps h3,
+.app-shell .graph-node strong,
+.app-shell .auth-profile-card strong,
+.app-shell .org-auth strong,
+.app-shell .plan-step.completed strong,
+.app-shell .plan-step.running strong,
+.app-shell .timeline-card strong,
+.app-shell .finding-preview-copy > strong,
+.app-shell .runtime-intent-list strong,
+.app-shell .runtime-worker-list strong,
+.app-shell .conversation-runtime-list strong,
+.app-shell .agent-message-head strong,
+.app-shell .conversation-event header strong,
+.app-shell .conversation-approval-copy strong,
+.app-shell .conversation-grant-strip strong,
+.app-shell .task-history-copy > strong,
+.app-shell .knowledge-metric-grid strong,
+.app-shell .task-metric-grid strong,
+.app-shell .coverage-detail-summary strong,
+.app-shell .coverage-detail-section article > header strong {
+  color: var(--ink) !important;
+}
+
+.app-shell .detail-section p,
+.app-shell .evidence-code,
+.app-shell .task-history-copy > small,
+.app-shell .task-history-tags code,
+.app-shell .chat-bubble p,
+.app-shell .agent-operation-panel[open] > summary {
+  color: var(--muted) !important;
+}
+
+.app-shell .task-history-progress b {
+  color: var(--ink) !important;
+}
+
+.app-shell .task-state.running {
+  border-color: #8a6a10;
+  color: #6e5408;
+  background: #f6efd2 !important;
+}
+
+.app-shell .task-state.completed {
+  border-color: #1b7048;
+  color: #105f3b;
+  background: #e2f1e9 !important;
+}
+
+.app-shell .task-state.failed {
+  border-color: #9e2a20;
+  color: #8f2118;
+  background: #f6e4e0 !important;
+}
+
+.app-shell .tool-status {
+  color: var(--muted);
+}
+
+.app-shell .tool-status.available,
+.app-shell .capability-state.enabled,
+.app-shell .agent-conclusion.completed {
+  border-color: #1b7048;
+  color: #105f3b;
+  background: #e2f1e9 !important;
+}
+
+.app-shell .tool-status.unconfigured,
+.app-shell .tool-status.detected,
+.app-shell .guard-decision.ask {
+  border-color: #8a6a10;
+  color: #6e5408;
+  background: #f6efd2 !important;
+}
+
+.app-shell .guard-decision.allow {
+  color: #105f3b;
+  background: #e2f1e9 !important;
+}
+
+.app-shell .guard-decision.deny {
+  color: #8f2118;
+  background: #f6e4e0 !important;
+}
+
+.app-shell .mode-tag {
+  border-color: #286a83;
+  color: #1d566d;
+  background: #e1edf2 !important;
+}
+
+.app-shell .honest-badge,
+.app-shell .approval-level-badge {
+  border-color: var(--ink);
+  color: var(--ink);
+  background: var(--paper-2) !important;
+}
+
+.app-shell .coverage-cell.tested {
+  color: #105f3b;
+  background: #e2f1e9 !important;
+}
+
+.app-shell .coverage-cell.finding {
+  color: #6e5408;
+  background: #f6efd2 !important;
+}
+
+.app-shell .coverage-cell.needs_review {
+  color: #7e3b0d;
+  background: #fbeadf !important;
+}
+
+.app-shell .coverage-type-filter button.active {
+  color: var(--paper);
+  background: var(--ink) !important;
+}
+
+.app-shell .conversation-event.finding .conversation-event-icon {
+  color: var(--orange);
+}
+
+.app-shell .toast {
+  border: 1px solid var(--ink);
+  color: var(--ink);
+  background: var(--paper-2) !important;
+}
+
+.app-shell .operator-avatar {
+  color: var(--paper);
+  background: var(--ink) !important;
+}
+
+.app-shell .conversation-composer textarea,
+.app-shell .conversation-worker-form input,
+.app-shell .worker-steering-form input,
+.app-shell .mcp-header-row input,
+.app-shell .runtime-worker-form input {
+  border-color: var(--line-strong);
+  color: var(--ink);
+  background: var(--panel-raised) !important;
+}
+
+/* Final contrast pass: residual light-on-dark text */
+.app-shell .tool-summary-stats strong,
+.app-shell .source-empty strong,
+.app-shell .auth-empty strong,
+.app-shell .org-section strong,
+.app-shell .board-recent-list strong,
+.app-shell .footprint-card div strong,
+.app-shell .footprint-card div code,
+.app-shell .help-callout p,
+.app-shell .help-callout code,
+.app-shell .help-steps code,
+.app-shell .active-unit-badge {
+  color: var(--ink) !important;
+}
+
+.app-shell .tool-summary-stats span,
+.app-shell .tool-summary-stats small,
+.app-shell .source-empty p,
+.app-shell .board-recent-list small {
+  color: var(--muted) !important;
+}
+
+.app-shell .knowledge-metric-grid article {
+  border-color: var(--line-strong);
+  background: var(--panel) !important;
+}
+
+.app-shell .knowledge-metric-grid strong {
+  color: var(--ink) !important;
+  font-weight: 900;
+}
+
+.app-shell .knowledge-metric-grid span,
+.app-shell .knowledge-metric-grid small {
+  color: var(--muted) !important;
+}
+
+.app-shell .knowledge-kind-tabs button {
+  border: 1px solid var(--line-strong);
+  color: var(--muted);
+  background: var(--paper-2) !important;
+  font-weight: 700;
+}
+
+.app-shell .knowledge-kind-tabs button em {
+  color: var(--muted);
+  background: var(--bg-soft) !important;
+}
+
+.app-shell .knowledge-kind-tabs button.active {
+  border-color: var(--ink);
+  color: var(--paper);
+  background: var(--ink) !important;
+}
+
+.app-shell .knowledge-kind-tabs button.active em {
+  color: var(--ink);
+  background: var(--orange) !important;
+}
+
+.app-shell .approval-status {
+  color: var(--muted) !important;
+}
+
+.app-shell .approval-status.approved {
+  color: #105f3b !important;
+  font-weight: 800;
+}
+
+.app-shell .approval-status.rejected {
+  color: #8f2118 !important;
+  font-weight: 800;
+}
+
+.app-shell .model-active-badge {
+  border-color: var(--orange);
+  color: var(--ink) !important;
+  background: var(--paper-2) !important;
+  font-weight: 800;
+}
+
+.app-shell .help-callout {
+  border-color: var(--orange);
+  background: var(--gold-soft) !important;
+}
+
+/* Approvals and organization policy panels */
+.app-shell .policy-panel strong,
+.app-shell .policy-grid strong,
+.app-shell .action-matrix strong,
+.app-shell .approval-row strong,
+.app-shell .audit-row strong {
+  color: var(--ink) !important;
+  font-weight: 800;
+}
+
+.app-shell .policy-panel p,
+.app-shell .policy-grid p,
+.app-shell .action-matrix p,
+.app-shell .policy-panel small,
+.app-shell .policy-grid small,
+.app-shell .action-matrix small {
+  color: var(--muted) !important;
+}
+
+.app-shell .policy-grid article {
+  border-color: var(--line-strong);
+  background: var(--panel-raised) !important;
+}
+
+.app-shell .chain-review-item {
+  border-color: var(--line-strong);
+  background: var(--panel) !important;
+}
+
+.app-shell .chain-review-block b {
+  color: var(--ink) !important;
+}
+
+.app-shell .chain-review-block p,
+.app-shell .chain-review-block small,
+.app-shell .chain-review-block li {
+  color: var(--muted) !important;
+}
+
+.app-shell .chain-review-title span {
+  border-color: #b15415;
+  color: #7e3b0d !important;
+  background: #fbeadf !important;
+  font-weight: 800;
+}
+
+.app-shell .approval-decision-panel {
+  border-color: var(--line-strong);
+  background: var(--panel-raised) !important;
+}
+
+/* Danger buttons: solid red block with paper text, no red-on-red */
+.app-shell .btn-danger,
+.app-shell .approval-actions-three .approval-reject {
+  border: 1px solid #9e2a20 !important;
+  color: #fbfaf6 !important;
+  background: #b3362b !important;
+  font-weight: 800;
+}
+
+.app-shell .btn-danger:hover:not(:disabled),
+.app-shell .approval-actions-three .approval-reject:hover:not(:disabled) {
+  border-color: #7d1c14 !important;
+  color: #ffffff !important;
+  background: #9e2a20 !important;
+}
+
+.app-shell .chain-review-effects b,
+.app-shell .chain-review-effects span {
+  color: var(--ink) !important;
+}
+
+.app-shell .chain-review-block ::marker,
+.app-shell .chain-review-block li::marker {
+  color: var(--muted);
+}
+
+/* Audit trail in approvals */
+.app-shell .audit-panel,
+.app-shell .audit-list {
+  border-color: var(--line-strong);
+}
+
+.app-shell .audit-list article {
+  border-bottom-color: var(--line);
+}
+
+.app-shell .audit-list strong {
+  color: var(--ink) !important;
+  font-size: 12px;
+  font-weight: 750;
+}
+
+.app-shell .audit-list time,
+.app-shell .audit-list small,
+.app-shell .audit-empty {
+  color: var(--muted) !important;
+}
+
+.app-shell .audit-list code {
+  color: #3f3b35 !important;
+}
+
+@media (max-width: 680px) {
+  .app-shell .main-stage {
+    padding: 18px 16px 30px;
+  }
+
+  .app-shell .hero-title h1 {
+    font-size: 30px;
+    line-height: 1.18;
+  }
+
+  .app-shell .hero-title h1::after {
+    width: 8px;
+    height: 8px;
+    margin-left: 4px;
+  }
+
+  .app-shell .hero-title p {
+    font-size: 9px;
+    letter-spacing: 0.08em;
+  }
+
+  .app-shell .page-head h1 {
+    font-size: 34px;
+  }
+
+  .app-shell .composer-shell textarea {
+    min-height: 92px;
+    font-size: 15px;
+  }
+}
+
+/* Appearance settings */
+.app-shell .appearance-intro,
+.app-shell .appearance-current,
+.app-shell .appearance-copy small {
+  color: var(--muted) !important;
+}
+
+.app-shell .appearance-option {
+  border: 1px solid var(--line-strong);
+  color: var(--ink);
+  background: var(--paper-2) !important;
+}
+
+.app-shell .appearance-option:hover {
+  border-color: var(--orange);
+}
+
+.app-shell .appearance-option.active {
+  border: 2px solid var(--orange);
+}
+
+.app-shell .appearance-copy strong {
+  color: var(--ink) !important;
+  font-weight: 750;
+}
+
+.app-shell .appearance-check {
+  color: var(--ink) !important;
+  background: var(--orange) !important;
+  font-weight: 800;
+}
+
+.app-shell .appearance-thumb {
+  border-color: var(--line-strong);
+}
+
+.app-shell .model-test-state.ok {
+  color: #105f3b !important;
+  font-weight: 800;
+}
+
+.app-shell .model-test-state.error {
+  color: #8f2118 !important;
+  font-weight: 800;
+}
+
+/* Main agent conversation surfaces */
+.app-shell .conversation-surface {
+  border: 1.5px solid var(--ink);
+  background: var(--paper) !important;
+}
+
+.app-shell .agent-message {
+  border-color: var(--line-strong);
+  background: transparent !important;
+}
+
+.app-shell .agent-bubble,
+.app-shell .chat-bubble {
+  border: 1px solid var(--line-strong);
+  color: var(--ink);
+  background: var(--panel) !important;
+}
+
+.app-shell .chat-bubble {
+  background: var(--panel-raised) !important;
+}
+
+.app-shell .chat-bubble header strong,
+.app-shell .chat-bubble p {
+  color: var(--ink) !important;
+}
+
+.app-shell .chat-bubble time,
+.app-shell .chat-bubble footer,
+.app-shell .agent-message-head > span {
+  color: var(--muted) !important;
+}
+
+.app-shell .agent-operation-panel {
+  border-color: var(--line-strong);
+  background: var(--panel-raised) !important;
+}
+
+.app-shell .agent-operation-panel > summary {
+  color: var(--muted) !important;
+}
+
+.app-shell .agent-operation-panel[open] > summary {
+  border-bottom: 1px solid var(--line-strong);
+  color: var(--ink) !important;
+}
+
+.app-shell .conversation-plan-rail .plan-step-summary > div:nth-child(2) {
+  background: var(--paper) !important;
+}
+
+.app-shell .plan-step strong,
+.app-shell .plan-step.completed strong,
+.app-shell .plan-step.running strong {
+  color: var(--ink) !important;
+}
+
+.app-shell .plan-step small {
+  color: var(--muted) !important;
+}
+
+.app-shell .plan-step.completed > i {
+  background: var(--orange) !important;
+}
+
+.app-shell .conversation-event {
+  border: 1px solid var(--line-strong);
+  background: var(--panel-raised) !important;
+}
+
+.app-shell .conversation-event header strong {
+  color: var(--ink) !important;
+}
+
+.app-shell .conversation-event time,
+.app-shell .conversation-event p {
+  color: var(--muted) !important;
+}
+
+.app-shell .conversation-event-icon {
+  border-color: var(--line-strong);
+  color: var(--orange) !important;
+  background: var(--gold-soft) !important;
+}
+
+.app-shell .conversation-composer {
+  border-top: 1px solid var(--line-strong);
+  background: var(--panel) !important;
+}
+
+.app-shell .conversation-composer-head {
+  color: var(--ink) !important;
+}
+
+.app-shell .conversation-composer-head em {
+  color: var(--muted) !important;
+}
+
+.app-shell .conversation-composer textarea {
+  border: 1px solid var(--line-strong);
+  color: var(--ink);
+  background: var(--panel-raised) !important;
+}
+
+.app-shell .conversation-session-item.active .conversation-session-copy strong {
+  color: var(--ink) !important;
+}
+
+/* Board summary tiles and attack graph */
+.app-shell .board-summary > div {
+  border: 1px solid var(--line-strong);
+  background: var(--panel) !important;
+}
+
+.app-shell .board-summary span,
+.app-shell .board-summary strong {
+  color: var(--muted) !important;
+}
+
+.app-shell .board-summary strong {
+  color: var(--ink) !important;
+  font-weight: 750;
+}
+
+.app-shell .graph-scroll {
+  background-color: var(--paper) !important;
+  background-image:
+    linear-gradient(rgba(17, 17, 17, 0.055) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(17, 17, 17, 0.055) 1px, transparent 1px) !important;
+  background-size: 28px 28px !important;
+}
+
+.app-shell .graph-node {
+  border: 1px solid var(--line-strong);
+  background: var(--panel-raised) !important;
+}
+
+.app-shell .graph-node .node-icon {
+  border-color: var(--line-strong);
+  color: var(--orange) !important;
+  background: var(--gold-soft) !important;
+}
+
+.app-shell .graph-node strong {
+  color: var(--ink) !important;
+  font-weight: 800;
+}
+
+.app-shell .graph-node small,
+.app-shell .graph-node em {
+  color: var(--muted) !important;
+}
+
+.app-shell .graph-node .node-check {
+  color: var(--green) !important;
+}
+
+.app-shell .coverage-matrix {
+  background: var(--panel-raised) !important;
+}
+
+.app-shell .coverage-matrix thead th {
+  color: var(--ink) !important;
+  background: var(--bg-soft) !important;
+  font-weight: 800;
+}
+
+.app-shell .coverage-matrix tbody th {
+  color: var(--ink) !important;
+  font-weight: 700;
+}
+
+.app-shell .coverage-cell.untested {
+  color: var(--muted) !important;
+  background: var(--paper-2) !important;
+}

@@ -118,6 +118,47 @@ export function FindingDrawer({ finding: initialFinding, onClose, onUpdateStatus
             <h3>修复建议</h3>
             <p>{finding.remediation}</p>
           </section>
+          {finding.reproduction?.steps?.length ? (
+            <section className="detail-section">
+              <h3>复现步骤</h3>
+              {finding.reproduction.entry_point && (
+                <p>
+                  <strong>入口点：</strong>
+                  {finding.reproduction.entry_point}
+                </p>
+              )}
+              {finding.reproduction.prerequisites?.length ? (
+                <div className="reproduction-block">
+                  <strong>前置条件</strong>
+                  <ul>
+                    {finding.reproduction.prerequisites.map((item) => (
+                      <li key={item}>{item}</li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+              <div className="reproduction-steps">
+                {finding.reproduction.steps.map((step, index) => (
+                  <article key={`${index}-${step.exchange_id ?? "step"}`}>
+                    <header>
+                      <b>步骤 {index + 1}</b>
+                      {step.exchange_id && <code>{step.exchange_id}</code>}
+                    </header>
+                    {step.request && <pre>{step.request}</pre>}
+                    {step.response && <pre>{step.response}</pre>}
+                    {step.expected && <p><strong>预期：</strong>{step.expected}</p>}
+                    {step.proves && <p><strong>证明：</strong>{step.proves}</p>}
+                  </article>
+                ))}
+              </div>
+              {finding.reproduction.provenance && (
+                <p>
+                  <strong>来源链：</strong>
+                  {finding.reproduction.provenance}
+                </p>
+              )}
+            </section>
+          ) : null}
           <section className="detail-section">
             <div className="section-heading-row">
               <h3>可复核证据</h3>

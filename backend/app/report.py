@@ -425,29 +425,70 @@ def render_ledger_markdown_report(
             f"- 使用的工具：{ev.get('tool') or ev.get('engine') or f.get('source') or '—'}",
             f"- 关键判断依据：{_trunc(ev.get('verification') or ev.get('reason') or '—', 600)}",
             "",
-            "### 4.5 验证证据",
-            "",
-            "**请求（Request）：**",
-            "",
-            "```http",
-            _trunc(ev.get("request") or ev.get("request_excerpt") or f"{ev.get('method') or ''} {ev.get('url') or f.get('endpoint') or ''}".strip() or '—'),
-            "```",
-            "",
-            "**响应（Response）：**",
-            "",
-            "```http",
-            _trunc(ev.get("response") or ev.get("response_excerpt") or _trunc(json.dumps(ev, ensure_ascii=False))),
-            "```",
-            "",
-            "**验证结果：**",
-            "",
-            _trunc(ev.get("verification") or ev.get("reason") or "—", 800),
-            "",
-            "### 4.6 PoC 证明",
-            "",
-            "```text",
-            _trunc(ev.get("poc") or ev.get("verification") or ev.get("evidence") or "—", 1200),
-            "```",
+        ]
+        reproduction = f.get("reproduction")
+        if isinstance(reproduction, dict) and reproduction.get("steps"):
+            L += [
+                "### 4.5 复现步骤",
+                "",
+                f"- 入口点：{reproduction.get('entry_point') or ev.get('url') or f.get('endpoint') or '—'}",
+            ]
+            prerequisites = reproduction.get("prerequisites") or []
+            if isinstance(prerequisites, list) and prerequisites:
+                L += ["- 前置条件：", *[f"  - {item}" for item in prerequisites[:20]]]
+            for index, step in enumerate(reproduction.get("steps") or [], 1):
+                if not isinstance(step, dict):
+                    continue
+                L += [
+                    "",
+                    f"#### 步骤 {index}",
+                    "",
+                    "**请求（Request）：**",
+                    "",
+                    "```http",
+                    _trunc(step.get("request") or "—", 12000),
+                    "```",
+                    "",
+                    "**响应（Response）：**",
+                    "",
+                    "```http",
+                    _trunc(step.get("response") or "—", 12000),
+                    "```",
+                    "",
+                    f"- 预期：{_trunc(step.get('expected') or '—', 1200)}",
+                    f"- 证明：{_trunc(step.get('proves') or '—', 1200)}",
+                ]
+                if step.get("exchange_id"):
+                    L.append(f"- 流量包：{step['exchange_id']}")
+            if reproduction.get("provenance"):
+                L += ["", f"- 来源链：{_trunc(reproduction['provenance'], 2000)}"]
+        else:
+            L += [
+                "### 4.5 验证证据",
+                "",
+                "**请求（Request）：**",
+                "",
+                "```http",
+                _trunc(ev.get("request") or ev.get("request_excerpt") or f"{ev.get('method') or ''} {ev.get('url') or f.get('endpoint') or ''}".strip() or '—'),
+                "```",
+                "",
+                "**响应（Response）：**",
+                "",
+                "```http",
+                _trunc(ev.get("response") or ev.get("response_excerpt") or _trunc(json.dumps(ev, ensure_ascii=False))),
+                "```",
+                "",
+                "**验证结果：**",
+                "",
+                _trunc(ev.get("verification") or ev.get("reason") or "—", 800),
+                "",
+                "### 4.6 PoC 证明",
+                "",
+                "```text",
+                _trunc(ev.get("poc") or ev.get("verification") or ev.get("evidence") or "—", 1200),
+                "```",
+            ]
+        L += [
             "",
             "### 4.7 漏洞影响",
             "",

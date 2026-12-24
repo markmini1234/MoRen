@@ -95,7 +95,10 @@ def _decode_event(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def _decode_finding(row: dict[str, Any]) -> dict[str, Any]:
-    return decode_json_fields(row, ("evidence",))
+    decoded = decode_json_fields(row, ("evidence", "reproduction"))
+    if not isinstance(decoded.get("reproduction"), dict):
+        decoded["reproduction"] = {}
+    return decoded
 
 
 def list_organizations() -> list[dict[str, Any]]:
@@ -334,7 +337,45 @@ def create_task_record(
     created = get_task(task_id)
     if created is None:
         raise RuntimeError("任务创建后无法读取")
+    upsert_exploration_node(
+        task_id,
+        node_id=f"goal:{task_id}",
+        kind="goal",
+        title=prompt[:500],
+        payload={
+            "task_id": task_id,
+            "target": target,
+            "scope_snapshot": scope_snapshot,
+            "goal": prompt,
+        },
+        status="open",
+    )
+    _sync_decomposed_goals(task_id, prompt)
     return created
+
+
+def _sync_decomposed_goals(task_id: str, prompt: str) -> None:
+    from .goal_engine import decompose_goal_text
+
+    root_id = f"goal:{task_id}"
+    for index, text in enumerate(decompose_goal_text(prompt), 1):
+        if text.strip() == str(prompt or "").strip():
+            continue
+        node_id = f"goal:{task_id}:{index}"
+        upsert_exploration_node(
+            task_id,
+            node_id=node_id,
+            kind="goal",
+            title=text[:500],
+            payload={"goal": text, "source": "rule_decomposition"},
+            status="open",
+        )
+        add_exploration_edge(
+            task_id,
+            source_id=root_id,
+            target_id=node_id,
+            relation="derived_from",
+        )
 
 
 def update_task(task_id: str, **fields: Any) -> None:
@@ -547,6 +588,7 @@ def upsert_finding(
     asset: str,
     endpoint: str,
     evidence: dict[str, Any],
+    reproduction: dict[str, Any] | None = None,
     impact: str,
     remediation: str,
     source: str,
@@ -566,8 +608,8 @@ def upsert_finding(
             INSERT INTO findings
               (id, task_id, project_id, organization_id, title, severity, status, category,
                cwe, cve, asset, endpoint, evidence, impact, remediation, source, fingerprint,
-               created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               reproduction, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(task_id, fingerprint) DO UPDATE SET
               updated_at = excluded.updated_at,
               title = CASE
@@ -601,6 +643,10 @@ def upsert_finding(
                 WHEN findings.status = 'CONFIRMED' AND excluded.status != 'CONFIRMED'
                   THEN findings.evidence
                 ELSE excluded.evidence
+              END,
+              reproduction = CASE
+                WHEN excluded.reproduction != '{}' THEN excluded.reproduction
+                ELSE findings.reproduction
               END
             """,
             (
@@ -621,6 +667,7 @@ def upsert_finding(
                 remediation,
                 source,
                 fingerprint,
+                json.dumps(reproduction or {}, ensure_ascii=False),
                 timestamp,
                 timestamp,
             ),
@@ -629,7 +676,56 @@ def upsert_finding(
             "SELECT * FROM findings WHERE task_id = ? AND fingerprint = ?",
             (task_id, fingerprint),
         ).fetchone()
-    return _decode_finding(dict(row))
+    finding = _decode_finding(dict(row))
+    finding_node_id = f"finding:{finding['id']}"
+    upsert_exploration_node(
+        task_id,
+        node_id=finding_node_id,
+        kind="finding",
+        title=str(finding.get("title") or ""),
+        payload={
+            "finding_id": finding["id"],
+            "severity": finding.get("severity"),
+            "status": finding.get("status"),
+            "endpoint": finding.get("endpoint"),
+            "asset": finding.get("asset"),
+        },
+        status=str(finding.get("status") or "NEEDS_REVIEW").lower(),
+    )
+    intent_id = str((evidence or {}).get("intent_id") or "")
+    if intent_id:
+        intent_node_id = (
+            intent_id if intent_id.startswith("intent:") else f"intent:{intent_id}"
+        )
+        if fetch_one(
+            "SELECT id FROM exploration_nodes WHERE id = ?",
+            (intent_node_id,),
+        ):
+            add_exploration_edge(
+                task_id,
+                source_id=intent_node_id,
+                target_id=finding_node_id,
+                relation="yields",
+            )
+    return finding
+
+
+def update_finding_reproduction(
+    finding_id: str,
+    reproduction: dict[str, Any],
+) -> dict[str, Any] | None:
+    existing = get_finding(finding_id)
+    if not existing:
+        return None
+    execute(
+        "UPDATE findings SET reproduction = ?, updated_at = ? WHERE id = ?",
+        (
+            json.dumps(reproduction or {}, ensure_ascii=False),
+            now_iso(),
+            finding_id,
+        ),
+    )
+    return get_finding(finding_id)
 
 
 def update_finding_status(finding_id: str, status: str) -> dict[str, Any] | None:
@@ -1322,8 +1418,19 @@ def delete_schedule(schedule_id: str) -> bool:
 
 def _decode_mcp_server(row: dict[str, Any], *, mask_headers: bool = True) -> dict[str, Any]:
     decoded = decode_json_fields(
-        row, ("discovered_tools", "headers", "env_headers", "stdio_args")
+        row,
+        (
+            "discovered_tools",
+            "headers",
+            "env_headers",
+            "stdio_args",
+            "agent_keys_json",
+            "skill_keys_json",
+        ),
     )
+    decoded["agent_keys"] = decoded.pop("agent_keys_json", [])
+    decoded["skill_keys"] = decoded.pop("skill_keys_json", [])
+    decoded["deferred"] = bool(decoded.get("deferred", 0))
     if mask_headers:
         decoded["header_names"] = sorted(decoded["headers"].keys())
         decoded["headers"] = {
@@ -1347,6 +1454,9 @@ def create_mcp_server(
     stdio_image: str,
     description: str,
     category: str,
+    agent_keys: list[str] | None = None,
+    skill_keys: list[str] | None = None,
+    deferred: bool = False,
     enabled: bool,
 ) -> dict[str, Any]:
     server_id = new_id("mcp")
@@ -1356,8 +1466,8 @@ def create_mcp_server(
         INSERT INTO mcp_servers
           (id, name, transport, endpoint, bearer_token_env, headers, env_headers,
            stdio_command, stdio_args, stdio_image, description, category, enabled,
-           created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           agent_keys_json, skill_keys_json, deferred, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             server_id,
@@ -1373,6 +1483,9 @@ def create_mcp_server(
             description,
             category,
             1 if enabled else 0,
+            json.dumps(agent_keys or [], ensure_ascii=False),
+            json.dumps(skill_keys or [], ensure_ascii=False),
+            1 if deferred else 0,
             timestamp,
             timestamp,
         ),
@@ -1402,6 +1515,69 @@ def create_mcp_server(
 def list_mcp_servers() -> list[dict[str, Any]]:
     rows = fetch_all("SELECT * FROM mcp_servers ORDER BY created_at DESC")
     return [_decode_mcp_server(row) for row in rows]
+
+
+def list_mcp_servers_for_agent(
+    agent_key: str,
+    *,
+    unlocked_skills: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    servers = list_mcp_servers()
+    normalized = agent_key.strip().lower()
+    unlocked = {
+        str(item).strip().lower()
+        for item in (unlocked_skills or [])
+        if str(item).strip()
+    }
+    available: list[dict[str, Any]] = []
+    for server in servers:
+        bindings = [
+            str(item).strip().lower()
+            for item in (server.get("agent_keys") or [])
+            if str(item).strip()
+        ]
+        skill_keys = {
+            str(item).strip().lower()
+            for item in (server.get("skill_keys") or [])
+            if str(item).strip()
+        }
+        if server.get("deferred") and not skill_keys:
+            continue
+        if server.get("deferred") and skill_keys and not (skill_keys & unlocked):
+            continue
+        if not bindings:
+            available.append(server)
+            continue
+        if "*" in bindings or normalized in bindings:
+            available.append(server)
+    return available
+
+
+def set_mcp_server_agent_binding(
+    server_id: str,
+    *,
+    agent_keys: list[str],
+    skill_keys: list[str] | None = None,
+    deferred: bool,
+) -> dict[str, Any] | None:
+    existing = get_mcp_server_secret(server_id)
+    if not existing:
+        return None
+    execute(
+        """
+        UPDATE mcp_servers
+        SET agent_keys_json = ?, skill_keys_json = ?, deferred = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (
+            json.dumps(list(dict.fromkeys(agent_keys)), ensure_ascii=False),
+            json.dumps(list(dict.fromkeys(skill_keys or [])), ensure_ascii=False),
+            1 if deferred else 0,
+            now_iso(),
+            server_id,
+        ),
+    )
+    return get_mcp_server(server_id)
 
 
 def get_mcp_server(server_id: str) -> dict[str, Any] | None:
@@ -1816,6 +1992,7 @@ def update_settings(
     max_http_requests: int,
     max_runtime_seconds: int,
     max_model_calls: int,
+    worker_count: int = 2,
     auto_approve_session: bool | None = None,
 ) -> dict[str, Any]:
     existing = get_settings(include_secret=True)
@@ -1831,6 +2008,7 @@ def update_settings(
         UPDATE settings
         SET model_base_url = ?, model_name = ?, model_api_key = ?,
             max_http_requests = ?, max_runtime_seconds = ?, max_model_calls = ?,
+            worker_count = ?,
             auto_approve_session = ?,
             updated_at = ?
         WHERE id = 1
@@ -1842,6 +2020,7 @@ def update_settings(
             max_http_requests,
             max_runtime_seconds,
             max_model_calls,
+            max(1, min(4, int(worker_count))),
             approve_value,
             now_iso(),
         ),
@@ -1882,6 +2061,7 @@ def update_settings(
             "max_http_requests": max_http_requests,
             "max_runtime_seconds": max_runtime_seconds,
             "max_model_calls": max_model_calls,
+            "worker_count": max(1, min(4, int(worker_count))),
         },
     )
     return get_settings()
@@ -2099,6 +2279,192 @@ def _decode_runtime_intent(row: dict[str, Any]) -> dict[str, Any]:
     return decoded
 
 
+def upsert_exploration_node(
+    task_id: str,
+    *,
+    node_id: str,
+    kind: str,
+    title: str,
+    payload: dict[str, Any] | None = None,
+    status: str = "open",
+) -> dict[str, Any]:
+    timestamp = now_iso()
+    execute(
+        """
+        INSERT INTO exploration_nodes
+          (id, task_id, kind, title, payload_json, status, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          title = excluded.title,
+          payload_json = excluded.payload_json,
+          status = excluded.status,
+          updated_at = excluded.updated_at
+        """,
+        (
+            node_id,
+            task_id,
+            kind,
+            title[:500],
+            json.dumps(payload or {}, ensure_ascii=False),
+            status,
+            timestamp,
+            timestamp,
+        ),
+    )
+    row = fetch_one("SELECT * FROM exploration_nodes WHERE id = ?", (node_id,))
+    return decode_json_fields(row, ("payload_json",)) if row else {}
+
+
+def add_exploration_edge(
+    task_id: str,
+    *,
+    source_id: str,
+    target_id: str,
+    relation: str,
+    evidence: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    edge_id = _stable_graph_id("xedge", task_id, source_id, target_id, relation)
+    execute(
+        """
+        INSERT INTO exploration_edges
+          (id, task_id, source_id, target_id, relation, evidence_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(task_id, source_id, target_id, relation) DO UPDATE SET
+          evidence_json = excluded.evidence_json
+        """,
+        (
+            edge_id,
+            task_id,
+            source_id,
+            target_id,
+            relation,
+            json.dumps(evidence or {}, ensure_ascii=False),
+            now_iso(),
+        ),
+    )
+    row = fetch_one("SELECT * FROM exploration_edges WHERE id = ?", (edge_id,))
+    return decode_json_fields(row, ("evidence_json",)) if row else {}
+
+
+def get_task_exploration_graph(task_id: str) -> dict[str, Any]:
+    nodes = fetch_all(
+        "SELECT * FROM exploration_nodes WHERE task_id = ? ORDER BY created_at ASC, id ASC",
+        (task_id,),
+    )
+    if not nodes:
+        # 历史任务在新表建立前就已存在：首次读取时按现有任务/Intent/发现回填一次，
+        # 回填后图中已有节点，不会重复触发。
+        _backfill_exploration_graph(task_id)
+        nodes = fetch_all(
+            "SELECT * FROM exploration_nodes WHERE task_id = ? "
+            "ORDER BY created_at ASC, id ASC",
+            (task_id,),
+        )
+    edges = fetch_all(
+        "SELECT * FROM exploration_edges WHERE task_id = ? ORDER BY created_at ASC, id ASC",
+        (task_id,),
+    )
+    return {
+        "nodes": [decode_json_fields(row, ("payload_json",)) for row in nodes],
+        "edges": [decode_json_fields(row, ("evidence_json",)) for row in edges],
+    }
+
+
+def _backfill_exploration_graph(task_id: str) -> None:
+    task = get_task(task_id)
+    if not task:
+        return
+    upsert_exploration_node(
+        task_id,
+        node_id=f"goal:{task_id}",
+        kind="goal",
+        title=str(task.get("prompt") or task.get("target") or "task")[:500],
+        payload={
+            "task_id": task_id,
+            "target": task.get("target") or "",
+            "scope_snapshot": task.get("scope_snapshot") or [],
+            "goal": task.get("prompt") or "",
+            "backfilled": True,
+        },
+        status="open",
+    )
+    _sync_decomposed_goals(
+        task_id,
+        str(task.get("prompt") or task.get("target") or ""),
+    )
+    for intent in list_runtime_intents(task_id, limit=200):
+        _sync_runtime_intent_graph(task_id, intent)
+    for finding in list_findings(task_id=task_id, limit=200):
+        finding_node_id = f"finding:{finding['id']}"
+        upsert_exploration_node(
+            task_id,
+            node_id=finding_node_id,
+            kind="finding",
+            title=str(finding.get("title") or ""),
+            payload={
+                "finding_id": finding["id"],
+                "severity": finding.get("severity"),
+                "status": finding.get("status"),
+                "endpoint": finding.get("endpoint"),
+                "asset": finding.get("asset"),
+                "backfilled": True,
+            },
+            status=str(finding.get("status") or "NEEDS_REVIEW").lower(),
+        )
+        intent_id = str((finding.get("evidence") or {}).get("intent_id") or "")
+        if not intent_id:
+            continue
+        intent_node_id = (
+            intent_id if intent_id.startswith("intent:") else f"intent:{intent_id}"
+        )
+        if fetch_one(
+            "SELECT id FROM exploration_nodes WHERE id = ?",
+            (intent_node_id,),
+        ):
+            add_exploration_edge(
+                task_id,
+                source_id=intent_node_id,
+                target_id=finding_node_id,
+                relation="yields",
+            )
+
+
+def _sync_runtime_intent_graph(
+    task_id: str,
+    intent: dict[str, Any],
+) -> None:
+    node_id = f"intent:{intent['id']}"
+    upsert_exploration_node(
+        task_id,
+        node_id=node_id,
+        kind="intent",
+        title=str(intent.get("objective") or ""),
+        payload={
+            "intent_id": intent["id"],
+            "agent": intent.get("agent") or "",
+            "source": intent.get("source") or "planner",
+            "coverage_domains": intent.get("coverage_domains") or [],
+            "paths": intent.get("paths") or [],
+            "priority": intent.get("priority"),
+            "metadata": intent.get("metadata") or {},
+        },
+        status=str(intent.get("status") or "PENDING").lower(),
+    )
+    for parent_id in (intent.get("metadata") or {}).get("parent_ids") or []:
+        parent_node_id = str(parent_id)
+        if parent_node_id and not parent_node_id.startswith(
+            ("intent:", "fact:", "goal:", "finding:", "hint:", "checkpoint:")
+        ):
+            parent_node_id = f"fact:{parent_node_id}"
+        if fetch_one("SELECT id FROM exploration_nodes WHERE id = ?", (parent_node_id,)):
+            add_exploration_edge(
+                task_id,
+                source_id=parent_node_id,
+                target_id=node_id,
+                relation="derived_from",
+            )
+
+
 def create_runtime_intent(
     task_id: str,
     *,
@@ -2152,7 +2518,9 @@ def create_runtime_intent(
     )
     if row is None:
         raise RuntimeError("运行 Intent 创建后无法读取")
-    return _decode_runtime_intent(row)
+    intent = _decode_runtime_intent(row)
+    _sync_runtime_intent_graph(task_id, intent)
+    return intent
 
 
 def list_runtime_intents(
@@ -2255,7 +2623,11 @@ def update_runtime_intent(
         ),
     )
     row = fetch_one("SELECT * FROM runtime_intents WHERE id = ?", (intent_id,))
-    return _decode_runtime_intent(row) if row else None
+    if not row:
+        return None
+    intent = _decode_runtime_intent(row)
+    _sync_runtime_intent_graph(intent["task_id"], intent)
+    return intent
 
 
 def create_agent_run(

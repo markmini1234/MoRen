@@ -400,6 +400,14 @@ export const endpoints = {
       method: "PATCH",
       body: JSON.stringify({ enabled }),
     }),
+  updateMcpBinding: (
+    id: string,
+    payload: { agent_keys: string[]; skill_keys: string[]; deferred: boolean },
+  ) =>
+    api<McpServer>(`/api/mcp/servers/${id}/binding`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
   refreshMcpServer: (id: string) =>
     api<McpServer>(`/api/mcp/servers/${id}/refresh`, { method: "POST" }),
   deleteMcpServer: (id: string) =>
@@ -671,6 +679,7 @@ export const endpoints = {
     max_http_requests: number;
     max_runtime_seconds: number;
     max_model_calls: number;
+    worker_count?: number;
     auto_approve_session?: boolean;
   }) =>
     api<ModelSettings>("/api/settings", {

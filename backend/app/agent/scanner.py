@@ -229,13 +229,18 @@ async def fetch_path(
     target: str,
     scopes: list[str],
     path: str,
+    headers: dict[str, str] | None = None,
 ) -> FetchedPage:
     validate_safe_path(path)
     return await fetch_request(
         client,
         target=target,
         scopes=scopes,
-        request=PlannedProbe(path=path, purpose="同源 GET 探针"),
+        request=PlannedProbe(
+            path=path,
+            purpose="同源 GET 探针",
+            headers=headers or {},
+        ),
     )
 
 
@@ -366,13 +371,20 @@ async def _fetch_with_retry(
     scopes: list[str],
     path: str,
     attempts: int,
+    headers: dict[str, str] | None = None,
 ) -> FetchedPage:
     """对单个侦察请求做有界重试；本地单线程靶场在高并发后会短暂拒绝连接。"""
 
     last_error: Exception | None = None
     for attempt in range(1, attempts + 1):
         try:
-            return await fetch_path(client, target=target, scopes=scopes, path=path)
+            return await fetch_path(
+                client,
+                target=target,
+                scopes=scopes,
+                path=path,
+                headers=headers,
+            )
         except (httpx.TimeoutException, httpx.RequestError) as exc:
             last_error = exc
             if attempt >= attempts:
@@ -390,20 +402,74 @@ async def _fetch_with_retry(
     ) from last_error
 
 
-async def run_recon(target: str, scopes: list[str]) -> ReconResult:
+def _murmur3_32(data: bytes, seed: int = 0) -> int:
+    """Pure-Python MurmurHash3 x86 32-bit for favicon mmh3 matching."""
+    length = len(data)
+    h1 = seed & 0xFFFFFFFF
+    c1, c2 = 0xCC9E2D51, 0x1B873593
+    rounded = length & ~3
+    for offset in range(0, rounded, 4):
+        k1 = int.from_bytes(data[offset : offset + 4], "little")
+        k1 = (k1 * c1) & 0xFFFFFFFF
+        k1 = ((k1 << 15) | (k1 >> 17)) & 0xFFFFFFFF
+        k1 = (k1 * c2) & 0xFFFFFFFF
+        h1 ^= k1
+        h1 = ((h1 << 13) | (h1 >> 19)) & 0xFFFFFFFF
+        h1 = (h1 * 5 + 0xE6546B64) & 0xFFFFFFFF
+    k1 = 0
+    tail = data[rounded:]
+    if len(tail) == 3:
+        k1 ^= tail[2] << 16
+    if len(tail) >= 2:
+        k1 ^= tail[1] << 8
+    if len(tail) >= 1:
+        k1 ^= tail[0]
+        k1 = (k1 * c1) & 0xFFFFFFFF
+        k1 = ((k1 << 15) | (k1 >> 17)) & 0xFFFFFFFF
+        k1 = (k1 * c2) & 0xFFFFFFFF
+        h1 ^= k1
+    h1 ^= length
+    h1 ^= h1 >> 16
+    h1 = (h1 * 0x85EBCA6B) & 0xFFFFFFFF
+    h1 ^= h1 >> 13
+    h1 = (h1 * 0xC2B2AE35) & 0xFFFFFFFF
+    h1 ^= h1 >> 16
+    return h1 if h1 < 0x80000000 else h1 - 0x100000000
+
+
+async def run_recon(
+    target: str,
+    scopes: list[str],
+    *,
+    headers: dict[str, str] | None = None,
+) -> ReconResult:
     timeout = httpx.Timeout(PROBE_TIMEOUT_SECONDS, connect=5.0)
     async with httpx.AsyncClient(
         timeout=timeout,
         follow_redirects=False,
         trust_env=False,
-        headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/json;q=0.9,*/*;q=0.5"},
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "text/html,application/json;q=0.9,*/*;q=0.5",
+            **(headers or {}),
+        },
     ) as client:
         base = await _fetch_with_retry(
-            client, target=target, scopes=scopes, path="/", attempts=3
+            client,
+            target=target,
+            scopes=scopes,
+            path="/",
+            attempts=3,
+            headers=headers,
         )
         try:
             robots = await _fetch_with_retry(
-                client, target=target, scopes=scopes, path="/robots.txt", attempts=2
+                client,
+                target=target,
+                scopes=scopes,
+                path="/robots.txt",
+                attempts=2,
+                headers=headers,
             )
         except RuntimeError:
             # robots.txt 只是补充情报，失败不应中断整个任务；保留空结果并在摘要标注。
@@ -418,6 +484,17 @@ async def run_recon(target: str, scopes: list[str]) -> ReconResult:
                 display_key="GET /robots.txt",
                 request_key="",
             )
+        try:
+            favicon = await _fetch_with_retry(
+                client,
+                target=target,
+                scopes=scopes,
+                path="/favicon.ico",
+                attempts=1,
+                headers=headers,
+            )
+        except RuntimeError:
+            favicon = None
     title_match = TITLE_PATTERN.search(base.text)
     title = re.sub(r"\s+", " ", unescape(title_match.group(1))).strip()[:160] if title_match else ""
     technologies, fingerprint, discovered_paths = _fingerprint(base, scopes)
@@ -435,6 +512,16 @@ async def run_recon(target: str, scopes: list[str]) -> ReconResult:
         "parameterized_endpoints": parameterized_endpoints,
         "robots_status": robots.status,
         "robots_excerpt": robots.text[:1000] if robots.status == 200 else "",
+        "favicon": (
+            {
+                "status": favicon.status,
+                "size": len(favicon.body),
+                "md5": hashlib.md5(favicon.body).hexdigest(),
+                "mmh3": _murmur3_32(favicon.body),
+            }
+            if favicon is not None and favicon.status == 200 and favicon.body
+            else {}
+        ),
     }
     return ReconResult(
         base=base,
@@ -448,7 +535,11 @@ async def run_recon(target: str, scopes: list[str]) -> ReconResult:
 
 
 async def run_probes(
-    target: str, scopes: list[str], paths: list[str]
+    target: str,
+    scopes: list[str],
+    paths: list[str],
+    *,
+    headers: dict[str, str] | None = None,
 ) -> list[FetchedPage]:
     normalized = list(dict.fromkeys(normalize_relative_path(path) for path in paths))
     timeout = httpx.Timeout(PROBE_TIMEOUT_SECONDS, connect=5.0)
@@ -462,7 +553,13 @@ async def run_probes(
     ) as client:
         async def fetch(path: str) -> FetchedPage:
             async with semaphore:
-                return await fetch_path(client, target=target, scopes=scopes, path=path)
+                return await fetch_path(
+                    client,
+                    target=target,
+                    scopes=scopes,
+                    path=path,
+                    headers=headers,
+                )
 
         return await asyncio.gather(*(fetch(path) for path in normalized))
 

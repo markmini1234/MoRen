@@ -94,6 +94,7 @@ async def discover_paths(
     known_paths: set[str] | None = None,
     seed_paths: list[str] | None = None,
     allow_state_changing_gets: bool = False,
+    headers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     available = max(0, min(max_requests - 1, MAX_PATH_PROBES))
     if available < 1:
@@ -131,10 +132,12 @@ async def discover_paths(
         for path in candidates
         if path not in known
     ][:available]
+    probe_kwargs = {"headers": headers} if headers else {}
     pages = await run_probes(
         target,
         scopes,
         [SOFT_404_BASELINE, *candidates],
+        **probe_kwargs,
     )
     if not pages:
         raise RuntimeError("主动路径发现没有返回任何 HTTP 响应")
