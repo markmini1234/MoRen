@@ -6,7 +6,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .agent.stage_contract import list_stage_artifacts
-from .agent.team import role_inventory
+from .agent.team import AGENT_ROLES, role_inventory
 from .agent.tooling import TOOL_DESCRIPTORS
 from .config import config
 from .db import (
@@ -1550,6 +1550,8 @@ def list_mcp_servers_for_agent(
             continue
         if "*" in bindings or normalized in bindings:
             available.append(server)
+        elif normalized == "worker" and set(bindings) & {role.id for role in AGENT_ROLES}:
+            available.append(server)
     return available
 
 
@@ -2085,12 +2087,6 @@ def task_detail(task_id: str) -> dict[str, Any] | None:
         if not graph["nodes"] or not graph["assets"] or not expected_refs.issubset(graph_refs):
             graph = build_task_graph(task_id)
             graph = get_task_graph(task_id)
-        from .fingerprint_engine import sync_task_fingerprints
-
-        sync_task_fingerprints(task_id)
-        from .learning_engine import build_task_learning
-
-        build_task_learning(task_id)
     return {
         **task,
         "events": get_events(task_id),

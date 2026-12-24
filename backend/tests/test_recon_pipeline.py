@@ -88,3 +88,30 @@ async def test_recon_pipeline_merges_authenticated_surface(monkeypatch) -> None:
     assert result["endpoints"] == ["/admin", "/api", "/login"]
     assert result["api"]["auth_surface"]["new_endpoints"] == ["/admin", "/api"]
     assert result["paths"] == ["/admin"]
+
+
+def test_pipeline_model_endpoints_include_all_discovered_surfaces() -> None:
+    endpoints = pipeline_module.pipeline_model_endpoints(
+        {
+            "operations": [
+                {"method": "POST", "path": "/api/login", "body_fields": ["username"]}
+            ],
+            "endpoints": ["/api/login", "/api/users"],
+            "paths": ["/backup"],
+            "discovered_paths": ["/app.js"],
+            "domain": {
+                "observations": [
+                    {"host": "api.example.com", "in_scope": True},
+                    {"host": "outside.example.com", "in_scope": False},
+                ]
+            },
+        }
+    )
+    assert endpoints == [
+        {"method": "POST", "path": "/api/login", "body_fields": ["username"]},
+        {"method": "GET", "path": "/api/login", "body_fields": []},
+        {"method": "GET", "path": "/api/users", "body_fields": []},
+        {"method": "GET", "path": "/backup", "body_fields": []},
+        {"method": "GET", "path": "/app.js", "body_fields": []},
+        {"method": "GET", "path": "https://api.example.com/", "body_fields": []},
+    ]

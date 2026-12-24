@@ -251,7 +251,7 @@ def build_task_hypotheses(task_id: str) -> list[dict[str, Any]]:
     task = get_task(task_id)
     if not task:
         return []
-    matches = match_knowledge_for_task(task_id)
+    matches = match_knowledge_for_task(task_id, refresh=True)
     coverage = task.get("coverage") or {}
     timestamp = now_iso()
     with transaction() as connection:

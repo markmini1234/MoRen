@@ -42,6 +42,10 @@ SECRET_ASSIGNMENT = re.compile(
     r"(?i)\b([A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API[_-]?KEY|PRIVATE[_-]?KEY)[A-Z0-9_]*)"
     r"(\s*[:=]\s*)([^\s,;]+)"
 )
+SECRET_JSON_FIELD = re.compile(
+    r'(?i)("(?:[^"]*(?:password|passwd|secret|token|api[_-]?key|private[_-]?key)[^"]*)"\s*:\s*)'
+    r'"(?:[^"\\]|\\.)*"'
+)
 BEARER_TOKEN = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]+")
 
 
@@ -61,9 +65,24 @@ def _response_preview(body: bytes, content_type: str) -> str:
     if not normalized.startswith(TEXT_CONTENT_TYPES):
         return f"<binary body: {len(body)} bytes>"
     text = body.decode("utf-8", errors="replace")
+    return _redact_text(text)[:12_000]
+
+
+def _redact_text(text: str) -> str:
+    text = SECRET_JSON_FIELD.sub(r'\1"<redacted>"', text)
     text = SECRET_ASSIGNMENT.sub(r"\1\2<redacted>", text)
     text = BEARER_TOKEN.sub(r"\1<redacted>", text)
-    return text[:12_000]
+    return text
+
+
+def _request_body_text(body: str | bytes | None, content_type: str) -> str:
+    if body is None:
+        return ""
+    if isinstance(body, bytes):
+        if not content_type.lower().startswith(TEXT_CONTENT_TYPES):
+            return f"<binary body: {len(body)} bytes>"
+        return _redact_text(body.decode("utf-8", errors="replace"))[:8_000]
+    return _redact_text(body)[:8_000]
 
 
 def _decode_exchange(row: dict[str, Any]) -> dict[str, Any]:
@@ -88,6 +107,7 @@ def record_traffic_exchange(
     duration_ms: int,
     content_type: str = "",
     request_headers: dict[str, str] | None = None,
+    request_body: str | bytes | None = None,
 ) -> dict[str, Any]:
     exchange_id = new_id("traffic")
     parsed = urlsplit(url)
@@ -111,10 +131,11 @@ def record_traffic_exchange(
         """
         INSERT INTO traffic_exchanges
           (id, task_id, organization_id, tool_id, method, host, url, request_headers,
+           request_body,
            response_status, response_headers, content_type, response_sha256,
            response_body_size, response_body_path, response_preview,
            response_truncated, duration_ms, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             exchange_id,
@@ -125,6 +146,7 @@ def record_traffic_exchange(
             host,
             url,
             json.dumps(_safe_headers(request_headers or {}), ensure_ascii=False),
+            _request_body_text(request_body, content_type),
             response_status,
             json.dumps(_safe_headers(response_headers), ensure_ascii=False),
             content_type,
@@ -211,6 +233,37 @@ def list_traffic_page(
         (*params, limit, offset),
     )
     return [_decode_exchange(row) for row in rows], total
+
+
+def traffic_response_view(
+    exchange: dict[str, Any],
+    *,
+    limit: int = 400_000,
+) -> dict[str, Any]:
+    body = read_traffic_exchange_body(exchange)
+    content_type = str(exchange.get("content_type") or "")
+    clipped = False
+    if content_type.lower().startswith(TEXT_CONTENT_TYPES):
+        text = _redact_text(body.decode("utf-8", errors="replace"))
+        if len(text) > limit:
+            text = text[:limit]
+            clipped = True
+        return {
+            "exchange_id": exchange.get("id"),
+            "content_type": content_type,
+            "size": len(body),
+            "truncated": bool(exchange.get("response_truncated")) or clipped,
+            "binary": False,
+            "text": text,
+        }
+    return {
+        "exchange_id": exchange.get("id"),
+        "content_type": content_type,
+        "size": len(body),
+        "truncated": bool(exchange.get("response_truncated")),
+        "binary": True,
+        "text": "",
+    }
 
 
 def bind_finding_traffic(

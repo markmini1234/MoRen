@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
@@ -34,6 +35,14 @@ from .agent_capabilities import (
     set_agent_capability_enabled,
 )
 from .asset_store import list_asset_inventory
+from .attachment_store import (
+    attachments_for_findings,
+    create_finding_attachment,
+    delete_attachment,
+    get_attachment,
+    list_finding_attachments,
+    read_attachment_bytes,
+)
 from .backup import create_backup, list_backups, restore_backup
 from .config import config
 from .connector_engine import (
@@ -53,10 +62,9 @@ from .fingerprint_engine import (
     list_fingerprint_observations,
     match_knowledge_for_task,
     review_fingerprint_observation,
-    sync_task_fingerprints,
 )
 from .hypothesis_engine import (
-    build_task_hypotheses,
+    list_task_hypotheses,
     update_hypothesis_status,
 )
 from .knowledge_benchmark import list_evaluation_runs, run_knowledge_evaluation
@@ -73,7 +81,7 @@ from .knowledge_store import (
     list_knowledge_sources,
     review_knowledge_item,
 )
-from .learning_engine import build_task_learning, list_learning_records
+from .learning_engine import list_learning_records
 from .live_sources import list_live_sources, query_live_sources
 from .mcp_catalog import MCP_CATALOG
 from .mcp_client import probe_mcp_server
@@ -88,6 +96,7 @@ from .models import (
     AuthProfileCreate,
     ChatRequest,
     ExternalRunCreate,
+    FindingAttachmentCreate,
     FindingTrafficBind,
     FindingUpdate,
     FindingReproduction,
@@ -206,6 +215,7 @@ from .traffic_store import (
     get_traffic_exchange,
     list_finding_traffic,
     list_traffic_page,
+    traffic_response_view,
 )
 
 
@@ -1427,9 +1437,12 @@ async def export_task_report(
         raise HTTPException(status_code=404, detail="授权单位不存在")
     findings = list_findings(task_id=task_id, limit=500)
     tool_executions = list_tool_executions(task_id)
+    attachments = attachments_for_findings([str(item["id"]) for item in findings])
     if format == "json":
         return JSONResponse(
-            render_json_report(task, organization, findings, tool_executions),
+            render_json_report(
+                task, organization, findings, tool_executions, attachments=attachments
+            ),
             headers={"Content-Disposition": f'attachment; filename="{task_id}-report.json"'},
         )
     if format == "sarif":
@@ -1438,7 +1451,9 @@ async def export_task_report(
             media_type="application/sarif+json",
             headers={"Content-Disposition": f'attachment; filename="{task_id}.sarif"'},
         )
-    report = render_markdown_report(task, organization, findings, tool_executions)
+    report = render_markdown_report(
+        task, organization, findings, tool_executions, attachments=attachments
+    )
     return PlainTextResponse(
         report,
         media_type="text/markdown; charset=utf-8",
@@ -1468,6 +1483,7 @@ async def export_org_findings_report(
     tasks = list_tasks(limit=100000, organization_id=organization_id)
     assets = list_asset_inventory(organization_id, limit=100000).get("items", [])
     fingerprints = list_fingerprint_observations(organization_id=organization_id)
+    attachments = attachments_for_findings([str(item["id"]) for item in findings])
     report = render_ledger_markdown_report(
         organization,
         findings,
@@ -1475,6 +1491,7 @@ async def export_org_findings_report(
         tasks=tasks,
         assets=assets,
         fingerprints=fingerprints,
+        attachments=attachments,
     )
     return PlainTextResponse(
         report,
@@ -1540,6 +1557,17 @@ async def get_traffic_by_id(exchange_id: str) -> dict[str, Any]:
     return exchange
 
 
+@app.get("/api/traffic/{exchange_id}/body")
+async def get_traffic_body(exchange_id: str) -> dict[str, Any]:
+    exchange = get_traffic_exchange(exchange_id)
+    if not exchange:
+        raise HTTPException(status_code=404, detail="流量记录不存在")
+    try:
+        return traffic_response_view(exchange)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @app.get("/api/findings/{finding_id}/traffic")
 async def get_finding_traffic(finding_id: str) -> list[dict[str, Any]]:
     if not get_finding(finding_id):
@@ -1570,6 +1598,61 @@ async def get_finding_by_id(finding_id: str) -> dict[str, Any]:
     if not finding:
         raise HTTPException(status_code=404, detail="发现不存在")
     return finding
+
+
+@app.get("/api/findings/{finding_id}/attachments")
+async def get_finding_attachments(finding_id: str) -> list[dict[str, Any]]:
+    if not get_finding(finding_id):
+        raise HTTPException(status_code=404, detail="发现不存在")
+    return list_finding_attachments(finding_id)
+
+
+@app.post("/api/findings/{finding_id}/attachments")
+async def add_finding_attachment(
+    finding_id: str,
+    payload: FindingAttachmentCreate,
+) -> dict[str, Any]:
+    try:
+        content = base64.b64decode(payload.content_base64, validate=True)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail="截图内容不是合法的 base64") from exc
+    try:
+        return create_finding_attachment(
+            finding_id=finding_id,
+            filename=payload.filename,
+            content_type=payload.content_type,
+            content=content,
+            caption=payload.caption,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/attachments/{attachment_id}/content")
+async def get_attachment_content(attachment_id: str) -> Response:
+    attachment = get_attachment(attachment_id)
+    if not attachment:
+        raise HTTPException(status_code=404, detail="截图不存在")
+    try:
+        content = read_attachment_bytes(attachment)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return Response(
+        content=content,
+        media_type=str(attachment["content_type"]),
+        headers={
+            "Cache-Control": "private, max-age=3600",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": f'inline; filename="{attachment["filename"]}"',
+        },
+    )
+
+
+@app.delete("/api/attachments/{attachment_id}")
+async def remove_attachment(attachment_id: str) -> dict[str, Any]:
+    if not delete_attachment(attachment_id):
+        raise HTTPException(status_code=404, detail="截图不存在")
+    return {"deleted": True}
 
 
 @app.get("/api/tasks/{task_id}/exploration-graph")
@@ -1767,7 +1850,7 @@ async def review_fingerprint(
 async def get_task_fingerprints(task_id: str) -> list[dict[str, Any]]:
     if not get_task(task_id):
         raise HTTPException(status_code=404, detail="任务不存在")
-    return sync_task_fingerprints(task_id)
+    return list_fingerprint_observations(task_id=task_id)
 
 
 @app.get("/api/tasks/{task_id}/knowledge-matches")
@@ -1781,7 +1864,7 @@ async def get_task_knowledge_matches(task_id: str) -> list[dict[str, Any]]:
 async def get_task_hypotheses(task_id: str) -> list[dict[str, Any]]:
     if not get_task(task_id):
         raise HTTPException(status_code=404, detail="任务不存在")
-    return build_task_hypotheses(task_id)
+    return list_task_hypotheses(task_id)
 
 
 @app.post("/api/hypotheses/{hypothesis_id}/status")
@@ -1807,9 +1890,6 @@ async def get_task_learning(task_id: str) -> list[dict[str, Any]]:
     task = get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
-    if task["status"] in TERMINAL_TASK_STATUSES:
-        record = build_task_learning(task_id)
-        return [record] if record else []
     return list_learning_records(task_id=task_id)
 
 

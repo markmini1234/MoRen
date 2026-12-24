@@ -179,6 +179,33 @@ def test_mcp_agent_binding_and_deferred_visibility(tmp_path, monkeypatch):
     )
 
 
+def test_mcp_role_binding_is_visible_to_runtime_consumers(tmp_path, monkeypatch):
+    _configure(tmp_path, monkeypatch)
+    server = store_module.create_mcp_server(
+        name="recon-knowledge",
+        transport="streamable_http",
+        endpoint="https://mcp.example.test",
+        bearer_token_env="",
+        headers={},
+        env_headers={},
+        stdio_command="",
+        stdio_args=[],
+        stdio_image="",
+        description="test",
+        category="custom",
+        agent_keys=["recon"],
+        skill_keys=[],
+        deferred=False,
+        enabled=True,
+    )
+    assert [item["id"] for item in store_module.list_mcp_servers_for_agent("recon")] == [
+        server["id"]
+    ]
+    assert [item["id"] for item in store_module.list_mcp_servers_for_agent("worker")] == [
+        server["id"]
+    ]
+
+
 def test_runtime_bridge_seeds_marks_and_finalizes_surface_intents(
     tmp_path, monkeypatch
 ):

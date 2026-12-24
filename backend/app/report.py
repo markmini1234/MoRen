@@ -35,6 +35,7 @@ def render_markdown_report(
     organization: dict[str, Any],
     findings: list[dict[str, Any]],
     tool_executions: list[dict[str, Any]] | None = None,
+    attachments: dict[str, list[dict[str, Any]]] | None = None,
 ) -> str:
     gated = reconcile_findings(findings)
     confirmed = gated["confirmed"]
@@ -145,6 +146,20 @@ def render_markdown_report(
                 "",
             ]
         )
+        shots = (attachments or {}).get(str(finding.get("id") or ""), [])
+        if shots:
+            lines.extend(["**截图证据**", ""])
+            for shot in shots:
+                caption = str(shot.get("caption") or shot.get("filename") or "截图证据")
+                lines.extend(
+                    [
+                        f"![{caption}]({shot['url']})",
+                        "",
+                        f"- {caption}（{shot.get('content_type') or '图片'}，"
+                        f"{shot.get('size') or 0} 字节）",
+                        "",
+                    ]
+                )
     lines.extend(
         [
             "## 待复核（未形成可复现 PoC，未计入确认）",
@@ -234,11 +249,13 @@ def render_ledger_markdown_report(
     tasks: list[dict[str, Any]] | None = None,
     assets: list[dict[str, Any]] | None = None,
     fingerprints: list[dict[str, Any]] | None = None,
+    attachments: dict[str, list[dict[str, Any]]] | None = None,
 ) -> str:
     """组织级跨任务台账"总报告"，按《AI 渗透测试报告模板 v1.0》十节结构渲染。"""
     tasks = tasks or []
     assets = assets or []
     fingerprints = fingerprints or []
+    attachments = attachments or {}
     gated = reconcile_findings(findings)
     confirmed = gated["confirmed"]
     unconfirmed = gated["unconfirmed"]
@@ -506,6 +523,19 @@ def render_ledger_markdown_report(
             L += [f"- {r}" for r in refs[:8]]
         else:
             L.append(f"- CWE：{f.get('cwe') or '—'}；CVE：{f.get('cve') or 'N/A'}")
+        shots = attachments.get(str(f.get("id") or ""), [])
+        if shots:
+            L += ["", "### 4.10 截图证据", ""]
+            for shot in shots:
+                caption = str(shot.get("caption") or shot.get("filename") or "截图证据")
+                L += [
+                    f"![{caption}]({shot['url']})",
+                    "",
+                    f"- 说明：{caption}",
+                    f"- 文件：{shot.get('filename') or '—'}（{shot.get('content_type') or '—'}，{shot.get('size') or 0} 字节）",
+                    f"- 附件 ID：{shot.get('id') or '—'}",
+                    "",
+                ]
         L.append("")
     if unconfirmed:
         L += ["## 待人工确认记录（未验证，不计入已确认漏洞）", "",
@@ -622,8 +652,10 @@ def render_json_report(
     organization: dict[str, Any],
     findings: list[dict[str, Any]],
     tool_executions: list[dict[str, Any]] | None = None,
+    attachments: dict[str, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     gated = reconcile_findings(findings)
+    shots = attachments or {}
     return {
         "schema_version": "1.0",
         "task": {
@@ -648,6 +680,11 @@ def render_json_report(
         "tool_executions": tool_executions or [],
         "findings": gated["confirmed"],
         "unconfirmed_findings": gated["unconfirmed"],
+        "attachments": {
+            str(finding["id"]): shots[str(finding["id"])]
+            for finding in gated["confirmed"]
+            if str(finding["id"]) in shots
+        },
         "poc_gate": {
             "rule": "no_exploit_no_report",
             "confirmed": len(gated["confirmed"]),

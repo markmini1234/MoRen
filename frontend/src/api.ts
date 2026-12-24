@@ -10,6 +10,7 @@ import type {
   AuthProfile,
   BackupInfo,
   Finding,
+  FindingAttachment,
   FindingStatus,
   FingerprintObservation,
   Hypothesis,
@@ -34,6 +35,8 @@ import type {
   ToolInfo,
   WorkerControl,
   TaskQaMessage,
+  TrafficBodyView,
+  TrafficExchange,
 } from "./types";
 
 export class ApiError extends Error {
@@ -437,6 +440,31 @@ export const endpoints = {
     api<Finding>(`/api/findings/${id}`, {
       method: "PATCH",
       body: JSON.stringify({ status }),
+    }),
+  findingTraffic: (findingId: string) =>
+    api<TrafficExchange[]>(`/api/findings/${findingId}/traffic`),
+  trafficExchange: (exchangeId: string) =>
+    api<TrafficExchange>(`/api/traffic/${exchangeId}`),
+  trafficBody: (exchangeId: string) =>
+    api<TrafficBodyView>(`/api/traffic/${exchangeId}/body`),
+  findingAttachments: (findingId: string) =>
+    api<FindingAttachment[]>(`/api/findings/${findingId}/attachments`),
+  addFindingAttachment: (
+    findingId: string,
+    payload: {
+      filename: string;
+      content_type: string;
+      content_base64: string;
+      caption: string;
+    },
+  ) =>
+    api<FindingAttachment>(`/api/findings/${findingId}/attachments`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteAttachment: (attachmentId: string) =>
+    api<{ deleted: boolean }>(`/api/attachments/${attachmentId}`, {
+      method: "DELETE",
     }),
   settings: () => api<ModelSettings>("/api/settings"),
   modelProfiles: () => api<ModelProfile[]>("/api/model-profiles"),

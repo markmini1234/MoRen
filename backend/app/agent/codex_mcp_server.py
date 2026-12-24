@@ -427,10 +427,11 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             request_headers_meta["authorization"] = "<redacted>"
         if cookies:
             request_headers_meta["cookie"] = "<redacted>"
+        request_body_text = ""
         if content is not None:
-            request_headers_meta["_body"] = str(content)[:4000]
+            request_body_text = str(content)
         elif json_body is not None:
-            request_headers_meta["_body"] = json.dumps(json_body, ensure_ascii=False)[:4000]
+            request_body_text = json.dumps(json_body, ensure_ascii=False)
         exchange = record_traffic_exchange(
             task_id=task_id,
             organization_id=task["organization_id"],
@@ -444,6 +445,7 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             duration_ms=0,
             content_type=resp.headers.get("content-type", ""),
             request_headers=request_headers_meta,
+            request_body=request_body_text or None,
         )
         resp_cookies = {str(k): str(v) for k, v in resp.cookies.items()}
         response_session = session_id
@@ -574,6 +576,7 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                         request_headers={"authorization": "<redacted>"}
                         if totp
                         else {},
+                        request_body=json.dumps(body_variant, ensure_ascii=False),
                     )
                     data: Any = {}
                     if resp.headers.get("content-type", "").startswith(

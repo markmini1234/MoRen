@@ -1678,3 +1678,50 @@ body {
   color: var(--muted) !important;
   background: var(--paper-2) !important;
 }
+
+/* Structured evidence gates (finding drawer) */
+.app-shell .evidence-gate,
+.app-shell .evidence-grid,
+.app-shell .evidence-raw {
+  border-color: var(--line-strong) !important;
+  background: var(--panel-raised) !important;
+}
+
+.app-shell .evidence-gate header strong,
+.app-shell .evidence-grid dd {
+  color: var(--ink) !important;
+}
+
+.app-shell .evidence-gate p,
+.app-shell .evidence-gate small,
+.app-shell .evidence-grid dt,
+.app-shell .evidence-raw > summary {
+  color: var(--muted) !important;
+}
+
+.app-shell .evidence-raw[open] > summary,
+.app-shell .evidence-grid > div {
+  border-color: var(--line) !important;
+}
+
+.app-shell .evidence-raw .evidence-code {
+  color: var(--ink) !important;
+  background: transparent !important;
+}
+
+/* Finding screenshot evidence */
+.app-shell .screenshot-card {
+  border-color: var(--line-strong) !important;
+  background: var(--panel-raised) !important;
+}
+
+.app-shell .screenshot-card img {
+  background: var(--bg-soft) !important;
+}
+
+.app-shell .screenshot-card figcaption,
+.app-shell .screenshot-note,
+.app-shell .screenshot-empty {
+  border-color: var(--line) !important;
+  color: var(--muted) !important;
+}

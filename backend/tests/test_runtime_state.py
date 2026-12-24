@@ -66,6 +66,30 @@ def test_task_todos_and_steering_persist_in_task_detail(tmp_path, monkeypatch) -
     assert refreshed["steering"][0]["status"] == "applied"
 
 
+def test_task_detail_does_not_recompute_fingerprints_or_learning(
+    tmp_path, monkeypatch
+) -> None:
+    _configure(tmp_path, monkeypatch)
+    task = store_module.create_task_record(
+        project_id="proj_default",
+        organization_id="org_lab",
+        prompt="读取已完成任务",
+        target="https://example.com",
+        scope_snapshot=["https://example.com"],
+    )
+    store_module.update_task(task["id"], status="COMPLETED", phase="completed")
+
+    def fail_if_called(task_id):
+        raise AssertionError(f"详情读取不应重算 {task_id}")
+
+    monkeypatch.setattr(
+        "app.fingerprint_engine.sync_task_fingerprints", fail_if_called
+    )
+    monkeypatch.setattr("app.learning_engine.build_task_learning", fail_if_called)
+
+    assert store_module.task_detail(task["id"])["status"] == "COMPLETED"
+
+
 def test_operator_question_lifecycle_is_persisted(tmp_path, monkeypatch) -> None:
     _configure(tmp_path, monkeypatch)
     task = store_module.create_task_record(

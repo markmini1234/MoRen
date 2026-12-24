@@ -11,6 +11,12 @@ def test_issue_bucket_keeps_nosql_ssti_and_traversal_apart() -> None:
     assert issue_bucket("SQL injection") == "sqli"
 
 
+def test_issue_bucket_routes_ssrf_to_oob_retest() -> None:
+    assert issue_bucket("SSRF") == "ssrf"
+    assert issue_bucket("Blind SSRF via webhook") == "ssrf"
+    assert issue_bucket("服务端请求伪造") == "ssrf"
+
+
 def test_absolute_url_endpoint_keeps_host_out_of_path() -> None:
     assert (
         _finding_endpoint_template("GET https://example.test/admin/login")

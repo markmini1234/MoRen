@@ -518,6 +518,106 @@ async def test_web_task_syncs_api_recon_into_asset_graph_before_probing(
     assert any(asset["kind"] == "api_spec" for asset in graph["assets"])
 
 
+async def test_native_api_recon_keeps_anonymous_surface_with_auth_profile(
+    tmp_path, monkeypatch
+) -> None:
+    test_config = replace(
+        config_module.config,
+        data_dir=tmp_path,
+        db_path=tmp_path / "test.db",
+        workspaces_dir=tmp_path / "workspaces",
+    )
+    monkeypatch.setattr(db_module, "config", test_config)
+    monkeypatch.setattr(store_module, "config", test_config)
+    db_module.initialize_database()
+    organization = store_module.get_organization("org_lab")
+    profile = store_module.create_auth_profile(
+        project_id="proj_default",
+        organization_id=organization["id"],
+        name="test-user",
+        role="user",
+        headers={"authorization": "Bearer test"},
+    )
+    target = f"http://127.0.0.1:{test_config.port}/lab/demo"
+    calls: list[dict[str, str] | None] = []
+
+    async def fake_auth_context(task, target):
+        return [], {profile["id"]: {"authorization": "Bearer test"}}
+
+    async def fake_run_recon(_target, _scopes, *, headers=None):
+        page = FetchedPage(
+            path="/",
+            url=f"{target}/",
+            status=200,
+            headers={"content-type": "text/html"},
+            set_cookies=[],
+            content_type="text/html",
+            body=b"<html></html>",
+        )
+        return ReconResult(
+            base=page,
+            robots=page,
+            title="demo",
+            technologies=[],
+            discovered_paths=[],
+            summary={"status": 200, "technologies": []},
+        )
+
+    async def fake_api_recon(_target, _scopes, *, max_requests, headers=None):
+        calls.append(headers)
+        path = "/private" if headers else "/public"
+        return {
+            "requests_made": 1,
+            "scripts_fetched": 1,
+            "scripts_skipped": 0,
+            "endpoints": [path],
+            "routes": [],
+            "operations": [{"method": "GET", "path": path, "body_fields": []}],
+            "operation_count": 1,
+            "write_operation_count": 0,
+            "openapi_documents": [],
+            "probe_paths": [path],
+            "limitations": [],
+            "js_findings": [],
+        }
+
+    async def fake_run_probes(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(orchestrator_module, "_task_auth_context", fake_auth_context)
+    monkeypatch.setattr(orchestrator_module, "run_recon", fake_run_recon)
+    monkeypatch.setattr(orchestrator_module, "run_static_api_recon", fake_api_recon)
+    monkeypatch.setattr(orchestrator_module, "run_probes", fake_run_probes)
+    monkeypatch.setattr(orchestrator_module, "tool_available", lambda _tool_id: False)
+    monkeypatch.setattr(
+        orchestrator_module, "model_config_from_settings", lambda _settings: None
+    )
+    task = store_module.create_task_record(
+        project_id="proj_default",
+        organization_id=organization["id"],
+        prompt="检查匿名和认证 API 入口",
+        target=target,
+        scope_snapshot=organization["scopes"],
+        task_config={
+            "auth_profile_ids": [profile["id"]],
+            "api_recon_enabled": True,
+            "budget": {
+                "max_http_requests": 20,
+                "max_runtime_seconds": 60,
+                "max_model_calls": 0,
+            },
+        },
+    )
+
+    await NativeOrchestrator()._run(task["id"])
+
+    assert calls == [None, {"authorization": "Bearer test"}]
+    coverage = store_module.get_task(task["id"])["coverage"]["api_recon"]
+    assert coverage["endpoints"] == ["/private", "/public"]
+    assert coverage["operation_count"] == 2
+    assert coverage["auth_surface"]["new_endpoints"] == ["/private"]
+
+
 async def test_static_api_recon_surfaces_js_findings(monkeypatch) -> None:
     real_client = httpx.AsyncClient
 

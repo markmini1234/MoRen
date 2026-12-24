@@ -494,10 +494,37 @@ export interface TrafficExchange {
   response_truncated: boolean;
   duration_ms: number;
   created_at: string;
+  request_headers: Record<string, string>;
+  response_headers: Record<string, string>;
+  request_body?: string;
+  response_body_path?: string;
   binding_id?: string;
   role?: string;
   note?: string;
   bound_at?: string;
+}
+
+export interface TrafficBodyView {
+  exchange_id: string;
+  content_type: string;
+  size: number;
+  truncated: boolean;
+  binary: boolean;
+  text: string;
+}
+
+export interface FindingAttachment {
+  id: string;
+  finding_id: string;
+  task_id: string;
+  organization_id: string;
+  filename: string;
+  content_type: string;
+  size: number;
+  sha256: string;
+  caption: string;
+  url: string;
+  created_at: string;
 }
 
 export interface SourceSnapshot {

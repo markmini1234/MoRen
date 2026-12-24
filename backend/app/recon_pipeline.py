@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from typing import Any
 
 import httpx
@@ -9,6 +10,8 @@ from .agent.scanner import run_recon
 from .api_recon import run_static_api_recon
 from .domain_recon import discover_domain_surface
 from .fingerprint_engine import sync_task_fingerprints
+from .hypothesis_engine import build_task_hypotheses
+from .learning_engine import build_task_learning
 from .path_recon import discover_paths
 from .session_auth import login_auth_profile
 from .source_store import get_auth_profile_secret
@@ -19,6 +22,119 @@ from .store import (
     update_task,
     upsert_exploration_node,
 )
+
+
+logger = logging.getLogger(__name__)
+
+
+def merge_api_recon_surfaces(
+    anonymous: dict[str, Any], authenticated: dict[str, Any]
+) -> dict[str, Any]:
+    anonymous_paths = set(anonymous.get("endpoints") or [])
+    authenticated_paths = set(authenticated.get("endpoints") or [])
+    new_paths = sorted(authenticated_paths - anonymous_paths)
+    operations = list(anonymous.get("operations") or [])
+    seen = {
+        (str(item.get("method") or "GET").upper(), str(item.get("path") or ""))
+        for item in operations
+    }
+    for operation in authenticated.get("operations") or []:
+        identity = (
+            str(operation.get("method") or "GET").upper(),
+            str(operation.get("path") or ""),
+        )
+        if identity not in seen:
+            seen.add(identity)
+            operations.append(operation)
+    merged = {
+        key: value
+        for source in (anonymous, authenticated)
+        for key, value in source.items()
+        if key not in {"endpoints", "operations", "auth_surface"}
+    }
+    for key in (
+        "requests_made",
+        "scripts_fetched",
+        "scripts_skipped",
+        "js_finding_count",
+    ):
+        merged[key] = int(anonymous.get(key) or 0) + int(
+            authenticated.get(key) or 0
+        )
+    for key in ("probe_paths", "js_findings"):
+        merged[key] = list(
+            dict.fromkeys(
+                [
+                    *(anonymous.get(key) or []),
+                    *(authenticated.get(key) or []),
+                ]
+            )
+        )
+    merged["limitations"] = list(
+        dict.fromkeys(
+            [
+                *(anonymous.get("limitations") or []),
+                *(authenticated.get("limitations") or []),
+            ]
+        )
+    )
+    merged["routes"] = sorted(
+        set(anonymous.get("routes") or []) | set(authenticated.get("routes") or [])
+    )
+    merged["openapi_documents"] = list(
+        {
+            str(item.get("url") or ""): item
+            for item in [
+                *(anonymous.get("openapi_documents") or []),
+                *(authenticated.get("openapi_documents") or []),
+            ]
+        }.values()
+    )
+    return {
+        **merged,
+        "endpoints": sorted(anonymous_paths | authenticated_paths),
+        "operations": operations,
+        "operation_count": len(operations),
+        "write_operation_count": sum(
+            operation.get("method") not in {"GET", "HEAD", "OPTIONS"}
+            for operation in operations
+        ),
+        "auth_surface": {
+            "enabled": True,
+            "endpoint_count": len(authenticated_paths),
+            "new_endpoint_count": len(new_paths),
+            "new_endpoints": new_paths[:100],
+        },
+    }
+
+
+def pipeline_model_endpoints(pipeline: dict[str, Any]) -> list[dict[str, Any]]:
+    endpoints = [
+        {
+            "method": str(operation.get("method") or "GET").upper(),
+            "path": str(operation.get("path") or ""),
+            "body_fields": list(operation.get("body_fields") or []),
+        }
+        for operation in pipeline.get("operations") or []
+        if str(operation.get("path") or "").strip()
+    ]
+    paths = [
+        *(pipeline.get("endpoints") or []),
+        *(pipeline.get("paths") or []),
+        *(pipeline.get("discovered_paths") or []),
+    ]
+    hosts = [
+        str(item.get("host") or "")
+        for item in (pipeline.get("domain") or {}).get("observations") or []
+        if isinstance(item, dict) and item.get("in_scope")
+    ]
+    seen = {(item["method"], item["path"]) for item in endpoints}
+    for path in [*paths, *(f"https://{host}/" for host in hosts if host)]:
+        path = str(path).strip()
+        if path and ("GET", path) not in seen:
+            endpoints.append({"method": "GET", "path": path, "body_fields": []})
+            seen.add(("GET", path))
+    return endpoints
 
 
 async def _auth_context(
@@ -159,8 +275,6 @@ async def run_recon_pipeline(
         **{key: value for key, value in api_result.items() if key != "js_findings"},
     }
 
-    anonymous_paths = set(api_result.get("endpoints") or [])
-    auth_diff: list[str] = []
     if primary_headers:
         try:
             auth_api = await run_static_api_recon(
@@ -169,33 +283,7 @@ async def run_recon_pipeline(
                 max_requests=6,
                 headers=primary_headers,
             )
-            auth_paths = set(auth_api.get("endpoints") or [])
-            auth_diff = sorted(auth_paths - anonymous_paths)
-            merged_endpoints = sorted(anonymous_paths | auth_paths)
-            merged_operations = list(api_result.get("operations") or [])
-            seen = {
-                (str(op.get("method") or "GET").upper(), str(op.get("path") or ""))
-                for op in merged_operations
-            }
-            for op in auth_api.get("operations") or []:
-                identity = (
-                    str(op.get("method") or "GET").upper(),
-                    str(op.get("path") or ""),
-                )
-                if identity not in seen:
-                    seen.add(identity)
-                    merged_operations.append(op)
-            api_result = {
-                **api_result,
-                "endpoints": merged_endpoints,
-                "operations": merged_operations,
-                "auth_surface": {
-                    "enabled": True,
-                    "endpoint_count": len(auth_paths),
-                    "new_endpoint_count": len(auth_diff),
-                    "new_endpoints": auth_diff[:100],
-                },
-            }
+            api_result = merge_api_recon_surfaces(api_result, auth_api)
         except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as exc:
             limitations.append(f"认证态 API Recon 失败：{exc}")
             api_result["auth_surface"] = {"enabled": True, "error": str(exc)}
@@ -260,11 +348,13 @@ async def run_recon_pipeline(
         },
     )
     update_task(task_id, coverage=coverage)
+    sync_task_fingerprints(task_id)
+    build_task_graph(task_id)
     try:
-        sync_task_fingerprints(task_id)
-        build_task_graph(task_id)
-    except Exception as exc:  # noqa: BLE001 - 图谱失败不阻断主流程
-        limitations.append(f"指纹/资产图谱同步失败：{exc}")
+        build_task_learning(task_id)
+    except Exception:
+        logger.exception("任务 %s 的假设或学习记录生成失败", task_id)
+        limitations.append("假设或学习记录生成失败，详见服务日志")
     sync_agent_surface_graph(task, list(api_result.get("endpoints") or []))
 
     return {
@@ -272,6 +362,7 @@ async def run_recon_pipeline(
         "api": api_result,
         "domain": domain_result,
         "paths": discovered_paths,
+        "discovered_paths": list(base.discovered_paths),
         "auth_profiles": auth_profiles,
         "headers_by_profile": headers_by_profile,
         "coverage": coverage,

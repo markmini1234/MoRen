@@ -70,7 +70,11 @@ from ..learning_engine import build_task_learning
 from ..mcp_client import call_mcp_tool
 from ..mcp_stdio import call_stdio_mcp_tool
 from ..path_recon import MAX_PATH_PROBES, discover_paths
-from ..recon_pipeline import run_recon_pipeline
+from ..recon_pipeline import (
+    merge_api_recon_surfaces,
+    pipeline_model_endpoints,
+    run_recon_pipeline,
+)
 from .runtime_bridge import (
     finalize_surface_intents,
     mark_path_intent,
@@ -3407,10 +3411,22 @@ class NativeOrchestrator:
             for item in ((capability_context or {}).get("items") or [])
             if item.get("kind") == "skill" and item.get("name")
         ]
+        agent_key = "recon" if task["mode"] == "web" else "vulnerability_analysis"
         servers = list_mcp_servers_for_agent(
-            "worker",
+            agent_key,
             unlocked_skills=unlocked_skills,
         )
+        if agent_key != "worker":
+            worker_servers = list_mcp_servers_for_agent(
+                "worker",
+                unlocked_skills=unlocked_skills,
+            )
+            servers = list(
+                {
+                    server["id"]: server
+                    for server in [*servers, *worker_servers]
+                }.values()
+            )
         available_tools = list_readonly_mcp_tools(servers)
         skip_reason = ""
         if not provider:
@@ -4301,17 +4317,31 @@ class NativeOrchestrator:
                     )
                 else:
                     try:
-                        api_kwargs = (
-                            {"headers": primary_headers}
-                            if primary_headers
-                            else {}
-                        )
                         api_result = await run_static_api_recon(
                             target,
                             task["scope_snapshot"],
                             max_requests=available_recon_requests,
-                            **api_kwargs,
                         )
+                        if primary_headers:
+                            remaining_auth_requests = max(
+                                0,
+                                budget["max_http_requests"]
+                                - requests_used
+                                - int(api_result["requests_made"])
+                                - len(scenario.seed_paths)
+                                - nuclei_reserve
+                                - 1,
+                            )
+                            if remaining_auth_requests:
+                                auth_api = await run_static_api_recon(
+                                    target,
+                                    task["scope_snapshot"],
+                                    max_requests=min(6, remaining_auth_requests),
+                                    headers=primary_headers,
+                                )
+                                api_result = merge_api_recon_surfaces(
+                                    api_result, auth_api
+                                )
                     except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as exc:
                         limitation = f"API Recon 失败：{exc}"
                         coverage["api_recon"] = {
@@ -7960,14 +7990,7 @@ class NativeOrchestrator:
                     target,
                     max_requests=24,
                 )
-                for op in pipeline.get("operations") or []:
-                    endpoints.append(
-                        {
-                            "method": str(op.get("method") or "GET").upper(),
-                            "path": str(op.get("path") or ""),
-                            "body_fields": list(op.get("body_fields") or []),
-                        }
-                    )
+                endpoints = pipeline_model_endpoints(pipeline)
             except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as exc:
                 add_event(
                     task_id,
@@ -8052,6 +8075,7 @@ class NativeOrchestrator:
                             duration_ms=0,
                             content_type=ctype,
                             request_headers={"content-type": "application/json"},
+                            request_body=json.dumps(body, ensure_ascii=False),
                         )
                         token = data.get("auth_token") or data.get("access_token") or data.get("token") or ""
                         last = {
@@ -8096,6 +8120,11 @@ class NativeOrchestrator:
                         duration_ms=0,
                         content_type=resp.headers.get("content-type", ""),
                         request_headers={"authorization": "Bearer <redacted>"} if token else {},
+                        request_body=(
+                            json.dumps(body, ensure_ascii=False)
+                            if isinstance(body, (dict, list))
+                            else None
+                        ),
                     )
                     traffic_index[_traffic_index_key(method, path)] = {
                         "exchange_id": exchange["id"],
@@ -8380,14 +8409,7 @@ class NativeOrchestrator:
                     target,
                     max_requests=24,
                 )
-                endpoints = [
-                    {
-                        "method": str(op.get("method") or "GET").upper(),
-                        "path": str(op.get("path") or ""),
-                        "body_fields": list(op.get("body_fields") or []),
-                    }
-                    for op in pipeline.get("operations") or []
-                ]
+                endpoints = pipeline_model_endpoints(pipeline)
             except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as exc:
                 add_event(task_id, "tool", "统一侦察失败", str(exc))
             else:
@@ -8855,7 +8877,8 @@ class NativeOrchestrator:
                     "headers": resp_headers,
                     "content_type": row.get("content_type") or "",
                     "body_text": body_text,
-                    "request_body": (req_headers or {}).get("_body"),
+                    "request_body": row.get("request_body")
+                    or (req_headers or {}).get("_body"),
                     "auth": "authorization" in (req_headers or {}),
                 }
             findings = list_findings(task_id=task_id, limit=200)
@@ -9026,7 +9049,8 @@ class NativeOrchestrator:
                 "headers": resp_headers,
                 "content_type": row.get("content_type") or "",
                 "body_text": body_text,
-                "request_body": (req_headers or {}).get("_body"),
+                "request_body": row.get("request_body")
+                or (req_headers or {}).get("_body"),
                 "auth": "authorization" in (req_headers or {}),
             }
         findings = list_findings(task_id=task_id, limit=200)

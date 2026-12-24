@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 
-LATEST_SCHEMA_VERSION = 33
+LATEST_SCHEMA_VERSION = 35
 
 
 @dataclass(frozen=True)
@@ -832,6 +832,42 @@ WORKER_COUNT_MIGRATION = Migration(
 )
 
 
+REQUEST_BODY_MIGRATION = Migration(
+    version=34,
+    name="traffic_request_body",
+    statements=(
+        "ALTER TABLE traffic_exchanges ADD COLUMN request_body TEXT NOT NULL DEFAULT ''",
+    ),
+)
+
+
+FINDING_ATTACHMENT_MIGRATION = Migration(
+    version=35,
+    name="finding_attachments",
+    statements=(
+        """
+        CREATE TABLE IF NOT EXISTS finding_attachments (
+          id TEXT PRIMARY KEY,
+          finding_id TEXT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+          task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE RESTRICT,
+          filename TEXT NOT NULL,
+          content_type TEXT NOT NULL,
+          size INTEGER NOT NULL DEFAULT 0,
+          sha256 TEXT NOT NULL DEFAULT '',
+          storage_path TEXT NOT NULL DEFAULT '',
+          caption TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_attachments_finding "
+        "ON finding_attachments(finding_id, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_attachments_task "
+        "ON finding_attachments(task_id, created_at)",
+    ),
+)
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     INDEX_MIGRATION,
     DUAL_GRAPH_MIGRATION,
@@ -865,6 +901,8 @@ MIGRATIONS: tuple[Migration, ...] = (
     MCP_AGENT_BINDING_MIGRATION,
     MCP_SKILL_BINDING_MIGRATION,
     WORKER_COUNT_MIGRATION,
+    REQUEST_BODY_MIGRATION,
+    FINDING_ATTACHMENT_MIGRATION,
 )
 
 

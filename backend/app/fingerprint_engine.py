@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import tomllib
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
+
+import regex
 
 from .db import audit, execute, fetch_all, fetch_one, new_id, now_iso, transaction
 from .knowledge_store import get_knowledge_item, list_knowledge_relations
@@ -36,6 +40,10 @@ SUPPORTED_MATCHER_ENGINES = (
     "ehole",
     "whatweb",
 )
+_MATCHER_TASK_ID: ContextVar[str | None] = ContextVar(
+    "fingerprint_matcher_task_id", default=None
+)
+_matcher_failures: set[tuple[str, str]] = set()
 
 
 def _decode_observation(row: dict[str, Any]) -> dict[str, Any]:
@@ -194,8 +202,24 @@ def _regex_search(pattern: str, text: str) -> bool:
     if not pattern or not text:
         return False
     try:
-        return re.search(pattern, text, re.IGNORECASE) is not None
-    except re.error:
+        return regex.search(pattern, text, regex.IGNORECASE, timeout=0.05) is not None
+    except (regex.error, TimeoutError) as exc:
+        task_id = _MATCHER_TASK_ID.get()
+        failure = (str(exc), pattern)
+        if task_id and failure not in _matcher_failures:
+            _matcher_failures.add(failure)
+            audit(
+                "proj_default",
+                "fingerprint-engine",
+                "fingerprint.matcher_rejected",
+                "task",
+                task_id,
+                {
+                    "reason": "timeout" if isinstance(exc, TimeoutError) else "invalid_regex",
+                    "pattern": pattern[:500],
+                    "text_length": len(text),
+                },
+            )
         return False
 
 
@@ -464,6 +488,7 @@ def _matcher_candidates(task_id: str) -> list[dict[str, Any]]:
     ):
         return []
     rows: list[dict[str, Any]] = []
+    deadline = time.monotonic() + 5
     if context["favicon_hashes"]:
         placeholders = ",".join("?" for _ in context["favicon_hashes"])
         rows.extend(
@@ -487,6 +512,20 @@ def _matcher_candidates(task_id: str) -> list[dict[str, Any]]:
         """,
         SUPPORTED_MATCHER_ENGINES,
     ):
+        if time.monotonic() >= deadline:
+            audit(
+                "proj_default",
+                "fingerprint-engine",
+                "fingerprint.matcher_partial",
+                "task",
+                task_id,
+                {
+                    "reason": "matcher_budget_exhausted",
+                    "budget_seconds": 5,
+                    "matched_count": len(rows),
+                },
+            )
+            break
         try:
             matcher = json.loads(row["matcher_json"])
         except json.JSONDecodeError:
@@ -654,12 +693,16 @@ def sync_task_fingerprints(task_id: str) -> list[dict[str, Any]]:
     asset_id = _target_asset_id(task_id)
     if not asset_id:
         return list_fingerprint_observations(task_id=task_id)
-    candidates = [
-        *_recon_candidates(task_id),
-        *_framework_candidates(task_id),
-        *_declared_dependencies(task),
-        *_matcher_candidates(task_id),
-    ]
+    token = _MATCHER_TASK_ID.set(task_id)
+    try:
+        candidates = [
+            *_recon_candidates(task_id),
+            *_framework_candidates(task_id),
+            *_declared_dependencies(task),
+            *_matcher_candidates(task_id),
+        ]
+    finally:
+        _MATCHER_TASK_ID.reset(token)
     current_keys = {
         (candidate["product"], candidate["version"], candidate["source_tool"])
         for candidate in candidates
@@ -951,8 +994,14 @@ def match_product_version(
     return None
 
 
-def match_knowledge_for_task(task_id: str) -> list[dict[str, Any]]:
-    observations = sync_task_fingerprints(task_id)
+def match_knowledge_for_task(
+    task_id: str, *, refresh: bool = False
+) -> list[dict[str, Any]]:
+    observations = (
+        sync_task_fingerprints(task_id)
+        if refresh
+        else list_fingerprint_observations(task_id=task_id)
+    )
     if not observations:
         return []
     products = sorted(

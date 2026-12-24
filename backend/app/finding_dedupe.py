@@ -36,6 +36,15 @@ _USER_INSTANCE_WORDS = {
 }
 
 ISSUE_BUCKETS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "ssrf",
+        (
+            "ssrf",
+            "服务端请求伪造",
+            "server-side request forgery",
+            "server side request forgery",
+        ),
+    ),
     ("xss", ("xss", "跨站", "cross-site scripting", "html injection")),
     ("nosqli", ("nosql",)),
     ("ssti", ("ssti", "模板注入", "template injection", "服务端模板")),

@@ -390,6 +390,13 @@ class FindingTrafficBind(BaseModel):
     refs: list[TrafficBindingRef] = Field(min_length=1, max_length=20)
 
 
+class FindingAttachmentCreate(BaseModel):
+    filename: str = Field(min_length=1, max_length=160)
+    content_type: Literal["image/png", "image/jpeg", "image/gif", "image/webp"] = "image/png"
+    content_base64: str = Field(min_length=8, max_length=12_000_000)
+    caption: str = Field(default="", max_length=300)
+
+
 class ModelSettingsUpdate(BaseModel):
     model_base_url: str = Field(default="", max_length=500)
     model_name: str = Field(default="", max_length=200)
