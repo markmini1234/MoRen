@@ -8762,6 +8762,7 @@ class NativeOrchestrator:
                         timed_out_passes += 1
                         force_summary = True
                         stop_reason = "timeout"
+                        result = {**result, "timed_out": False}
                     continue
                 queue_ids, queue_note = _pending_codex_queue()
                 if queue_ids and queued_passes < 5:
@@ -8786,6 +8787,7 @@ class NativeOrchestrator:
                         timed_out_passes += 1
                         force_summary = True
                         stop_reason = "timeout"
+                        result = {**result, "timed_out": False}
                     continue
                 if result.get("timed_out"):
                     timed_out_passes += 1
@@ -9015,7 +9017,8 @@ class NativeOrchestrator:
                     "confirmed": confirmed,
                     "needs_review": needs_review,
                     "codex_thread_id": result.get("thread_id", ""),
-                    "timed_out": bool(result.get("timed_out")),
+                    "timed_out": timed_out_passes > 0,
+                    "timed_out_passes": timed_out_passes,
                     "codex_model": codex_model,
                 },
             )
