@@ -26,7 +26,7 @@ import type { BackupInfo, ModelProfile, ModelSettings } from "../types";
 const themeOptions: Array<{ mode: ThemeMode; title: string; note: string }> = [
   { mode: "light", title: "白昼模式", note: "米白底 · 黑线网格 · 亮橙焦点" },
   { mode: "dark", title: "暗夜模式", note: "原深色界面 · 低光环境" },
-  { mode: "system", title: "跟随系统", note: "按系统外观自动切换" },
+  { mode: "warm", title: "暖金白昼", note: "暖米白底 · 香槟金 · 与暗夜同构" },
 ];
 
 interface SettingsPageProps {
@@ -326,7 +326,7 @@ export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps)
             </span>
           </header>
           <p className="appearance-intro">
-            白昼模式只改变界面观感，不影响任务执行、证据留存与报告内容。偏好仅保存在本机浏览器。
+            主题只改变界面观感，不影响任务执行、证据留存与报告内容。偏好仅保存在本机浏览器。
           </p>
           <div className="appearance-options">
             {themeOptions.map((option) => (
@@ -343,15 +343,9 @@ export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps)
                   className={`appearance-thumb thumb-${option.mode}`}
                   aria-hidden="true"
                 >
-                  {option.mode === "system" ? (
-                    <em />
-                  ) : (
-                    <>
-                      <i />
-                      <b />
-                      <em />
-                    </>
-                  )}
+                  <i />
+                  <b />
+                  <em />
                 </span>
                 <span className="appearance-copy">
                   <strong>{option.title}</strong>

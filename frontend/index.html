@@ -9,21 +9,23 @@
     <script>
       (function () {
         try {
-          var mode = localStorage.getItem("aipentest.theme") || "dark";
-          var light =
-            mode === "light" ||
-            (mode === "system" &&
-              window.matchMedia("(prefers-color-scheme: light)").matches);
-          document.documentElement.dataset.theme = light ? "light" : "dark";
+          var mode = localStorage.getItem("aipentest.theme");
+          if (mode !== "light" && mode !== "warm") mode = "dark";
+          document.documentElement.dataset.theme = mode === "dark" ? "dark" : "light";
           document.documentElement.dataset.themeMode = mode;
+          var colors = { dark: "#0d0c0a", light: "#f4f3ee", warm: "#f9f6ee" };
+          var assets = {
+            light: "/assets/swiss.css?v=20261224a",
+            warm: "/assets/warm.css?v=20261225a",
+          };
           document
             .querySelector('meta[name="theme-color"]')
-            ?.setAttribute("content", light ? "#f4f3ee" : "#0d0c0a");
-          if (light) {
+            ?.setAttribute("content", colors[mode]);
+          if (assets[mode]) {
             var link = document.createElement("link");
-            link.id = "aipentest-swiss-theme";
+            link.id = "aipentest-" + mode + "-theme";
             link.rel = "stylesheet";
-            link.href = "/assets/swiss.css?v=20261224a";
+            link.href = assets[mode];
             document.head.appendChild(link);
           }
         } catch (error) {

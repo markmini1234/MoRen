@@ -10299,8 +10299,11 @@ a {
   background: #0b0a08;
 }
 
-.thumb-system {
-  background: linear-gradient(90deg, #f4f3ee 50%, #0b0a08 50%);
+.thumb-warm {
+  --thumb-ink: #1e1914;
+  --thumb-panel: #fcfaf5;
+  --thumb-accent: #a67e42;
+  background: #f7f4ec;
 }
 
 .appearance-thumb i {
@@ -10329,21 +10332,6 @@ a {
   width: 32%;
   height: 36px;
   background: var(--thumb-accent);
-}
-
-.thumb-system i,
-.thumb-system b {
-  display: none;
-}
-
-.thumb-system em {
-  left: 50%;
-  right: auto;
-  top: 50%;
-  width: 18px;
-  height: 18px;
-  border: 1px solid #111111;
-  transform: translate(-50%, -50%);
 }
 
 .appearance-copy {
