@@ -77,6 +77,7 @@ from ..mcp_client import call_mcp_tool
 from ..mcp_stdio import call_stdio_mcp_tool
 from ..path_recon import MAX_PATH_PROBES, discover_paths
 from ..recon_pipeline import (
+    assess_recon_protection,
     merge_api_recon_surfaces,
     pipeline_model_endpoints,
     run_recon_pipeline,
@@ -86,6 +87,7 @@ from .runtime_bridge import (
     mark_path_intent,
     seed_surface_intents,
 )
+from ..honeypot import quarantine_block as _honeypot_quarantine_block
 from ..scope import target_is_authorized, validate_targets
 from ..session_auth import harvest_credentials, login_auth_profile
 from ..source_analysis.shannon import reconcile_source_findings
@@ -588,6 +590,7 @@ async def _seed_owned_objects(
             target=target,
             scope_snapshot=task["scope_snapshot"],
             requests=hydrated,
+            task=task,
         )
         if not pages or not (200 <= pages[0].status < 300):
             continue
@@ -2206,7 +2209,14 @@ async def _execute_probe_requests(
     target: str,
     scope_snapshot: list[str],
     requests: list[PlannedProbe],
+    task: dict[str, Any] | None = None,
 ) -> list[FetchedPage]:
+    if task is not None:
+        requests = [
+            request
+            for request in requests
+            if _honeypot_quarantine_block(task, request) is None
+        ]
     if not requests:
         return []
     if all(_is_simple_get(request) for request in requests):
@@ -2258,6 +2268,7 @@ async def _derive_sessions_from_exposure(
     discovery = await _execute_probe_requests(
         target=target,
         scope_snapshot=task["scope_snapshot"],
+        task=task,
         requests=[
             PlannedProbe(
                 path="/users/v1/_debug",
@@ -2437,6 +2448,7 @@ async def _run_effect_probes(
             target=target,
             scope_snapshot=task["scope_snapshot"],
             requests=hydrated,
+            task=task,
         )
         if not pages:
             continue
@@ -2462,6 +2474,7 @@ async def _run_effect_probes(
             state_pages = await _execute_probe_requests(
                 target=target,
                 scope_snapshot=task["scope_snapshot"],
+                task=task,
                 requests=[
                     effect_request.model_copy(
                         update={
@@ -4119,6 +4132,7 @@ class NativeOrchestrator:
             api_recon_enabled = bool(
                 (task.get("task_config") or {}).get("api_recon_enabled")
             )
+            recon_pages: list[Any] = []
             path_recon_enabled = (
                 (task.get("task_config") or {}).get(
                     "path_recon_enabled",
@@ -4179,6 +4193,7 @@ class NativeOrchestrator:
                     )
                 else:
                     path_pages = path_result.pop("pages", [])
+                    recon_pages.extend(path_pages)
                     for page in path_pages:
                         self._record_page_traffic(
                             task,
@@ -4632,6 +4647,7 @@ class NativeOrchestrator:
                         )
                     else:
                         path_pages = path_result.pop("pages", [])
+                        recon_pages.extend(path_pages)
                         for page in path_pages:
                             self._record_page_traffic(
                                 task,
@@ -4699,6 +4715,36 @@ class NativeOrchestrator:
                     update_task(task_id, coverage=coverage)
                     if coverage["path_recon"].get("status") == "completed":
                         build_task_graph(task_id)
+
+            waf_info, honeypot_info = assess_recon_protection(
+                recon.base,
+                recon_pages,
+            )
+            if waf_info.get("present") or waf_info.get("blocked"):
+                coverage["waf"] = {**waf_info, "probe_tool": "waf_probe"}
+            if honeypot_info["score"] > 0:
+                coverage["honeypot"] = honeypot_info
+            if honeypot_info["suspected"]:
+                limitation = (
+                    f"目标疑似蜜罐（评分 {honeypot_info['score']}/100："
+                    f"{'、'.join(honeypot_info['signals'][:4])}）；"
+                    "已进入隔离模式，自动利用与状态变更探针将被拒绝，"
+                    "请人工复核目标真实性。"
+                )
+                coverage["limitations"].append(limitation)
+                recon.summary.setdefault("coverage_gaps", []).append(limitation)
+                add_event(
+                    task_id,
+                    "tool",
+                    "疑似蜜罐：已隔离",
+                    (
+                        f"评分 {honeypot_info['score']}/100；"
+                        f"信号：{'、'.join(honeypot_info['signals'][:6])}"
+                    ),
+                    {"tool": "honeypot", **honeypot_info},
+                )
+            task["coverage"] = coverage
+            update_task(task_id, coverage=coverage)
 
             harvested = await _derive_sessions_from_exposure(
                 task,
@@ -5531,6 +5577,21 @@ class NativeOrchestrator:
                 *,
                 worker_id: str | None = None,
             ) -> bool:
+                honeypot_block = _honeypot_quarantine_block(task, request)
+                if honeypot_block is not None:
+                    add_event(
+                        task_id,
+                        "tool",
+                        "蜜罐隔离：拒绝自动利用探针",
+                        str(honeypot_block["reason"]),
+                        {
+                            "tool": "http-probe",
+                            "decision": "deny",
+                            "rule": "honeypot_quarantine",
+                            "request": request.display_key,
+                        },
+                    )
+                    return False
                 if _request_is_destructive_read(request):
                     add_event(
                         task_id,
@@ -8832,6 +8893,11 @@ class NativeOrchestrator:
                 "- probe_batch(probes=[{method,path,query?,body?,raw_body?,content_type?,session?,token?,label?}, ...])："
                 "一次并发批量执行最多 64 个探针并返回每条 status/body/exchange_id。做布尔盲注真假对照、"
                 "多参数/多字典探测时优先用它，大幅减少模型往返轮次与超时风险。\n"
+                "- waf_probe(method,path,query?,body?,raw_body?,content_type?,headers?,session?,token?,max_variants?)："
+                "请求被 403/406/429/503 或 WAF 挑战页拦截时使用；先识别 WAF 指纹，再按有界变异梯度"
+                "（双编码/大小写/SQL 注释/HTML 实体/Content-Type 切换）重试，只有到达应用层才返回 bypassed=true。\n"
+                "- 若 get_state 或侦察结果显示目标疑似蜜罐/隔离模式（honeypot.suspected=true），"
+                "停止自动利用与状态变更探针，改为只读复核并在最终结论中说明限制。\n"
                 "- plan_domain_probes(domains?,max_probes?,focus?)：按任务侦察到的 OpenAPI 参数/body 字段"
                 "确定性生成差分探针（control+test 成对返回），拿结果直接交给 probe_batch 执行。\n"
                 "- report_finding(title,severity,endpoint,evidence,method?,exchange_id?)：登记一条待复核发现；"
@@ -9375,6 +9441,15 @@ class NativeOrchestrator:
 
     async def _verify_codex_findings(self, task: dict[str, Any]) -> None:
         task_id = task["id"]
+        if (task.get("coverage") or {}).get("honeypot", {}).get("suspected"):
+            add_event(
+                task_id,
+                "tool",
+                "疑似蜜罐：跳过后置复测",
+                "目标处于蜜罐隔离模式，未执行自动复测。",
+                {"tool": "honeypot"},
+            )
+            return
         target = str(task["target"])
         traffic_index = _list_task_traffic_index(task_id, ("codex",))
         findings = list_findings(task_id=task_id, limit=200)
@@ -9940,6 +10015,14 @@ class NativeOrchestrator:
                 == "CONFIRMED"
             )
             if not wants_confirmation or not isinstance(validation, dict):
+                continue
+            honeypot = (task.get("coverage") or {}).get("honeypot") or {}
+            if honeypot.get("suspected"):
+                candidate.status = "NEEDS_REVIEW"
+                candidate.evidence["independent_replay"] = {
+                    "status": "not_replayed",
+                    "reason": "目标疑似蜜罐，已进入隔离模式，跳过自动重放。",
+                }
                 continue
             effect_validation = candidate.evidence.get("effect_validation")
             if (

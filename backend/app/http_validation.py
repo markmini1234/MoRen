@@ -18,6 +18,7 @@ from .traffic_store import (
     get_traffic_exchange,
     read_traffic_exchange_body,
 )
+from .waf import detect_waf, waf_label
 
 
 COMPARATOR_VERSION = "http-differential-v1"
@@ -520,24 +521,42 @@ def _replay_contract(probe: PlannedProbe) -> dict[str, Any]:
     }
 
 
-def _inconclusive(reason: str, *, control: Any = None, test: Any = None) -> dict[str, Any]:
-    return {
+def _inconclusive(
+    reason: str,
+    *,
+    control: Any = None,
+    test: Any = None,
+    waf: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    result = {
         "comparator_version": COMPARATOR_VERSION,
         "verdict": "inconclusive",
         "reason": reason,
         "control": control or {},
         "test": test or {},
     }
+    if waf:
+        result["waf"] = waf
+    return result
 
 
-def _not_matched(reason: str, *, control: Any = None, test: Any = None) -> dict[str, Any]:
-    return {
+def _not_matched(
+    reason: str,
+    *,
+    control: Any = None,
+    test: Any = None,
+    waf: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    result = {
         "comparator_version": COMPARATOR_VERSION,
         "verdict": "not_matched",
         "reason": reason,
         "control": control or {},
         "test": test or {},
     }
+    if waf:
+        result["waf"] = waf
+    return result
 
 
 def evaluate_probe_case(
@@ -581,11 +600,32 @@ def evaluate_probe_case(
         if test and test_exchange
         else {}
     )
+    control_waf = (
+        detect_waf(control.status, control.headers, control.text)
+        if control is not None
+        else None
+    )
+    test_waf = (
+        detect_waf(test.status, test.headers, test.text)
+        if test is not None
+        else None
+    )
+    control_waf_info = (
+        control_waf.to_dict()
+        if control_waf and (control_waf.present or control_waf.blocked)
+        else {}
+    )
+    test_waf_info = (
+        test_waf.to_dict()
+        if test_waf and (test_waf.present or test_waf.blocked)
+        else {}
+    )
     if not control or not test or not control_exchange or not test_exchange:
         return [], _inconclusive(
             "缺少完整对照或测试流量，未生成候选",
             control=control_ref,
             test=test_ref,
+            waf=control_waf_info or test_waf_info or None,
         )
     if not (200 <= control.status < 300):
         control_credentialed = bool(
@@ -595,7 +635,13 @@ def evaluate_probe_case(
             }
             & SENSITIVE_IDENTITY_HEADERS
         )
-        if control.status == 401 and control_credentialed:
+        if control_waf and control_waf.present and control_waf.blocked:
+            reason = (
+                f"对照请求被 {waf_label(control_waf.vendor)} 拦截"
+                f"（HTTP {control.status}），无法判断测试结果；"
+                "可用 waf_probe 做有界变异重试"
+            )
+        elif control.status == 401 and control_credentialed:
             reason = (
                 "对照请求虽携带认证凭据仍被拒绝（HTTP 401），"
                 "可能是会话失效或权限不足，无法判断测试结果"
@@ -624,7 +670,19 @@ def evaluate_probe_case(
             reason,
             control=control_ref,
             test=test_ref,
+            waf=control_waf_info or None,
         )
+    if test_waf and test_waf.present and test_waf.blocked:
+        evaluation = _inconclusive(
+            f"测试请求被 {waf_label(test_waf.vendor)} 拦截"
+            f"（HTTP {test.status}），无法判断测试结果；"
+            "可用 waf_probe 做有界变异重试",
+            control=control_ref,
+            test=test_ref,
+            waf=test_waf_info,
+        )
+        evaluation["suggested_tool"] = "waf_probe"
+        return [], evaluation
 
     kind = probe.validation.kind
     content = test.text

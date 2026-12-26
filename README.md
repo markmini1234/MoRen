@@ -9,6 +9,7 @@
 - **模型可选**：未配置模型时使用确定性基线；配置任何 OpenAI-compatible 模型后，模型可动态提出最多 8 个结构化站内 HTTP 请求，包含方法、查询参数、Header 与请求体，并生成执行摘要。
 - **模型列表管理**：设置页可维护多个 OpenAI-compatible 模型档案，支持新增、编辑、连接测试、设为默认和删除；只保留一个默认模型，API Key 仅返回掩码，旧单模型配置会自动迁移为默认档案。
 - **范围边界**：每次请求前校验目标是否仍位于任务保存的授权快照内；模型不能提出外站 URL、目录回溯或伪造 Host。查询参数必须使用 `query` 字段。安全读取自动执行；POST/PUT/PATCH/DELETE、语义型 GET 修改动作，以及携带 SQL 注入、XSS、命令/模板注入、路径遍历、NoSQL 注入或 SSRF 载荷的请求必须先进入人工审批。
+- **WAF 识别与蜜罐隔离**：侦察阶段识别 Cloudflare、AWS WAF、Akamai、Imperva、ModSecurity、SafeLine 等防护指纹，首页 403 不再直接终止任务；`waf_probe` 按有界变异梯度（双编码、大小写、SQL 注释、HTML 实体、Content-Type 切换）重试，只以到达应用层的响应作为绕过证据。疑似蜜罐（已知指纹、蜜罐响应头、tarpit、全路径同响应）达到阈值后进入隔离模式，自动拒绝利用与状态变更探针及自动重放，仅保留只读复核并写入报告。
 - **证据优先**：`CONFIRMED` 必须包含响应状态、URL、响应头签名和验证说明；证据值会脱敏，配置类候选保持 `NEEDS_REVIEW`，全局成果按指纹去重并保留每次任务明细。
 - **流量证据与绑定**：原生侦察和同源 HTTP 探针会记录实际方法、URL、状态、耗时、响应哈希、受限响应正文快照和脱敏预览；Finding 可自动或手动绑定 `baseline / proof / verification / supporting` 流量证据，并在详情抽屉查看。
 - **统一工具执行层**：支持 Native Web Probe、Native Source Rules、Semgrep、Nuclei、Nmap、CodeQL 与 ZAP 适配器。外部工具统一归一化并记录工具执行、退出码、耗时、二进制来源与覆盖限制；可由项目安装器固定版本托管到本机目录，也可通过环境变量覆盖。

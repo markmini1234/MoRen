@@ -11,6 +11,7 @@ from .agent.scanner import run_recon
 from .api_recon import run_static_api_recon
 from .domain_recon import discover_domain_surface
 from .fingerprint_engine import sync_task_fingerprints_state
+from .honeypot import assess_recon_surface
 from .hypothesis_engine import build_task_hypotheses
 from .learning_engine import build_task_learning
 from .path_recon import MAX_PATH_PROBES, discover_paths
@@ -23,6 +24,7 @@ from .store import (
     update_task,
     upsert_exploration_node,
 )
+from .waf import detect_waf, waf_label
 
 
 logger = logging.getLogger(__name__)
@@ -219,6 +221,19 @@ def sync_agent_surface_graph(
         )
 
 
+def assess_recon_protection(
+    base: Any,
+    pages: list[Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    waf = detect_waf(
+        int(getattr(base, "status", 0) or 0),
+        getattr(base, "headers", {}) or {},
+        getattr(base, "body", None) or getattr(base, "text", ""),
+    )
+    honeypot = assess_recon_surface(base=base, pages=pages)
+    return waf.to_dict(), honeypot.to_dict()
+
+
 async def run_recon_pipeline(
     task: dict[str, Any],
     target: str,
@@ -340,6 +355,7 @@ async def run_recon_pipeline(
     coverage["domain_recon"] = {"enabled": True, **domain_result}
 
     discovered_paths: list[str] = []
+    recon_pages: list[Any] = []
     try:
         path_result = await discover_paths(
             target=target,
@@ -354,6 +370,7 @@ async def run_recon_pipeline(
             headers=primary_headers,
         )
         discovered_paths = list(path_result.get("discovered_paths") or [])
+        recon_pages = list(path_result.get("pages") or [])
         coverage["path_recon"] = {
             "enabled": True,
             **{
@@ -365,6 +382,30 @@ async def run_recon_pipeline(
     except (httpx.HTTPError, RuntimeError, ValueError) as exc:
         limitations.append(f"主动路径发现失败：{exc}")
         coverage["path_recon"] = {"enabled": True, "status": "failed", "error": str(exc)}
+    waf_info, honeypot_info = assess_recon_protection(
+        base.base,
+        recon_pages,
+    )
+    if waf_info.get("present") or waf_info.get("blocked"):
+        coverage["waf"] = {**waf_info, "probe_tool": "waf_probe"}
+    if honeypot_info["score"] > 0:
+        coverage["honeypot"] = honeypot_info
+    if honeypot_info["suspected"]:
+        limitations.append(
+            f"目标疑似蜜罐（评分 {honeypot_info['score']}/100："
+            f"{'、'.join(honeypot_info['signals'][:4])}）；已进入隔离模式，"
+            "自动利用与状态变更探针将被拒绝，请人工复核目标真实性。"
+        )
+        add_event(
+            task_id,
+            "tool",
+            "疑似蜜罐：已隔离",
+            (
+                f"评分 {honeypot_info['score']}/100；"
+                f"信号：{'、'.join(honeypot_info['signals'][:6])}"
+            ),
+            {"tool": "honeypot", **coverage["honeypot"]},
+        )
     coverage["limitations"] = limitations
 
     observed_hosts = [
@@ -384,7 +425,9 @@ async def run_recon_pipeline(
     if blocked_by_403:
         limitations.append(
             "目标首页返回 HTTP 403，且未发现可继续的授权入口；"
-            "可能被 WAF、User-Agent 或 IP 策略拦截，已停止后续研究阶段。"
+            f"检测到 {waf_label(str(waf_info.get('vendor') or 'unknown'))} 防护"
+            f"（置信度 {float(waf_info.get('confidence') or 0):.0%}）；"
+            "已保留侦察结果，可用 waf_probe 做有界变异重试。"
         )
         coverage["limitations"] = limitations
 
@@ -399,7 +442,8 @@ async def run_recon_pipeline(
             f"{len(discovered_paths)} 个主动路径 · "
             f"{len(domain_result.get('observations') or [])} 个域名主机"
             + (
-                "；未发现可继续的授权入口"
+                f"；未发现可继续的授权入口，疑似 "
+                f"{waf_label(str(waf_info.get('vendor') or 'unknown'))} 防护"
                 if blocked_by_403
                 else ""
             )
@@ -459,6 +503,7 @@ async def run_recon_pipeline(
     }
     coverage["limitations"] = list(dict.fromkeys(limitations))
     update_task(task_id, coverage=coverage)
+    task["coverage"] = coverage
     build_task_graph(task_id)
     graph_surfaces = list(
         dict.fromkeys(
@@ -470,11 +515,6 @@ async def run_recon_pipeline(
         )
     )
     sync_agent_surface_graph(task, graph_surfaces)
-    if blocked_by_403:
-        raise RuntimeError(
-            "统一侦察失败：目标首页返回 HTTP 403，且未发现可继续的授权入口；"
-            "可能被 WAF、User-Agent 或 IP 策略拦截。"
-        )
 
     return {
         "base": base,

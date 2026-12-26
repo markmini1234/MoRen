@@ -15,7 +15,7 @@ import sys
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import httpx
 
@@ -44,10 +44,17 @@ from ..store import (
     record_tool_execution,
     record_tool_guard_decision,
     task_has_scoped_tool_approval,
+    update_task,
     upsert_finding,
 )
 from ..tool_guard import evaluate_tool_guard
 from ..traffic_store import list_traffic_page, record_traffic_exchange
+from ..waf import (
+    RATE_LIMIT_STATUSES,
+    build_probe_variants,
+    detect_waf,
+    evaluate_waf_attempt,
+)
 from .attack_skills import route_and_prompt
 from .http_guard import evaluate_http_probe_guard
 from .sandbox_exec import (
@@ -245,6 +252,38 @@ def _tool_defs() -> list[dict[str, Any]]:
                     }
                 },
                 "required": ["probes"],
+            },
+        },
+        {
+            "name": "waf_probe",
+            "description": (
+                "识别 WAF 并做有界变异重试。先发基线请求并识别 WAF 指纹；"
+                "若被 403/406/429/503 或挑战页拦截，依次尝试双编码、大小写、"
+                "SQL 注释、HTML 实体与 Content-Type 切换，最多 10 个变异，"
+                "每个请求都走 scope 校验、工具门禁与流量落库；"
+                "只有到达应用层（非 WAF 拦截页）才返回 bypassed=true。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "method": {"type": "string", "default": "GET"},
+                    "path": {"type": "string"},
+                    "query": {"type": "object"},
+                    "headers": {"type": "object"},
+                    "body": {},
+                    "raw_body": {"type": "string"},
+                    "content_type": {"type": "string"},
+                    "session": {"type": "string"},
+                    "token": {"type": "string"},
+                    "max_variants": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 10,
+                        "default": 6,
+                        "description": "最多尝试的变异数量",
+                    },
+                },
+                "required": ["path"],
             },
         },
         {
@@ -817,6 +856,358 @@ def _execute_probe_item(
     }
 
 
+def _waf_attempt_item(
+    name: str,
+    result: dict[str, Any],
+    detection: Any,
+    description: str = "",
+    info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    detail = info or {}
+    item: dict[str, Any] = {
+        "variant": name,
+        "status": int(result.get("status") or 0),
+        "exchange_id": str(result.get("exchange_id") or ""),
+        "waf": detection.to_dict(),
+        "reached_origin": bool(
+            detail.get("reached_origin", not detection.blocked)
+        ),
+        "reached_application": bool(
+            detail.get("reached_application", not detection.blocked)
+        ),
+        "protocol_rejected": bool(detail.get("protocol_rejected", False)),
+        "block_page_match": bool(detail.get("block_page_match", False)),
+        "bypassed": bool(detail.get("bypassed", False)),
+        "outcome": str(
+            detail.get("outcome")
+            or ("waf_blocked" if detection.blocked else "reached_application")
+        ),
+        "body_preview": str(result.get("body") or "")[:300],
+    }
+    if description:
+        item["description"] = description
+    return item
+
+
+def _retry_after_seconds(
+    headers: dict[str, Any],
+    *,
+    default: float = 0.5,
+) -> float:
+    value = ""
+    for key, item in headers.items():
+        if str(key).lower() == "retry-after":
+            value = str(item).strip()
+            break
+    seconds = default
+    if re.fullmatch(r"\d+(?:\.\d+)?", value):
+        seconds = float(value)
+    return max(0.0, min(seconds, 5.0))
+
+
+def _persist_waf_probe(
+    task: dict[str, Any],
+    payload: dict[str, Any],
+) -> None:
+    task_id = str(task.get("id") or "")
+    if not task_id:
+        return
+    coverage = dict(task.get("coverage") or {})
+    existing = dict(coverage.get("waf") or {})
+    current = dict(payload.get("waf") or {})
+    if (
+        current.get("vendor") == "none"
+        and not current.get("blocked")
+        and not existing
+    ):
+        return
+    merged = dict(existing)
+    if (
+        current.get("vendor") not in {"none", "unknown", ""}
+        or not existing
+    ):
+        merged.update(current)
+    attempts = list(payload.get("attempts") or [])
+    variant_attempts = [
+        item for item in attempts
+        if item.get("variant") != "base"
+    ]
+    merged.update(
+        {
+            "probe_tool": "waf_probe",
+            "probe_attempts": len(attempts),
+            "probe_variants": len(variant_attempts),
+            "probe_bypassed": bool(payload.get("bypassed")),
+            "probe_successful_variant": str(
+                (payload.get("successful_variant") or {}).get("name")
+                or ""
+            ),
+            "probe_stopped_reason": str(
+                payload.get("stopped_reason") or ""
+            ),
+            "probe_outcome": str(payload.get("outcome") or ""),
+            "probe_last_status": (
+                int(attempts[-1].get("status") or 0)
+                if attempts
+                else 0
+            ),
+        }
+    )
+    coverage["waf"] = merged
+    task["coverage"] = coverage
+    update_task(task_id, coverage=coverage)
+
+
+def _waf_probe_args(args: dict[str, Any]) -> dict[str, Any]:
+    normalized = {
+        key: args[key]
+        for key in (
+            "method",
+            "path",
+            "query",
+            "headers",
+            "body",
+            "raw_body",
+            "content_type",
+            "session",
+            "token",
+        )
+        if key in args
+    }
+    content_type = (
+        str(normalized.get("content_type") or "")
+        .split(";", 1)[0]
+        .strip()
+        .lower()
+    )
+    if (
+        content_type == "application/x-www-form-urlencoded"
+        and isinstance(normalized.get("body"), dict)
+    ):
+        normalized["raw_body"] = urlencode(
+            normalized["body"],
+            doseq=True,
+        )
+        normalized.pop("body", None)
+    normalized["body_limit"] = 8000
+    return normalized
+
+
+def _waf_base_probe(args: dict[str, Any]) -> PlannedProbe:
+    method = str(args.get("method", "GET")).upper()
+    raw_query = args.get("query")
+    query = dict(raw_query) if isinstance(raw_query, dict) else {}
+    raw_headers = args.get("headers")
+    headers = (
+        {str(key): str(value) for key, value in raw_headers.items()}
+        if isinstance(raw_headers, dict)
+        else {}
+    )
+    content_type = str(args.get("content_type") or "").strip() or None
+    raw_body = args.get("raw_body")
+    body_arg = args.get("body")
+    body: Any = None
+    if raw_body is not None and method not in {"GET", "HEAD", "OPTIONS"}:
+        spec_ct = (content_type or "").split(";", 1)[0].strip().lower()
+        if spec_ct == "application/json":
+            body = json.loads(str(raw_body))
+        elif spec_ct == "application/x-www-form-urlencoded":
+            body = dict(parse_qsl(str(raw_body), keep_blank_values=True))
+        else:
+            body = str(raw_body)
+    elif body_arg is not None:
+        if method in {"GET", "HEAD", "OPTIONS"}:
+            if isinstance(body_arg, dict):
+                for key, value in body_arg.items():
+                    query.setdefault(str(key), str(value))
+        else:
+            body = body_arg
+            if content_type is None:
+                content_type = (
+                    "application/json"
+                    if isinstance(body, (dict, list))
+                    else "text/plain"
+                )
+    return PlannedProbe(
+        method=method,
+        path=str(args.get("path", "/")),
+        query=query,
+        headers=headers,
+        body=body,
+        content_type=content_type if body is not None else None,
+        purpose="WAF 有界变异基线",
+    )
+
+
+def _waf_variant_args(
+    probe: PlannedProbe,
+    base_args: dict[str, Any],
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        key: base_args[key]
+        for key in ("session", "token", "body_limit")
+        if key in base_args
+    }
+    out["method"] = probe.method
+    out["path"] = probe.path
+    if probe.query:
+        out["query"] = dict(probe.query)
+    if probe.headers:
+        out["headers"] = dict(probe.headers)
+    if probe.body is not None:
+        out["raw_body"] = probe.encoded_body().decode(
+            "utf-8",
+            errors="replace",
+        )
+        out["content_type"] = probe.content_type
+    return out
+
+
+def _waf_probe(task: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
+    honeypot = (task.get("coverage") or {}).get("honeypot") or {}
+    if honeypot.get("suspected"):
+        return {
+            "blocked": True,
+            "approval_required": False,
+            "rule": "honeypot_quarantine",
+            "reason": (
+                "目标疑似蜜罐，已进入隔离模式，停止 WAF 变异重试；"
+                "请先人工复核目标真实性。"
+            ),
+            "honeypot": honeypot,
+        }
+    base_args = _waf_probe_args(args)
+    base_result = _execute_probe_item(task, base_args)
+    if base_result.get("blocked") or base_result.get("error"):
+        return base_result
+    base_status = int(base_result.get("status") or 0)
+    base_detection = detect_waf(
+        base_status,
+        base_result.get("headers") or {},
+        base_result.get("body") or "",
+    )
+    attempts = [_waf_attempt_item("base", base_result, base_detection)]
+    payload: dict[str, Any] = {
+        "blocked": base_detection.blocked,
+        "waf": base_detection.to_dict(),
+        "bypassed": False,
+        "reached_application": not base_detection.blocked,
+        "attempts": attempts,
+        "tool": "waf_probe",
+        "outcome": (
+            "not_waf_blocked"
+            if not base_detection.blocked
+            else "waf_blocked"
+        ),
+    }
+    if not base_detection.blocked:
+        payload["usage"] = "基线请求未被 WAF 拦截，无需变异。"
+        _persist_waf_probe(task, payload)
+        return payload
+    if base_status in RATE_LIMIT_STATUSES:
+        payload["stopped_reason"] = "rate_limited"
+        payload["retry_after"] = _retry_after_seconds(
+            base_result.get("headers") or {}
+        )
+        payload["usage"] = (
+            "基线请求被限流（429/503），未继续发送变异，避免放大封禁。"
+        )
+        _persist_waf_probe(task, payload)
+        return payload
+    try:
+        base_probe = _waf_base_probe(base_args)
+    except ValueError as exc:
+        payload["error"] = f"无法构造变异基线：{exc}"
+        _persist_waf_probe(task, payload)
+        return payload
+    max_variants = min(max(int(args.get("max_variants") or 6), 1), 10)
+    variants = build_probe_variants(base_probe, max_variants=max_variants)
+    payload["variant_count"] = len(variants)
+    rate_limit_hits = 0
+    for variant in variants:
+        result = _execute_probe_item(
+            task,
+            _waf_variant_args(variant.probe, base_args),
+        )
+        if result.get("blocked") or result.get("error"):
+            payload["attempts"].append(
+                {
+                    "variant": variant.name,
+                    "description": variant.description,
+                    "blocked": bool(result.get("blocked")),
+                    "approval_required": bool(result.get("approval_required")),
+                    "reason": str(
+                        result.get("reason") or result.get("error") or ""
+                    ),
+                }
+            )
+            if (
+                result.get("approval_required")
+                or result.get("rule") == "request_budget_exhausted"
+            ):
+                payload["approval_required"] = bool(
+                    result.get("approval_required")
+                )
+                payload["stopped_reason"] = str(result.get("reason") or "")
+                break
+            continue
+        status = int(result.get("status") or 0)
+        detection, info = evaluate_waf_attempt(
+            base_body=base_result.get("body") or "",
+            status=status,
+            headers=result.get("headers") or {},
+            body=result.get("body") or "",
+        )
+        payload["attempts"].append(
+            _waf_attempt_item(
+                variant.name,
+                result,
+                detection,
+                variant.description,
+                info,
+            )
+        )
+        if status in RATE_LIMIT_STATUSES:
+            rate_limit_hits += 1
+            wait = _retry_after_seconds(
+                result.get("headers") or {},
+                default=0.5 * rate_limit_hits,
+            )
+            payload["retry_after"] = wait
+            if rate_limit_hits >= 2:
+                payload["stopped_reason"] = "repeated_rate_limit"
+                break
+            if wait > 0:
+                time.sleep(wait)
+            continue
+        if info["bypassed"]:
+            payload["bypassed"] = True
+            payload["reached_application"] = True
+            payload["outcome"] = "bypassed"
+            payload["successful_variant"] = {
+                "name": variant.name,
+                "description": variant.description,
+                "status": int(result.get("status") or 0),
+                "exchange_id": str(result.get("exchange_id") or ""),
+                "session": result.get("session"),
+            }
+            break
+    if payload["outcome"] == "waf_blocked":
+        payload["outcome"] = (
+            "bypassed"
+            if payload["bypassed"]
+            else str(payload.get("stopped_reason") or "not_bypassed")
+        )
+    payload["usage"] = (
+        "bypassed=true 表示该变异请求到达应用层（非 WAF 拦截页，"
+        "且不是 400/404/405/415 或基线拦截页复现），"
+        "请把 successful_variant.exchange_id 作为后续验证证据；"
+        "bypassed=false 时不要臆造绕过结论。"
+    )
+    _persist_waf_probe(task, payload)
+    return payload
+
+
 def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     task = _task()
     task_id = task["id"]
@@ -826,6 +1217,8 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         return _sandbox_exec(task, args)
     if name == "probe":
         return _execute_probe_item(task, args)
+    if name == "waf_probe":
+        return _waf_probe(task, args)
     if name == "probe_batch":
         raw_items = args.get("probes")
         if not isinstance(raw_items, list) or not raw_items:
@@ -1305,6 +1698,8 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "endpoints": endpoints,
             "sessions": session_list,
             "sandbox_runs": sandbox_runs,
+            "waf": (task.get("coverage") or {}).get("waf") or {},
+            "honeypot": (task.get("coverage") or {}).get("honeypot") or {},
             "findings": [
                 {
                     "title": f.get("title"),

@@ -10,6 +10,7 @@ from .detection_engineering import (
     build_finding_detection_guidance,
     build_report_detection_engineering,
 )
+from .waf import waf_label
 
 
 def safe_code_fence(content: str) -> str:
@@ -195,6 +196,45 @@ def render_markdown_report(
     limitations = (task.get("coverage") or {}).get("limitations", [])
     if limitations:
         lines.extend(f"- 覆盖限制：{item}" for item in limitations)
+    waf = (task.get("coverage") or {}).get("waf") or {}
+    if waf.get("present") or waf.get("blocked") or waf.get("probe_attempts"):
+        state = (
+            "已拦截"
+            if waf.get("blocked")
+            else "已识别"
+            if waf.get("present")
+            else "已探测"
+        )
+        lines.append(
+            f"- WAF/防护{state}：{waf_label(str(waf.get('vendor') or 'unknown'))}"
+            f"（置信度 {float(waf.get('confidence') or 0):.0%}，"
+            f"类型 {waf.get('block_type') or 'none'}；"
+            "变异探测工具 waf_probe）"
+        )
+    if waf.get("probe_attempts"):
+        probe_result = (
+            "已到达应用层"
+            if waf.get("probe_bypassed")
+            else "未绕过"
+        )
+        extra = ""
+        if waf.get("probe_variants"):
+            extra += f"，变异 {int(waf.get('probe_variants') or 0)} 次"
+        if waf.get("probe_successful_variant"):
+            extra += f"，成功变异 {waf.get('probe_successful_variant')}"
+        if waf.get("probe_stopped_reason"):
+            extra += f"，停止原因 {waf.get('probe_stopped_reason')}"
+        lines.append(
+            f"- WAF 变异探测：共 {int(waf.get('probe_attempts') or 0)} 次尝试，"
+            f"结果 {probe_result}{extra}。"
+        )
+    honeypot = (task.get("coverage") or {}).get("honeypot") or {}
+    if honeypot.get("suspected"):
+        lines.append(
+            f"- 蜜罐隔离：评分 {int(honeypot.get('score') or 0)}/100，"
+            f"信号 {'、'.join(honeypot.get('signals') or []) or '未记录'}；"
+            "已拒绝自动利用与状态变更探针，待人工复核目标真实性。"
+        )
     detection_eng = build_report_detection_engineering(confirmed)
     if detection_eng["rules"]:
         lines.extend(

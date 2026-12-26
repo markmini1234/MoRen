@@ -13,6 +13,7 @@ import hashlib
 import json
 from typing import Any
 
+from ..honeypot import quarantine_block
 from ..store import (
     create_approval,
     find_approval_grant,
@@ -72,6 +73,22 @@ def evaluate_http_probe_guard(
     arguments_hash = hashlib.sha256(
         f"{target_url}\n{arguments_text}".encode("utf-8")
     ).hexdigest()
+
+    honeypot = quarantine_block(task, probe)
+    if honeypot is not None:
+        record_tool_guard_decision(
+            task_id=task["id"],
+            worker_id=worker_id,
+            tool_id=tool_id,
+            action_level=3,
+            decision="deny",
+            rule="honeypot_quarantine",
+            reason=str(honeypot["reason"]),
+            target=target_url,
+            arguments_hash=arguments_hash,
+            approval_id=None,
+        )
+        return False, honeypot
 
     if request_is_destructive_read(probe):
         decision = evaluate_tool_guard(
