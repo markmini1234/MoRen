@@ -1311,3 +1311,34 @@ def test_account_takeover_write_with_empty_body_is_matched() -> None:
     assert candidates[0].severity == "CRITICAL"
     assert candidates[0].cwe == "CWE-639"
     assert "口令" in candidates[0].title
+
+
+def test_generic_length_delta_with_sql_signal_does_not_confirm() -> None:
+    probe = PlannedProbe(
+        path="/search",
+        query={"q": "1' OR 1=1--"},
+        purpose="验证注入边界",
+        validation={
+            "kind": "length_delta",
+            "control": {"path": "/search", "query": {"q": "normal"}},
+        },
+    )
+    case = materialize_probe_case("task_len_delta", probe)
+    control = _page(case.control, b"ok", content_type="text/html")
+    test = _page(case.test, b"x" * 256, content_type="text/html")
+    traffic = [(control, {"id": "t_c"}), (test, {"id": "t_t"})]
+
+    candidates, evaluation = evaluate_probe_case(
+        task_id="task_len_delta",
+        target="https://example.com",
+        probe=probe,
+        pages=[control, test],
+        traffic=traffic,
+    )
+
+    assert not any(
+        c.severity in {"HIGH", "CRITICAL"}
+        and c.evidence.get("proposed_status") == "CONFIRMED"
+        for c in candidates
+    )
+    assert all(c.evidence.get("proposed_status") != "CONFIRMED" for c in candidates)

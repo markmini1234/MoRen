@@ -5,6 +5,10 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..agent_capabilities import build_agent_capability_context
+from ..knowledge_router import (
+    STAGE_KNOWLEDGE_POLICIES,
+    attach_stage_knowledge,
+)
 from .team import AGENT_ROLES, AGENT_ROLES_BY_ID
 
 
@@ -24,6 +28,7 @@ STAGE_ROLE_TOOLS = {
                 "codeql",
                 "native-source",
                 "native-source-analysis",
+                "knowledge-query",
                 "semgrep",
             }
         ),
@@ -42,12 +47,12 @@ STAGE_ROLE_TOOLS = {
     "validate": {
         "role_id": "exploit_validation",
         "allowed_tools": frozenset(
-            {"access-compare", "http-probe", "zap"}
+            {"access-compare", "http-probe", "knowledge-query", "zap"}
         ),
     },
     "verify": {
         "role_id": "evidence_verifier",
-        "allowed_tools": frozenset({"http-replay"}),
+        "allowed_tools": frozenset({"http-replay", "knowledge-query"}),
     },
     "report": {
         "role_id": "finding_reporter",
@@ -79,7 +84,7 @@ class StageRunner:
         max_prompts: int = 2,
         max_chars: int = 8000,
     ) -> dict[str, Any]:
-        return build_agent_capability_context(
+        payload = build_agent_capability_context(
             role_id=self.role_id,
             stage_id=self.stage_id,
             mode=mode,
@@ -88,6 +93,9 @@ class StageRunner:
             max_prompts=max_prompts,
             max_chars=max_chars,
         )
+        if self.stage_id not in STAGE_KNOWLEDGE_POLICIES:
+            return payload
+        return attach_stage_knowledge(payload, text=context_text)
 
 
 STAGE_RUNNERS = {

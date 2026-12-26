@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
+import signal
 import shutil
 import sys
 import time
@@ -10,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import config
+from .codex_home import codex_home_env
 
 
 CODEX_BINARY_ENV = "AIPENTEST_CODEX_BIN"
@@ -200,6 +203,8 @@ async def run_codex_agent(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         cwd=str(workdir),
+        env={**os.environ, **codex_home_env()},
+        start_new_session=True,
     )
     state: dict[str, Any] = {
         "steps": [],
@@ -239,37 +244,77 @@ async def run_codex_agent(
     timed_out = False
     steering_messages: list[str] = []
     consume_task = asyncio.create_task(_consume_stdout())
-    wait_task = asyncio.create_task(process.wait())
-    deadline = time.monotonic() + max(1, timeout_seconds)
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            timed_out = True
-            break
-        slice_seconds = (
-            min(steering_poll_seconds, remaining) if steering_provider else remaining
-        )
-        _done, pending = await asyncio.wait(
-            {consume_task, wait_task}, timeout=max(0.1, slice_seconds)
-        )
-        if not pending:
-            break
-        if steering_provider is not None:
-            try:
-                pending_messages = steering_provider()
-            except Exception:  # noqa: BLE001 - 纠偏读取失败不阻断主流程
-                pending_messages = []
-            if pending_messages:
-                steering_messages = [str(message) for message in pending_messages]
+    stderr_buffer = bytearray()
+
+    async def _consume_stderr() -> None:
+        assert process.stderr is not None
+        while True:
+            chunk = await process.stderr.read(65536)
+            if not chunk:
                 break
-    if timed_out or steering_messages:
-        process.kill()
-        await process.wait()
-        for task in (consume_task, wait_task):
+            stderr_buffer.extend(chunk)
+            if len(stderr_buffer) > 65536:
+                del stderr_buffer[:-65536]
+
+    stderr_task = asyncio.create_task(_consume_stderr())
+    wait_task = asyncio.create_task(process.wait())
+
+    async def _stop_process_group() -> None:
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGTERM)
+            try:
+                await asyncio.wait_for(asyncio.shield(wait_task), timeout=2.0)
+            except (asyncio.TimeoutError, ProcessLookupError):
+                if process.returncode is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                    await wait_task
+        for task in (consume_task, stderr_task, wait_task):
             if not task.done():
                 task.cancel()
-        await asyncio.gather(consume_task, wait_task, return_exceptions=True)
-    stderr_bytes = await process.stderr.read() if process.stderr else b""
+        await asyncio.gather(consume_task, stderr_task, wait_task, return_exceptions=True)
+
+    try:
+        deadline = time.monotonic() + max(1, timeout_seconds)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            slice_seconds = (
+                min(steering_poll_seconds, remaining) if steering_provider else remaining
+            )
+            _done, _pending = await asyncio.wait(
+                {consume_task, wait_task}, timeout=max(0.1, slice_seconds)
+            )
+            if consume_task.done() and consume_task.exception() is not None:
+                raise consume_task.exception()
+            if wait_task.done():
+                break
+            if steering_provider is not None:
+                try:
+                    pending_messages = steering_provider()
+                except Exception:  # noqa: BLE001 - 纠偏读取失败不阻断主流程
+                    pending_messages = []
+                if pending_messages:
+                    steering_messages = [str(message) for message in pending_messages]
+                    break
+        if timed_out or steering_messages:
+            await _stop_process_group()
+        else:
+            _pipe_done, pipe_pending = await asyncio.wait(
+                {consume_task, stderr_task}, timeout=5.0
+            )
+            if pipe_pending and process.returncode is not None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+    except BaseException:
+        await _stop_process_group()
+        raise
+    if not consume_task.done() or process.returncode is None:
+        await _stop_process_group()
+    stderr_bytes = bytes(stderr_buffer)
     stderr = stderr_bytes.decode("utf-8", errors="replace")
     final_messages = state["final_messages"]
     reply = final_messages[-1].strip() if final_messages else ""

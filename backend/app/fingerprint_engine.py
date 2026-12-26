@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 import tomllib
 from contextvars import ContextVar
@@ -44,6 +45,43 @@ _MATCHER_TASK_ID: ContextVar[str | None] = ContextVar(
     "fingerprint_matcher_task_id", default=None
 )
 _matcher_failures: set[tuple[str, str]] = set()
+_MATCHER_INDEX_LOCK = threading.Lock()
+_TASK_SYNC_LOCKS: dict[str, threading.Lock] = {}
+_TASK_SYNC_LOCKS_GUARD = threading.Lock()
+_ASCII_INDEX_TOKEN_RE = re.compile(r"[a-z0-9]{3,}")
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
+_MATCHER_RESIDUAL_TOKEN = "zzmatcherfullscan"
+_CONTEXT_STOP_TOKENS = {
+    "script",
+    "style",
+    "class",
+    "href",
+    "html",
+    "head",
+    "body",
+    "meta",
+    "link",
+    "image",
+    "width",
+    "height",
+    "type",
+    "text",
+    "content",
+    "http",
+    "https",
+    "www",
+    "function",
+    "return",
+    "const",
+    "async",
+    "await",
+    "window",
+    "document",
+    "data",
+    "value",
+    "title",
+    "name",
+}
 
 
 def _decode_observation(row: dict[str, Any]) -> dict[str, Any]:
@@ -167,6 +205,7 @@ def _http_recon_context(task_id: str) -> dict[str, Any]:
         title = str(payload.get("title") or "")
         favicon = payload.get("favicon") or {}
         return {
+            "status": int(payload.get("status") or 0),
             "headers": headers,
             "header_text": "\n".join(f"{k}: {v}" for k, v in headers.items()),
             "body": body,
@@ -188,6 +227,7 @@ def _http_recon_context(task_id: str) -> dict[str, Any]:
             },
         }
     return {
+        "status": 0,
         "headers": {},
         "header_text": "",
         "body": "",
@@ -368,15 +408,24 @@ def _eval_fofa(matcher: dict[str, Any], context: dict[str, Any]) -> bool:
     expression = str(matcher.get("value") or "")
     if not expression:
         return False
-    clauses = re.findall(
-        r'(body|header|title|cert|product)\s*=\s*"((?:\\.|[^"])*)"',
-        expression,
+    pattern = re.compile(
+        r'(body|header|title|cert|product)\s*={1,2}\s*"((?:\\.|[^"])*)"',
         re.IGNORECASE,
     )
+    clauses = list(pattern.finditer(expression))
     if not clauses:
         return False
+    # 畸形表达式（如 body="content="Axous"）会让正则把取值截断成 content=，
+    # 从而对任意 HTML 误命中。闭合引号后只能跟 &&、||、) 或结束，否则整条作废。
+    for match in clauses:
+        tail = expression[match.end():].lstrip()
+        if tail and not tail.startswith(("&&", "||", ")")):
+            return False
+        if not match.group(2).strip():
+            return False
     results = []
-    for field, raw_value in clauses:
+    for match in clauses:
+        field, raw_value = match.group(1), match.group(2)
         value = raw_value.replace('\\"', '"').replace("\\\\", "\\")
         text = _field_text(field, context)
         results.append(bool(text) and value.lower() in text.lower())
@@ -409,27 +458,51 @@ def _eval_p1finger(matcher: dict[str, Any], context: dict[str, Any]) -> bool:
     return False
 
 
+def _eval_nuclei_single(entry: dict[str, Any], context: dict[str, Any]) -> bool:
+    entry_type = str(entry.get("type") or "word")
+    part = str(entry.get("part") or "body")
+    if entry_type == "status":
+        expected = [int(s) for s in (entry.get("status") or []) if str(s).isdigit()]
+        return int(context.get("status") or 0) in expected
+    if part == "header":
+        text = context.get("header_text", "")
+    elif part.startswith("header_"):
+        header_name = part[len("header_"):].lower()
+        text = str((context.get("headers") or {}).get(header_name, ""))
+    else:
+        text = _field_text(part, context)
+    negative = bool(entry.get("negative"))
+    if entry_type == "regex":
+        patterns = [str(p) for p in (entry.get("regex") or []) if str(p)]
+        cond = str(entry.get("condition") or "or").lower()
+        hits = [_regex_search(pattern, text) for pattern in patterns]
+    else:
+        words = [str(w) for w in (entry.get("words") or []) if str(w)]
+        cond = str(entry.get("condition") or "or").lower()
+        hits = [
+            (word.lower() in text.lower())
+            for word in words
+        ]
+    if not hits:
+        return False
+    matched = all(hits) if cond == "and" else any(hits)
+    return (not matched) if negative else matched
+
+
 def _eval_nuclei_http(matcher: dict[str, Any], context: dict[str, Any]) -> bool:
     for request in matcher.get("http") or []:
         if not isinstance(request, dict):
             continue
-        for entry in request.get("matchers") or []:
-            if not isinstance(entry, dict):
-                continue
-            text = _field_text(str(entry.get("part") or "body"), context)
-            if entry.get("type") == "regex":
-                patterns = entry.get("regex") or []
-                if isinstance(patterns, list) and any(
-                    _regex_search(str(pattern), text) for pattern in patterns
-                ):
-                    return True
-            elif entry.get("type") == "word":
-                if _word_match(
-                    entry.get("words"),
-                    text,
-                    str(entry.get("condition") or "or").lower(),
-                ):
-                    return True
+        entries = [
+            entry for entry in (request.get("matchers") or [])
+            if isinstance(entry, dict)
+        ]
+        if not entries:
+            continue
+        condition = str(request.get("matchers-condition") or "or").lower()
+        results = [_eval_nuclei_single(entry, context) for entry in entries]
+        if (all(results) if condition == "and" else any(results)):
+            return True
     return False
 
 
@@ -477,7 +550,173 @@ def _evaluate_matcher(engine: str, matcher: dict[str, Any], context: dict[str, A
     return False
 
 
-def _matcher_candidates(task_id: str) -> list[dict[str, Any]]:
+def _index_tokens(value: str) -> list[str]:
+    lowered = value.lower()
+    tokens = {
+        token
+        for token in _ASCII_INDEX_TOKEN_RE.findall(lowered)
+        if token not in {"true", "false", "null"}
+    }
+    for run in _CJK_RUN_RE.findall(lowered):
+        if len(run) == 2:
+            tokens.add(run)
+            continue
+        tokens.update(run[index : index + 2] for index in range(len(run) - 1))
+    return sorted(tokens)
+
+
+def _matcher_tokens(matcher_json: str) -> list[str]:
+    try:
+        matcher = json.loads(matcher_json)
+    except json.JSONDecodeError:
+        return _index_tokens(matcher_json)
+    strings: list[str] = []
+
+    def collect(value: Any) -> None:
+        if isinstance(value, str):
+            strings.append(value)
+        elif isinstance(value, dict):
+            for nested in value.values():
+                collect(nested)
+        elif isinstance(value, list):
+            for nested in value:
+                collect(nested)
+
+    collect(matcher)
+    tokens: set[str] = set()
+    for value in strings:
+        tokens.update(_index_tokens(value))
+    return sorted(tokens) or [_MATCHER_RESIDUAL_TOKEN]
+
+
+def _context_tokens(context: dict[str, Any]) -> list[str]:
+    ordered: list[str] = []
+    seen: set[str] = set()
+    headers = context.get("headers") or {}
+    meta = str(context.get("meta") or "")
+    generators = re.findall(
+        r"""name=["']generator["'][^>]*content=["']([^"']+)["']""",
+        meta,
+        re.IGNORECASE,
+    )
+    title_tokens = set(_index_tokens(str(context.get("title") or "")))
+    primary_sources = (
+        str(context.get("title") or ""),
+        str(headers.get("server") or ""),
+        str(headers.get("x-powered-by") or ""),
+        str(headers.get("x-generator") or ""),
+        str(headers.get("x-aspnet-version") or ""),
+        str(headers.get("via") or ""),
+        *generators,
+    )
+    for value in primary_sources:
+        for token in _index_tokens(value):
+            if token in seen:
+                continue
+            seen.add(token)
+            ordered.append(token)
+            if len(ordered) >= 40:
+                return ordered
+    if len(title_tokens) >= 2:
+        return ordered
+    if len(ordered) >= 6:
+        return ordered
+    script_tokens = [
+        token
+        for token in _index_tokens(str(context.get("script_src") or ""))
+        if token
+        not in {
+            "main",
+            "scripts",
+            "script",
+            "polyfills",
+            "runtime",
+            "chunks",
+            "chunk",
+            "bundle",
+            "bundles",
+            "vendor",
+            "vendors",
+        }
+    ]
+    for token in script_tokens:
+        if token in seen:
+            continue
+        seen.add(token)
+        ordered.append(token)
+        if len(ordered) >= 12:
+            return ordered
+    if len(ordered) < 6:
+        body_tokens = [
+            token
+            for token in _index_tokens(str(context.get("body") or "")[:8000])
+            if token not in seen and token not in _CONTEXT_STOP_TOKENS
+        ]
+        for token in sorted(set(body_tokens), key=lambda item: (-len(item), item))[:12]:
+            seen.add(token)
+            ordered.append(token)
+    return ordered
+
+
+def _ensure_matcher_search_index() -> None:
+    matcher_count = int(
+        (fetch_one("SELECT COUNT(*) AS count FROM fingerprint_matchers") or {}).get(
+            "count"
+        )
+        or 0
+    )
+    fts_count = int(
+        (
+            fetch_one(
+                "SELECT COUNT(*) AS count FROM fingerprint_matcher_fts"
+            )
+            or {}
+        ).get("count")
+        or 0
+    )
+    if matcher_count == fts_count:
+        return
+    with _MATCHER_INDEX_LOCK:
+        matcher_count = int(
+            (
+                fetch_one(
+                    "SELECT COUNT(*) AS count FROM fingerprint_matchers"
+                )
+                or {}
+            ).get("count")
+            or 0
+        )
+        fts_count = int(
+            (
+                fetch_one(
+                    "SELECT COUNT(*) AS count FROM fingerprint_matcher_fts"
+                )
+                or {}
+            ).get("count")
+            or 0
+        )
+        if matcher_count == fts_count:
+            return
+        with transaction() as connection:
+            connection.execute("DELETE FROM fingerprint_matcher_fts")
+            rows = connection.execute(
+                "SELECT id, matcher_json FROM fingerprint_matchers ORDER BY id"
+            ).fetchall()
+            connection.executemany(
+                "INSERT INTO fingerprint_matcher_fts(rowid, tokens) VALUES (?, ?)",
+                (
+                    (
+                        int(row["id"]),
+                        " ".join(_matcher_tokens(str(row["matcher_json"] or ""))),
+                    )
+                    for row in rows
+                ),
+            )
+
+
+def _matcher_candidates_with_status(
+    task_id: str,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     context = _http_recon_context(task_id)
     if not (
         context["body"]
@@ -486,15 +725,39 @@ def _matcher_candidates(task_id: str) -> list[dict[str, Any]]:
         or context["script_src"]
         or context["favicon_hashes"]
     ):
-        return []
+        return [], {
+            "status": "complete",
+            "candidate_rows": 0,
+            "evaluated_rows": 0,
+            "matched_rows": 0,
+            "limited": False,
+        }
+    try:
+        _ensure_matcher_search_index()
+    except Exception as exc:  # noqa: BLE001 - 失败必须显式上报，不伪装无命中
+        audit(
+            "proj_default",
+            "fingerprint-engine",
+            "fingerprint.matcher_failed",
+            "task",
+            task_id,
+            {"reason": "matcher_index_unavailable", "error": str(exc)[:500]},
+        )
+        return [], {
+            "status": "failed",
+            "candidate_rows": 0,
+            "evaluated_rows": 0,
+            "matched_rows": 0,
+            "limited": False,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
     rows: list[dict[str, Any]] = []
-    deadline = time.monotonic() + 5
     if context["favicon_hashes"]:
         placeholders = ",".join("?" for _ in context["favicon_hashes"])
         rows.extend(
             fetch_all(
                 f"""
-                SELECT knowledge_item_id, engine, matcher_json
+                SELECT id, knowledge_item_id, engine, matcher_json
                 FROM fingerprint_matchers
                 WHERE engine = 'favicon' AND match_key IN ({placeholders})
                 LIMIT 200
@@ -502,39 +765,43 @@ def _matcher_candidates(task_id: str) -> list[dict[str, Any]]:
                 tuple(sorted(context["favicon_hashes"])),
             )
         )
-    placeholders = ",".join("?" for _ in SUPPORTED_MATCHER_ENGINES)
-    for row in fetch_all(
-        f"""
-        SELECT knowledge_item_id, engine, matcher_json
-        FROM fingerprint_matchers
-        WHERE engine IN ({placeholders})
-        LIMIT 150000
+    tokens = _context_tokens(context)
+    if _MATCHER_RESIDUAL_TOKEN not in tokens:
+        tokens.append(_MATCHER_RESIDUAL_TOKEN)
+    match_query = " OR ".join(f'"{token}"' for token in tokens)
+    candidate_limit = 50_000
+    seen_rows = {int(row["id"]) for row in rows}
+    indexed_rows = fetch_all(
+        """
+        SELECT fm.id, fm.knowledge_item_id, fm.engine, fm.matcher_json
+        FROM fingerprint_matcher_fts
+        JOIN fingerprint_matchers AS fm ON fm.id = fingerprint_matcher_fts.rowid
+        WHERE fingerprint_matcher_fts MATCH ?
+        LIMIT ?
         """,
-        SUPPORTED_MATCHER_ENGINES,
-    ):
-        if time.monotonic() >= deadline:
-            audit(
-                "proj_default",
-                "fingerprint-engine",
-                "fingerprint.matcher_partial",
-                "task",
-                task_id,
-                {
-                    "reason": "matcher_budget_exhausted",
-                    "budget_seconds": 5,
-                    "matched_count": len(rows),
-                },
-            )
-            break
+        (match_query, candidate_limit + 1),
+    )
+    limited = len(indexed_rows) > candidate_limit
+    for row in indexed_rows[:candidate_limit]:
+        row_id = int(row["id"])
+        if row_id in seen_rows:
+            continue
+        seen_rows.add(row_id)
+        rows.append(row)
+
+    matched_rows: list[dict[str, Any]] = []
+    invalid_rows = 0
+    for row in rows:
         try:
             matcher = json.loads(row["matcher_json"])
         except json.JSONDecodeError:
+            invalid_rows += 1
             continue
         if _evaluate_matcher(row["engine"], matcher, context):
-            rows.append(row)
+            matched_rows.append(row)
     candidates: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for row in rows[:100]:
+    for row in matched_rows[:100]:
         item_id = str(row["knowledge_item_id"])
         if item_id in seen:
             continue
@@ -559,7 +826,41 @@ def _matcher_candidates(task_id: str) -> list[dict[str, Any]]:
                 },
             }
         )
-    return candidates
+    full_limit = len(matched_rows) > 100 or limited or invalid_rows > 0
+    status = "partial" if full_limit else "complete"
+    if status == "partial":
+        audit(
+            "proj_default",
+            "fingerprint-engine",
+            "fingerprint.matcher_partial",
+            "task",
+            task_id,
+            {
+                "reason": (
+                    "matched_limit"
+                    if len(matched_rows) > 100
+                    else "candidate_limit"
+                    if limited
+                    else "invalid_matcher_rows"
+                ),
+                "candidate_rows": len(rows),
+                "evaluated_rows": len(rows),
+                "matched_rows": len(matched_rows),
+                "invalid_rows": invalid_rows,
+            },
+        )
+    return candidates, {
+        "status": status,
+        "candidate_rows": len(rows),
+        "evaluated_rows": len(rows),
+        "matched_rows": len(matched_rows),
+        "limited": full_limit,
+        "invalid_rows": invalid_rows,
+    }
+
+
+def _matcher_candidates(task_id: str) -> list[dict[str, Any]]:
+    return _matcher_candidates_with_status(task_id)[0]
 
 
 def _declared_dependencies(task: dict[str, Any]) -> list[dict[str, Any]]:
@@ -686,20 +987,40 @@ def _target_asset_id(task_id: str) -> str | None:
     return None
 
 
-def sync_task_fingerprints(task_id: str) -> list[dict[str, Any]]:
+def _task_sync_lock(task_id: str) -> threading.Lock:
+    with _TASK_SYNC_LOCKS_GUARD:
+        return _TASK_SYNC_LOCKS.setdefault(task_id, threading.Lock())
+
+
+def sync_task_fingerprints_state(task_id: str) -> dict[str, Any]:
+    lock = _task_sync_lock(task_id)
+    with lock:
+        return _sync_task_fingerprints_locked(task_id)
+
+
+def _sync_task_fingerprints_locked(task_id: str) -> dict[str, Any]:
     task = get_task(task_id)
     if not task:
-        return []
+        return {
+            "observations": [],
+            "status": "complete",
+            "matcher": {"status": "complete"},
+        }
     asset_id = _target_asset_id(task_id)
     if not asset_id:
-        return list_fingerprint_observations(task_id=task_id)
+        return {
+            "observations": list_fingerprint_observations(task_id=task_id),
+            "status": "complete",
+            "matcher": {"status": "complete"},
+        }
     token = _MATCHER_TASK_ID.set(task_id)
     try:
+        matcher_candidates, matcher_state = _matcher_candidates_with_status(task_id)
         candidates = [
             *_recon_candidates(task_id),
             *_framework_candidates(task_id),
             *_declared_dependencies(task),
-            *_matcher_candidates(task_id),
+            *matcher_candidates,
         ]
     finally:
         _MATCHER_TASK_ID.reset(token)
@@ -737,7 +1058,14 @@ def sync_task_fingerprints(task_id: str) -> list[dict[str, Any]]:
                     timestamp,
                 ),
             )
-        generated_sources = sorted({candidate["source_tool"] for candidate in candidates})
+        generated_sources = sorted(
+            {
+                candidate["source_tool"]
+                for candidate in candidates
+                if str(matcher_state.get("status") or "") == "complete"
+                or not str(candidate["source_tool"]).startswith("matcher:")
+            }
+        )
         if generated_sources:
             placeholders = ",".join("?" for _ in generated_sources)
             existing = connection.execute(
@@ -756,7 +1084,32 @@ def sync_task_fingerprints(task_id: str) -> list[dict[str, Any]]:
                         "DELETE FROM fingerprint_observations WHERE id = ?",
                         (row["id"],),
                     )
-    return list_fingerprint_observations(task_id=task_id)
+        if str(matcher_state.get("status") or "") == "complete":
+            existing_matchers = connection.execute(
+                """
+                SELECT id, product, version, source_tool
+                FROM fingerprint_observations
+                WHERE task_id = ? AND status = 'candidate'
+                  AND source_tool LIKE 'matcher:%'
+                """,
+                (task_id,),
+            ).fetchall()
+            for row in existing_matchers:
+                key = (row["product"], row["version"], row["source_tool"])
+                if key not in current_keys:
+                    connection.execute(
+                        "DELETE FROM fingerprint_observations WHERE id = ?",
+                        (row["id"],),
+                    )
+    return {
+        "observations": list_fingerprint_observations(task_id=task_id),
+        "status": str(matcher_state.get("status") or "complete"),
+        "matcher": matcher_state,
+    }
+
+
+def sync_task_fingerprints(task_id: str) -> list[dict[str, Any]]:
+    return list(sync_task_fingerprints_state(task_id).get("observations") or [])
 
 
 def list_fingerprint_observations(
@@ -913,6 +1266,15 @@ def _normalize_product(value: str) -> str:
     return re.sub(r"[_\s-]+", " ", value.strip().lower()).strip()
 
 
+def _product_lookup_keys(product: str) -> list[str]:
+    raw = str(product or "").strip().lower()
+    keys = []
+    for value in (raw, _normalize_product(raw), re.sub(r"[\s_-]+", " ", raw), re.sub(r"\s+", "-", _normalize_product(raw))):
+        if value and value not in keys:
+            keys.append(value)
+    return keys
+
+
 def match_product_version(
     observation_product: str,
     observation_version: str,
@@ -920,6 +1282,25 @@ def match_product_version(
 ) -> dict[str, Any] | None:
     def normalize(value: str) -> str:
         return _normalize_product(value)
+
+    def name_matches(name: str) -> bool:
+        norm_name = normalize(name)
+        if not norm_name or not target:
+            return False
+        if norm_name == target:
+            return True
+        shorter, longer = (
+            (target, norm_name)
+            if len(target) <= len(norm_name)
+            else (norm_name, target)
+        )
+        # 兼容 "Apache Log4j" 对 "Log4j2"：厂商前缀可省略，尾部主版本数字可省略（2/2.0 等）。
+        shorter_base = re.sub(r"\d+(?:\.\d+)*$", "", shorter)
+        longer_base = re.sub(r"\d+(?:\.\d+)*$", "", longer)
+        return (
+            (len(shorter) >= 4 and shorter in longer)
+            or (bool(shorter_base) and len(shorter_base) >= 4 and shorter_base in longer_base)
+        )
 
     target = normalize(observation_product)
     candidates: list[tuple[str, str]] = []
@@ -940,7 +1321,7 @@ def match_product_version(
                     if value
                 ),
             }
-            if target in {normalize(name) for name in names if name.strip()}:
+            if any(name_matches(name) for name in names if name.strip()):
                 candidates.append(
                     (
                         str(affected_product.get("display_name") or ""),
@@ -958,9 +1339,9 @@ def match_product_version(
     ):
         if isinstance(value, list):
             aliases.extend(str(alias) for alias in value if str(alias).strip())
-    if not candidates and target in {normalize(alias) for alias in aliases}:
+    if not candidates and any(name_matches(alias) for alias in aliases if alias.strip()):
         candidates.append((str(item.get("product") or ""), ""))
-    if not candidates and normalize(str(item.get("product") or "")) == target:
+    if not candidates and name_matches(str(item.get("product") or "")):
         candidates.append(
             (
                 str(item.get("product") or ""),
@@ -1006,21 +1387,24 @@ def match_knowledge_for_task(
         return []
     products = sorted(
         {
-            _normalize_product(str(observation.get("product") or ""))
+            str(observation.get("product") or "").strip()
             for observation in observations
             if str(observation.get("product") or "").strip()
         }
     )
+    lookup_keys = sorted(
+        {key for product in products for key in _product_lookup_keys(product)}
+    )
     fingerprint_rows: list[dict[str, Any]] = []
-    for start in range(0, len(products), 200):
-        chunk = products[start : start + 200]
+    for start in range(0, len(lookup_keys), 200):
+        chunk = lookup_keys[start : start + 200]
         placeholders = ",".join("?" for _ in chunk)
         fingerprint_rows.extend(
             fetch_all(
                 f"""
                 SELECT * FROM knowledge_items
                 WHERE status = 'active' AND kind = 'fingerprint'
-                  AND product IN ({placeholders})
+                  AND LOWER(product) IN ({placeholders})
                 ORDER BY confidence DESC, updated_at DESC
                 LIMIT 5000
                 """,
@@ -1043,32 +1427,57 @@ def match_knowledge_for_task(
         seen_knowledge_ids.add(row["id"])
         knowledge_rows.append(row)
     matches: list[dict[str, Any]] = []
+    decoded_cache: dict[str, dict[str, Any]] = {}
     for observation in observations:
         for row in knowledge_rows:
+            row_id = str(row["id"])
+            if row_id not in decoded_cache:
+                try:
+                    payload = json.loads(row.get("payload_json") or "{}")
+                except (TypeError, ValueError):
+                    payload = {}
+                decoded_cache[row_id] = payload if isinstance(payload, dict) else {}
+            payload = decoded_cache[row_id]
             version_match = match_product_version(
                 observation["product"],
                 observation["version"],
-                row,
+                {
+                    "product": row.get("product"),
+                    "version_range": row.get("version_range"),
+                    "payload": payload,
+                },
             )
             if not version_match:
-                continue
-            item = get_knowledge_item(row["id"])
-            if not item:
                 continue
             matches.append(
                 {
                     "observation": observation,
-                    "knowledge_item": item,
+                    "row": row,
+                    "payload": payload,
                     "version_match": version_match["version_match"],
                     "match_basis": version_match["match_basis"],
                     "confidence": round(
                         observation["confidence"]
-                        * item["confidence"]
+                        * float(row.get("confidence") or 0.5)
                         * version_match["factor"],
                         4,
                     ),
-                    "related": _related_knowledge(item["id"]),
                 }
             )
     matches.sort(key=lambda item: item["confidence"], reverse=True)
-    return matches[:100]
+    result: list[dict[str, Any]] = []
+    for match in matches[:100]:
+        item = get_knowledge_item(match["row"]["id"])
+        if not item:
+            continue
+        result.append(
+            {
+                "observation": match["observation"],
+                "knowledge_item": item,
+                "version_match": match["version_match"],
+                "match_basis": match["match_basis"],
+                "confidence": match["confidence"],
+                "related": _related_knowledge(item["id"]),
+            }
+        )
+    return result

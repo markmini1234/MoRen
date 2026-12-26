@@ -12,6 +12,7 @@
 - **证据优先**：`CONFIRMED` 必须包含响应状态、URL、响应头签名和验证说明；证据值会脱敏，配置类候选保持 `NEEDS_REVIEW`，全局成果按指纹去重并保留每次任务明细。
 - **流量证据与绑定**：原生侦察和同源 HTTP 探针会记录实际方法、URL、状态、耗时、响应哈希、受限响应正文快照和脱敏预览；Finding 可自动或手动绑定 `baseline / proof / verification / supporting` 流量证据，并在详情抽屉查看。
 - **统一工具执行层**：支持 Native Web Probe、Native Source Rules、Semgrep、Nuclei、Nmap、CodeQL 与 ZAP 适配器。外部工具统一归一化并记录工具执行、退出码、耗时、二进制来源与覆盖限制；可由项目安装器固定版本托管到本机目录，也可通过环境变量覆盖。
+- **受控研究沙箱**：主 Codex 继续禁用 Shell，通过 `sandbox_exec` MCP 工具在一次性 Docker 容器中执行本地分析与 PoC 原型命令。容器默认无网络、非 root、只读根文件系统、丢弃全部能力；只挂载当前任务可写工作目录，源码任务额外只读挂载源码快照。每次命令保存有上限的 stdout、stderr、退出码、耗时、镜像与隔离参数。
 - **白盒源码审计**：登记本地目录或 ZIP 后会生成隔离快照，跳过符号链接、依赖目录与大文件；任务执行静态规则、可选的 Semgrep 和 AI 上下文复核，不执行仓库代码。
 - **Shannon 源码内化**：Native Source Analysis、Native Source Rules、Semgrep、CodeQL 的候选会统一进入 Shannon 风格对账，按 CWE 映射为 INJECTION/XSS/AUTH/AUTHZ/SSRF/MISC 与 P1-P3，合并同位置重复发现；模型调查只输出攻击路径、置信度和复核步骤，不越过证据门禁。
 - **认证身份与 L2 访问对比**：在“单位与授权”中保存本地认证身份，只允许 Authorization、Cookie 与 X-* 认证头；操作员可显式选择高/低权限身份和单个受保护路径执行两次同源 GET，生成待复核的越权候选。
@@ -167,7 +168,7 @@ SQLite + source snapshots + tool executions + Markdown report
 ## 安全边界
 
 - 安全 GET/HEAD/OPTIONS 读取自动执行；POST/PUT/PATCH/DELETE、语义型 GET 修改动作及 SQL 注入、XSS 等可能污染目标数据的风险载荷必须通过精确到请求参数哈希的人工审批。批准后按原请求执行，拒绝后跳过；L4 主机级破坏不开放。
-- 不自动执行登录爆破、拒绝服务、批量破坏性写入或本机 Shell 命令；模型只能生成受控 HTTP 请求，不能直接操作本机文件系统。
+- 不自动执行登录爆破、拒绝服务或批量破坏性写入；主 Codex 不开放宿主机 Shell。需要本地命令能力时只能调用受控研究沙箱，命令在无网络、只读根文件系统的任务级容器中执行，不能读取其他任务、数据库、密钥或宿主文件。
 - 不自动跟随重定向；重定向响应只作为证据保存。
 - Semgrep 只加载平台内置规则；Nuclei 使用内置规则与固定版本官方模板中的受限 HTTP 子目录，排除 `dos / fuzz / bruteforce / intrusive / oast` 等标签，禁用重定向、Interactsh 和模板更新，并限制并发与速率。
 - 源码快照只接受普通文件；拒绝符号链接、Zip Slip、目录回溯和超大文件，默认不包含依赖目录与版本控制目录。

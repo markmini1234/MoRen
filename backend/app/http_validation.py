@@ -173,6 +173,7 @@ def _payload_domain_upgrade(
     probe: PlannedProbe,
     kind: str,
     test: Any,
+    control: Any,
     materialized: MaterializedProbeCase,
 ) -> dict[str, Any] | None:
     domain = _classify_payload_domain(probe)
@@ -217,12 +218,55 @@ def _payload_domain_upgrade(
     if domain is None:
         return None
     domain_title, domain_cwe, domain_severity = domain
+    control_text = ""
+    if kind in {"length_delta", "body_hash_delta", "status_delta"} and control is not None:
+        control_text = control.text or ""
+    if domain_cwe == "CWE-89" and kind in {"length_delta", "body_hash_delta"}:
+        def _bool_values(req: Any) -> list[str]:
+            values = [str(v) for v in req.query.values()]
+            if isinstance(req.body, dict):
+                values.extend(str(v) for v in req.body.values())
+            return values
+
+        test_vals = _bool_values(materialized.test)
+        ctrl_vals = _bool_values(materialized.control)
+        true_pair = any(
+            re.search(r"(?i)(?:and\s+1\s*=\s*1|'1'\s*=\s*'1'|or\s+1\s*=\s*1)", tv)
+            for tv in test_vals
+        )
+        false_pair = any(
+            re.search(r"(?i)(?:and\s+1\s*=\s*2|'1'\s*=\s*'2'|or\s+1\s*=\s*2)", cv)
+            for cv in ctrl_vals
+        )
+        test_error = _error_signature(test.text or "")
+        control_error = _error_signature(control.text or "")
+        # 真条件返回正常内容、假条件返回不同内容且无 SQL 错误页污染，属于布尔盲注差分证据
+        if true_pair and false_pair and not test_error and not control_error:
+            return {
+                "title": f"{domain_title}：真假布尔条件产生稳定差分",
+                "severity": "HIGH",
+                "cwe": "CWE-89",
+                "category": "injection",
+                "impact": "真条件与假条件返回显著不同的业务内容，输入影响 SQL 查询逻辑；仍需独立重放复核。",
+                "remediation": "使用参数化查询绑定所有外部输入，禁止字符串拼接 SQL。",
+                "evidence": {
+                    "payload_domain": domain_title,
+                    "differential_kind": kind,
+                    "boolean_pair": True,
+                },
+            }
     if kind == "response_marker":
         reflected = _reflected_raw_payload(materialized.test, test, materialized.marker)
         if not reflected:
             return None
+        # 原样反射只能直接证明反射点存在。XSS 可凭 HTML/JS 可执行上下文确认；
+        # 命令注入、SQLi、SSRF 等仅凭回显命令字符串不能确认服务端执行。
+        is_xss = domain_cwe == "CWE-79"
+        html_response = "html" in str(test.content_type or "").lower()
+        if not is_xss or not html_response:
+            return None
         return {
-            "title": f"{domain_title}：原始载荷未编码回显",
+            "title": "跨站脚本（XSS）：原始 HTML/脚本载荷未编码回显",
             "severity": domain_severity,
             "cwe": domain_cwe,
             "category": "response-reflection",
@@ -236,39 +280,37 @@ def _payload_domain_upgrade(
                 "payload_domain": domain_title,
             },
         }
+    # 普通长度/状态码/哈希差分只说明“输入改变了处理路径”，不能单独证明
+    # 注入、SSRF、命令执行或批量赋值成立。只有下面有特殊效果断言时才确认。
     if kind in {"length_delta", "body_hash_delta", "status_delta"}:
-        is_privilege_escalation = domain_cwe in {"CWE-915", "CWE-639"}
-        return {
-            "title": (
-                f"{domain_title}：受控载荷被服务端接受"
-                if is_privilege_escalation
-                else f"{domain_title}：受控载荷引发可复现响应差分"
-            ),
-            "severity": domain_severity,
-            "cwe": domain_cwe,
-            "category": (
-                "access-control"
-                if is_privilege_escalation
-                else "injection"
-            ),
-            "impact": (
-                f"携带 {domain_title} 特征的受控载荷被服务端接受并产生"
-                "可复现差分，说明受保护属性可由客户端直接控制。"
-                if is_privilege_escalation
-                else (
-                    f"携带 {domain_title} 特征的受控载荷使服务端响应与等价对照产生"
-                    "稳定差分，说明输入进入服务端执行/解析路径。"
-                )
-            ),
-            "remediation": (
-                "使用参数化查询、模板沙箱或命令白名单，禁止拼接用户输入，"
-                "并补充同类回归用例。"
-            ),
-            "evidence": {
-                "payload_domain": domain_title,
-                "differential_kind": kind,
-            },
-        }
+        if domain_cwe == "CWE-1336" and kind == "body_hash_delta":
+            test_text = test.text or ""
+            sent_payloads = [
+                str(v) for v in materialized.test.query.values()
+            ] + (
+                [str(v) for v in materialized.test.body.values()]
+                if isinstance(materialized.test.body, dict)
+                else []
+            )
+            sent_expr = any("7*7" in value for value in sent_payloads)
+            if (
+                sent_expr
+                and re.search(r"(?<!\d)49(?!\d)", test_text)
+                and not re.search(r"(?<!\d)49(?!\d)", control_text)
+            ):
+                return {
+                    "title": "服务端模板注入（SSTI）：表达式 7*7 被服务端求值为 49",
+                    "severity": "HIGH",
+                    "cwe": "CWE-1336",
+                    "category": "injection",
+                    "impact": "输入模板表达式被服务端求值，说明存在服务端模板渲染注入，可进一步尝试沙箱逃逸。",
+                    "remediation": "禁止用户输入进入模板源码编译，使用纯数据绑定与沙箱隔离。",
+                    "evidence": {
+                        "payload_domain": domain_title,
+                        "differential_kind": kind,
+                        "evaluated_expression": "7*7",
+                    },
+                }
     return None
 VOLATILE_KEY = re.compile(
     r"(?i)(?:^|[_-])(?:csrf|token|nonce|timestamp|request[_-]?id|trace[_-]?id|date)$"
@@ -819,24 +861,60 @@ def evaluate_probe_case(
         if mass_assignment:
             verdict = "matched"
             reason = (
-                f"对照与测试均返回成功（HTTP {control.status}），"
-                "说明服务端接受了客户端提交的提权字段。"
+                f"对照与测试均返回 2xx（HTTP {control.status}），"
+                "仅作为状态回读验证的候选信号，未确认特权字段生效。"
             )
-            title = "服务端接受客户端提交的提权字段"
-            severity = "HIGH"
+            title = "疑似批量赋值（待状态回读确认）"
+            severity = "MEDIUM"
             category = "access-control"
             cwe = "CWE-915"
-            impact = (
-                "受保护属性可由客户端直接写入，可能直接导致权限提升；"
-                "还需通过状态接口确认字段确实生效。"
-            )
-            remediation = (
-                "使用字段白名单绑定请求体，禁止客户端写入角色与权限字段。"
-            )
+            impact = "需通过状态接口或回读确认特权字段确实写入后才能确认权限提升。"
+            remediation = "使用字段白名单绑定请求体，禁止客户端写入角色与权限字段。"
             validation_evidence = {
                 "control_status": control.status,
                 "test_status": test.status,
-                "accepted_privilege_field": True,
+                "pending_effect_validation": True,
+            }
+            candidate = FindingCandidate(
+                title=title,
+                severity=severity,
+                status="NEEDS_REVIEW",
+                category=category,
+                cwe=cwe,
+                endpoint=test.path,
+                evidence={
+                    "evidence_kind": "web",
+                    "method": test.method,
+                    "url": test.url,
+                    "status": test.status,
+                    "headers": test.headers,
+                    "verification": reason,
+                    "proposed_status": "NEEDS_REVIEW",
+                    "request": test.display_key,
+                    "request_key": materialized.test.canonical_key,
+                    "http_validation": {
+                        "comparator_version": COMPARATOR_VERSION,
+                        "kind": kind,
+                        "verdict": verdict,
+                        "reason": reason,
+                        "control": control_ref,
+                        "test": test_ref,
+                        "replay": _replay_contract(probe),
+                        **validation_evidence,
+                    },
+                },
+                impact=impact,
+                remediation=remediation,
+                fingerprint=canonical_finding_fingerprint(target, title, test.path),
+            )
+            return [candidate], {
+                "comparator_version": COMPARATOR_VERSION,
+                "kind": kind,
+                "verdict": verdict,
+                "reason": reason,
+                "fingerprint": candidate.fingerprint,
+                "control": control_ref,
+                "test": test_ref,
             }
         elif test.status == control.status:
             return [], _not_matched(
@@ -972,6 +1050,7 @@ def evaluate_probe_case(
         probe=probe,
         kind=kind,
         test=test,
+        control=control,
         materialized=materialized,
     )
     proposed_status = "NEEDS_REVIEW"
@@ -1273,7 +1352,10 @@ def verify_http_validation_evidence(
             )
         error = "" if matched else "原始流量未复现一致的成功响应。"
     elif kind == "status_delta":
-        matched = test_status != control_status
+        if validation.get("effect_verified") or validation.get("accepted_privilege_field"):
+            matched = 200 <= control_status < 300 and 200 <= test_status < 300
+        else:
+            matched = test_status != control_status
         error = (
             ""
             if matched

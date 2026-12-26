@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 
-LATEST_SCHEMA_VERSION = 36
+LATEST_SCHEMA_VERSION = 39
 
 
 @dataclass(frozen=True)
@@ -877,6 +877,108 @@ CODEX_TIMEOUT_MIGRATION = Migration(
 )
 
 
+FINGERPRINT_MATCHER_SEARCH_MIGRATION = Migration(
+    version=37,
+    name="fingerprint_matcher_search_index",
+    statements=(
+        """
+        CREATE VIRTUAL TABLE IF NOT EXISTS fingerprint_matcher_fts USING fts5(
+          tokens,
+          tokenize='unicode61'
+        )
+        """,
+    ),
+)
+
+
+KNOWLEDGE_DETAIL_FTS_MIGRATION = Migration(
+    version=38,
+    name="knowledge_detail_fts",
+    statements=(
+        """
+        CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_detail_fts USING fts5(
+          title, summary, payload_json,
+          content='knowledge_items',
+          content_rowid='rowid',
+          tokenize='trigram'
+        )
+        """,
+        """
+        CREATE TRIGGER IF NOT EXISTS knowledge_detail_fts_ai
+        AFTER INSERT ON knowledge_items
+        WHEN new.kind != 'fingerprint'
+        BEGIN
+          INSERT INTO knowledge_detail_fts(rowid, title, summary, payload_json)
+          VALUES (new.rowid, new.title, new.summary, new.payload_json);
+        END
+        """,
+        """
+        CREATE TRIGGER IF NOT EXISTS knowledge_detail_fts_ad
+        AFTER DELETE ON knowledge_items
+        WHEN old.kind != 'fingerprint'
+        BEGIN
+          INSERT INTO knowledge_detail_fts(
+            knowledge_detail_fts, rowid, title, summary, payload_json
+          )
+          VALUES ('delete', old.rowid, old.title, old.summary, old.payload_json);
+        END
+        """,
+        """
+        CREATE TRIGGER IF NOT EXISTS knowledge_detail_fts_au_delete
+        AFTER UPDATE OF title, summary, payload_json, kind ON knowledge_items
+        WHEN old.kind != 'fingerprint'
+        BEGIN
+          INSERT INTO knowledge_detail_fts(
+            knowledge_detail_fts, rowid, title, summary, payload_json
+          )
+          VALUES ('delete', old.rowid, old.title, old.summary, old.payload_json);
+        END
+        """,
+        """
+        CREATE TRIGGER IF NOT EXISTS knowledge_detail_fts_au_insert
+        AFTER UPDATE OF title, summary, payload_json, kind ON knowledge_items
+        WHEN new.kind != 'fingerprint'
+        BEGIN
+          INSERT INTO knowledge_detail_fts(rowid, title, summary, payload_json)
+          VALUES (new.rowid, new.title, new.summary, new.payload_json);
+        END
+        """,
+        """
+        INSERT INTO knowledge_detail_fts(rowid, title, summary, payload_json)
+        SELECT rowid, title, summary, payload_json
+        FROM knowledge_items
+        WHERE kind != 'fingerprint'
+        """,
+    ),
+)
+
+
+PRODUCT_MATCH_AND_PLACEHOLDER_MIGRATION = Migration(
+    version=39,
+    name="product_lookup_and_placeholder_fingerprints",
+    statements=(
+        """
+        CREATE INDEX IF NOT EXISTS idx_knowledge_items_kind_status_lower_product
+        ON knowledge_items(kind, status, LOWER(product))
+        """,
+        # fingerprinthub 等源把 tcp 正则的捕获组占位 $1 直接当成了产品名/title。
+        # 规则本身仍可参与 matcher 匹配，但不能让匹配观测的产品名变成字面量 "$1"。
+        """
+        UPDATE knowledge_items
+        SET product = '',
+            title = CASE WHEN title LIKE '$%' THEN '指纹规则 ' || external_id ELSE title END,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now')
+        WHERE kind = 'fingerprint' AND product LIKE '$%'
+        """,
+        """
+        UPDATE fingerprint_matchers
+        SET product = ''
+        WHERE product LIKE '$%'
+        """,
+    ),
+)
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     INDEX_MIGRATION,
     DUAL_GRAPH_MIGRATION,
@@ -913,6 +1015,9 @@ MIGRATIONS: tuple[Migration, ...] = (
     REQUEST_BODY_MIGRATION,
     FINDING_ATTACHMENT_MIGRATION,
     CODEX_TIMEOUT_MIGRATION,
+    FINGERPRINT_MATCHER_SEARCH_MIGRATION,
+    KNOWLEDGE_DETAIL_FTS_MIGRATION,
+    PRODUCT_MATCH_AND_PLACEHOLDER_MIGRATION,
 )
 
 

@@ -67,3 +67,136 @@ def test_report_finding_matches_absolute_url_and_strips_method(monkeypatch) -> N
     assert result["has_evidence"] is True
     assert result["matched_exchange"] == "traffic_1"
     assert captured["endpoint"] == "https://example.test/admin/login"
+
+
+def test_codex_mcp_knowledge_query_uses_stage_router(monkeypatch) -> None:
+    monkeypatch.setattr(
+        mcp,
+        "_task",
+        lambda: {
+            "id": "task_1",
+            "target": "https://example.test",
+            "scope_snapshot": ["https://example.test"],
+            "project_id": "proj",
+            "organization_id": "org",
+        },
+    )
+    captured: dict[str, object] = {}
+
+    def fake_resolve(**kwargs):
+        captured.update(kwargs)
+        return {"status": "complete", "items": []}
+
+    monkeypatch.setattr(mcp, "resolve_stage_knowledge", fake_resolve)
+
+    result = mcp._exec_tool(
+        "knowledge_query",
+        {"cwe": "CWE-89", "text": "SQL 注入", "domains": ["payload", "rule"]},
+    )
+
+    assert result == {"status": "complete", "items": []}
+    assert captured["role_id"] == "vulnerability_research"
+    assert captured["stage_id"] == "research"
+    query = captured["queries"][0]
+    assert query.cwe == "CWE-89"
+    assert query.domains == ("payload", "rule")
+
+
+def test_sandbox_exec_requires_approval_when_auto_approve_disabled(
+    monkeypatch,
+) -> None:
+    task = {
+        "id": "task_sandbox",
+        "target": "https://example.test",
+        "scope_snapshot": ["https://example.test"],
+        "project_id": "proj",
+        "organization_id": "org",
+        "task_config": {},
+    }
+    monkeypatch.setattr(mcp, "_task", lambda: task)
+    monkeypatch.setattr(
+        mcp,
+        "get_settings",
+        lambda include_secret=False: {"auto_approve_session": 0},
+    )
+    monkeypatch.setattr(mcp, "find_rejected_scoped_tool_approval", lambda *args: None)
+    monkeypatch.setattr(mcp, "task_has_scoped_tool_approval", lambda *args: False)
+    monkeypatch.setattr(mcp, "find_approval_grant", lambda *args: None)
+    monkeypatch.setattr(mcp, "find_pending_scoped_tool_approval", lambda *args: None)
+    monkeypatch.setattr(
+        mcp,
+        "create_approval",
+        lambda **kwargs: {"id": "approval_1", **kwargs},
+    )
+    monkeypatch.setattr(mcp, "record_tool_guard_decision", lambda **kwargs: kwargs)
+    called = []
+    monkeypatch.setattr(
+        mcp,
+        "run_sandbox_command",
+        lambda **kwargs: called.append(kwargs),
+    )
+
+    result = mcp._exec_tool("sandbox_exec", {"command": "echo hello"})
+
+    assert result["blocked"] is True
+    assert result["approval_required"] is True
+    assert result["approval_id"] == "approval_1"
+    assert called == []
+
+
+def test_sandbox_exec_records_tool_execution(monkeypatch) -> None:
+    task = {
+        "id": "task_sandbox",
+        "target": "https://example.test",
+        "scope_snapshot": ["https://example.test"],
+        "project_id": "proj",
+        "organization_id": "org",
+        "task_config": {},
+    }
+    monkeypatch.setattr(mcp, "_task", lambda: task)
+    monkeypatch.setattr(
+        mcp,
+        "get_settings",
+        lambda include_secret=False: {"auto_approve_session": 1},
+    )
+    monkeypatch.setattr(mcp, "find_rejected_scoped_tool_approval", lambda *args: None)
+    monkeypatch.setattr(mcp, "task_has_scoped_tool_approval", lambda *args: False)
+    monkeypatch.setattr(mcp, "find_approval_grant", lambda *args: None)
+    monkeypatch.setattr(mcp, "record_tool_guard_decision", lambda **kwargs: kwargs)
+    monkeypatch.setattr(mcp, "_source_snapshot_for_task", lambda task: None)
+    monkeypatch.setattr(
+        mcp,
+        "run_sandbox_command",
+        lambda **kwargs: {
+            "run_id": "sbx-1",
+            "status": "completed",
+            "exit_code": 0,
+            "duration_ms": 12,
+            "output_path": "/tmp/sbx-1.json",
+            "image": "python:3.12-slim",
+            "source_snapshot": "",
+            "stdout_truncated": False,
+            "stderr_truncated": False,
+            "stdout_total_bytes": 7,
+            "stderr_total_bytes": 0,
+            "stdout": "hello\\n",
+            "stderr": "",
+            "error": "",
+        },
+    )
+    recorded = {}
+
+    def fake_record_tool_execution(**kwargs):
+        recorded.update(kwargs)
+        return {"id": "tool_1", **kwargs}
+
+    monkeypatch.setattr(mcp, "record_tool_execution", fake_record_tool_execution)
+    monkeypatch.setattr(mcp, "add_event", lambda *args, **kwargs: None)
+
+    result = mcp._exec_tool("sandbox_exec", {"command": "echo hello"})
+
+    assert result["tool_execution_id"] == "tool_1"
+    assert result["stdout"] == "hello\\n"
+    assert recorded["tool_id"] == "sandbox-exec"
+    assert recorded["action_level"] == 3
+    assert recorded["status"] == "COMPLETED"

@@ -112,3 +112,38 @@ def test_body_probe_fills_sibling_fields_so_the_control_is_valid() -> None:
     )
     assert "username" in probe.validation.control.query
     assert probe.query["username"] != probe.validation.control.query["username"]
+
+
+def test_injection_generates_post_body_probes_and_aliases() -> None:
+    operations = [
+        {
+            "method": "POST",
+            "path": "/api/search",
+            "parameters": [{"name": "q", "location": "query"}],
+            "body_fields": ["keyword"],
+        }
+    ]
+    probes = build_domain_probes(
+        operations,
+        domains={"injection", "file", "mass_assignment"},
+        max_probes=60,
+    )
+    assert any(probe.method == "POST" and probe.body for probe in probes)
+    assert any(
+        probe.validation and probe.validation.kind == "error_signature"
+        for probe in probes
+    )
+
+
+def test_domain_probe_quota_scales_with_max_probes() -> None:
+    operations = [
+        {
+            "method": "GET",
+            "path": f"/api/items{i}",
+            "parameters": [{"name": "id", "location": "query"}],
+        }
+        for i in range(30)
+    ]
+    small = build_domain_probes(operations, domains={"injection"}, max_probes=10)
+    large = build_domain_probes(operations, domains={"injection"}, max_probes=60)
+    assert len(large) > len(small)

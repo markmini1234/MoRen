@@ -29,7 +29,13 @@ def test_builtin_capabilities_seed_with_provenance_and_content(tmp_path, monkeyp
     assert len(catalog["sources"]) == 20
     assert len(skills) == 218
     assert len(prompts) >= 16
-    assert catalog["counts"]["skill"]["enabled"] == len(skills)
+    executable_skills = [
+        item
+        for item in skills
+        if (item.get("content") or {}).get("execution_support") == "executable"
+    ]
+    assert catalog["counts"]["skill"]["enabled"] == len(executable_skills)
+    assert len(executable_skills) < len(skills)
     assert catalog["counts"]["prompt"]["enabled"] == len(prompts)
 
     source_trace = next(
@@ -45,7 +51,10 @@ def test_builtin_capabilities_seed_with_provenance_and_content(tmp_path, monkeyp
     ]
     assert len(hack_skills) == 103
     assert all(item["license"] == "MIT" for item in hack_skills)
-    assert all(item["enabled"] for item in hack_skills)
+    assert all(
+        item["enabled"] == (item["content"]["execution_support"] == "executable")
+        for item in hack_skills
+    )
     assert all(item["content"]["steps"] for item in hack_skills)
     assert all(
         item["content"]["markdown_path"].startswith(
@@ -64,7 +73,10 @@ def test_builtin_capabilities_seed_with_provenance_and_content(tmp_path, monkeyp
     ]
     assert len(recon_skills) == 89
     assert all(item["license"] == "MIT" for item in recon_skills)
-    assert all(item["enabled"] for item in recon_skills)
+    assert all(
+        item["enabled"] == (item["content"]["execution_support"] == "executable")
+        for item in recon_skills
+    )
     assert all(item["content"]["steps"] for item in recon_skills)
     assert all(
         item["content"]["markdown_path"].startswith(

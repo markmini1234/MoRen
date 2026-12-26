@@ -117,3 +117,24 @@ async def test_path_discovery_defers_state_changing_gets(monkeypatch) -> None:
     assert "/createdb" not in probed
     assert "/api/health" in probed
     assert result["deferred_state_changing_gets"] == ["/createdb"]
+
+
+async def test_path_discovery_ignores_invalid_seed_paths(monkeypatch) -> None:
+    seen: list[str] = []
+
+    async def fake_run_probes(target, scopes, paths):
+        seen.extend(paths)
+        return [_page(path, 404, "not found page") for path in paths]
+
+    monkeypatch.setattr(path_recon_module, "run_probes", fake_run_probes)
+
+    result = await path_recon_module.discover_paths(
+        target="https://example.com",
+        scopes=["https://example.com"],
+        max_requests=4,
+        seed_paths=["//", "/admin"],
+    )
+
+    assert "//" not in seen
+    assert "/admin" in seen
+    assert result["requests_made"] == 4

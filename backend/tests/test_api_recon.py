@@ -2,6 +2,7 @@ from dataclasses import replace
 
 import httpx
 
+from app import api_recon
 from app import config as config_module
 from app import db as db_module
 from app import store as store_module
@@ -772,3 +773,15 @@ async def test_web_task_persists_js_analysis_findings(tmp_path, monkeypatch) -> 
     assert js_finding["source"] == "Native Agent"
     assert js_finding["status"] in {"NEEDS_REVIEW", "CONFIRMED"}
     assert js_finding["endpoint"] == "/assets/app.js"
+
+
+def test_javascript_inventory_drops_duplicate_slash_paths() -> None:
+    operations, endpoints, routes = api_recon._extract_javascript_inventory(
+        'const sep = "//"; const url = "/api/orders";',
+        "http://localhost:3000/chunk.js",
+    )
+
+    assert "//" not in endpoints
+    assert "//" not in routes
+    assert all(op["path"] != "//" for op in operations.values())
+    assert "/api/orders" in endpoints

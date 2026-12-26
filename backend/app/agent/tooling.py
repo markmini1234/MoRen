@@ -286,6 +286,11 @@ class ToolDescriptor:
                 binary_path=resolution.path,
                 binary_source=resolution.source,
             )
+        if self.id == "playwright-browser":
+            from .browser_probe import browser_probe_status
+
+            info = browser_probe_status()
+            return ToolRuntimeStatus(status=info["status"], detail=info["detail"])
         if self.executable is None:
             return ToolRuntimeStatus(status="available", detail="随平台启动，无需额外依赖")
 
@@ -446,6 +451,14 @@ TOOL_DESCRIPTORS = {
         action_level=2,
         description="面向 LLM/AI 应用的对抗测试与 OWASP LLM 映射；需要 L2 授权",
         executable="garak",
+    ),
+    "playwright-browser": ToolDescriptor(
+        id="playwright-browser",
+        name="Playwright Browser Recon",
+        mode="web",
+        action_level=1,
+        description="受控无头浏览器只读侦察：渲染现代 SPA、采集运行时 XHR/Fetch 端点与 DOM 反射线索",
+        executable=None,
     ),
 }
 

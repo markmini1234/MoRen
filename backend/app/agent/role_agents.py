@@ -11,6 +11,10 @@ from typing import Any
 
 from ..agent_capabilities import build_agent_capability_context
 from ..knowledge_coverage import coverage_line
+from ..knowledge_router import (
+    render_knowledge_packet,
+    resolve_knowledge_for_text,
+)
 from .attack_skills import route_and_prompt
 from .team import AGENT_ROLES_BY_ID
 
@@ -18,7 +22,16 @@ RESEARCH_ACTIONS = set(AGENT_ROLES_BY_ID["vulnerability_research"].actions)
 VALIDATION_ACTIONS = set(AGENT_ROLES_BY_ID["exploit_validation"].actions)
 
 
-def _render_capabilities(role_id: str, stage_id: str, context_text: str) -> str:
+def _render_capabilities(
+    role_id: str,
+    stage_id: str,
+    context_text: str,
+    *,
+    product: str = "",
+    version: str = "",
+    cwe: str = "",
+    knowledge_packet: dict[str, Any] | None = None,
+) -> str:
     try:
         payload = build_agent_capability_context(
             role_id=role_id,
@@ -43,12 +56,41 @@ def _render_capabilities(role_id: str, stage_id: str, context_text: str) -> str:
         rendered = " / ".join(bit for bit in bits if bit)
         if rendered:
             parts.append(rendered)
+    if knowledge_packet is None:
+        knowledge_packet = resolve_knowledge_for_text(
+            role_id=role_id,
+            stage_id=stage_id,
+            text=context_text,
+            product=product,
+            version=version,
+            cwe=cwe,
+        )
+    rendered_knowledge = render_knowledge_packet(knowledge_packet)
+    if rendered_knowledge:
+        parts.append(rendered_knowledge)
     return "\n".join(parts)
 
 
-def role_system_prompt(role_id: str, stage_id: str, context_text: str) -> str:
+def role_system_prompt(
+    role_id: str,
+    stage_id: str,
+    context_text: str,
+    *,
+    product: str = "",
+    version: str = "",
+    cwe: str = "",
+    knowledge_packet: dict[str, Any] | None = None,
+) -> str:
     role = AGENT_ROLES_BY_ID[role_id]
-    capabilities = _render_capabilities(role_id, stage_id, context_text)
+    capabilities = _render_capabilities(
+        role_id,
+        stage_id,
+        context_text,
+        product=product,
+        version=version,
+        cwe=cwe,
+        knowledge_packet=knowledge_packet,
+    )
     lines = [
         f"你是 {role.name}（{role.title}）。",
         f"使命：{role.mission}",
@@ -58,7 +100,7 @@ def role_system_prompt(role_id: str, stage_id: str, context_text: str) -> str:
         "只输出严格 JSON，不要任何多余文字或解释。",
     ]
     if capabilities:
-        lines.append("【可参考的能力/技能片段】\n" + capabilities[:4000])
+        lines.append("【可参考的能力/技能片段】\n" + capabilities[:7600])
     return "\n".join(lines)
 
 
@@ -70,11 +112,17 @@ async def run_research_role(
     hypotheses: list[str],
     gaps: list[str],
     max_items: int = 8,
+    knowledge_packet: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Research 角色：结合观测/知识/缺口产出最小验证计划（结构化）。"""
 
     context_text = " ".join(observations + hypotheses)[:2000]
-    system = role_system_prompt("vulnerability_research", "research", context_text)
+    system = role_system_prompt(
+        "vulnerability_research",
+        "research",
+        " ".join(observations + hypotheses + gaps),
+        knowledge_packet=knowledge_packet,
+    )
     skill_route = route_and_prompt(
         " ".join(observations + hypotheses + gaps)
     )
@@ -134,7 +182,16 @@ async def run_validation_role(
 ) -> dict[str, Any]:
     """Validation 角色：对已收集证据做独立裁决建议（不直接确认，供 Verifier 参考）。"""
 
-    system = role_system_prompt("exploit_validation", "validate", "")
+    context_text = (
+        f"{finding.get('title') or ''} {finding.get('endpoint') or ''} "
+        f"{evidence_summary[:1200]}"
+    )
+    system = role_system_prompt(
+        "exploit_validation",
+        "validate",
+        context_text,
+        cwe=str(finding.get("cwe") or ""),
+    )
     skill_route = route_and_prompt(
         f"{finding.get('title') or ''} {finding.get('endpoint') or ''}"
     )

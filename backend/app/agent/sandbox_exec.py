@@ -1,0 +1,365 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from ..config import config
+
+
+DEFAULT_SANDBOX_IMAGE = "python:3.12-slim"
+DEFAULT_TIMEOUT_SECONDS = 30
+MAX_TIMEOUT_SECONDS = 180
+MAX_COMMAND_CHARS = 8000
+MAX_CAPTURE_BYTES = 256 * 1024
+MAX_RESPONSE_CHARS = 16000
+DOCKER_TIMEOUT_SECONDS = 10
+_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@:-]{0,255}$")
+
+
+def _bounded_reader(
+    stream,
+    chunks: bytearray,
+    state: dict[str, Any],
+    *,
+    key: str,
+    limit: int,
+) -> None:
+    while True:
+        chunk = stream.read(65536)
+        if not chunk:
+            break
+        state[f"{key}_total_bytes"] = int(state.get(f"{key}_total_bytes") or 0) + len(chunk)
+        remaining = limit - len(chunks)
+        if remaining > 0:
+            chunks.extend(chunk[:remaining])
+        if len(chunk) > max(0, remaining):
+            state[f"{key}_truncated"] = True
+
+
+def _docker_environment() -> dict[str, str]:
+    keys = (
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "DOCKER_HOST",
+        "DOCKER_CONTEXT",
+        "DOCKER_CONFIG",
+    )
+    return {key: os.environ[key] for key in keys if key in os.environ}
+
+
+def _image_exists(docker: str, image: str) -> bool:
+    completed = subprocess.run(
+        [docker, "image", "inspect", image],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=DOCKER_TIMEOUT_SECONDS,
+        env=_docker_environment(),
+        check=False,
+    )
+    return completed.returncode == 0
+
+
+def _terminate_process(process: subprocess.Popen[bytes]) -> None:
+    if process.poll() is not None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        process.wait(timeout=1)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait(timeout=5)
+
+
+def _remove_container(docker: str, container_name: str) -> None:
+    subprocess.run(
+        [docker, "rm", "-f", container_name],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=DOCKER_TIMEOUT_SECONDS,
+        env=_docker_environment(),
+        check=False,
+    )
+
+
+def build_sandbox_docker_command(
+    *,
+    docker: str,
+    container_name: str,
+    image: str,
+    workspace: Path,
+    command: str,
+    source_snapshot: Path | None = None,
+    uid: int | None = None,
+    gid: int | None = None,
+) -> list[str]:
+    sandbox_uid = os.getuid() if uid is None else uid
+    sandbox_gid = os.getgid() if gid is None else gid
+    args = [
+        docker,
+        "run",
+        "--rm",
+        "--init",
+        "--name",
+        container_name,
+        "--network",
+        "none",
+        "--pull",
+        "never",
+        "--read-only",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--ipc",
+        "none",
+        "--memory",
+        "512m",
+        "--cpus",
+        "1.0",
+        "--pids-limit",
+        "128",
+        "--ulimit",
+        "nofile=256:256",
+        "--user",
+        f"{sandbox_uid}:{sandbox_gid}",
+        "--tmpfs",
+        "/tmp:rw,nosuid,nodev,size=128m",
+        "--workdir",
+        "/workspace",
+        "--env",
+        "HOME=/tmp",
+        "--env",
+        "TMPDIR=/tmp",
+        "--env",
+        "PYTHONDONTWRITEBYTECODE=1",
+        "--volume",
+        f"{workspace.resolve()}:/workspace:rw",
+    ]
+    if source_snapshot is not None:
+        args.extend([
+            "--volume",
+            f"{source_snapshot.resolve()}:/source:ro",
+        ])
+    args.extend([image, "/bin/sh", "-lc", command])
+    return args
+
+
+def _write_run_record(path: Path, record: dict[str, Any]) -> None:
+    path.write_text(
+        json.dumps(record, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def _response_text(value: str, limit: int = MAX_RESPONSE_CHARS) -> tuple[str, bool]:
+    return value[:limit], len(value) > limit
+
+
+def run_sandbox_command(
+    *,
+    task_id: str,
+    command: str,
+    timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
+    source_snapshot: Path | None = None,
+    runtime_root: Path | None = None,
+    image: str | None = None,
+) -> dict[str, Any]:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,120}", task_id):
+        raise ValueError("任务 ID 不符合沙箱目录约束")
+    command = command.strip()
+    if not command:
+        raise ValueError("sandbox 命令不能为空")
+    if len(command) > MAX_COMMAND_CHARS:
+        raise ValueError(f"sandbox 命令超过 {MAX_COMMAND_CHARS} 字符上限")
+    if not 1 <= timeout_seconds <= MAX_TIMEOUT_SECONDS:
+        raise ValueError(f"sandbox 超时必须在 1-{MAX_TIMEOUT_SECONDS} 秒之间")
+
+    resolved_image = (
+        image
+        or os.environ.get("AIPENTEST_SANDBOX_IMAGE", "").strip()
+        or DEFAULT_SANDBOX_IMAGE
+    )
+    if not _IMAGE_RE.fullmatch(resolved_image):
+        raise ValueError("AIPENTEST_SANDBOX_IMAGE 格式无效")
+
+    task_root = (
+        Path(runtime_root).expanduser().resolve()
+        if runtime_root is not None
+        else (config.workspaces_dir / task_id).resolve()
+    )
+    sandbox_root = task_root / "sandbox"
+    workspace = sandbox_root / "workspace"
+    runs = sandbox_root / "runs"
+    workspace.mkdir(parents=True, exist_ok=True)
+    runs.mkdir(parents=True, exist_ok=True)
+
+    source_path = source_snapshot.expanduser().resolve() if source_snapshot else None
+    if source_path is not None and not source_path.is_dir():
+        raise ValueError("源码快照目录不存在，无法挂载到研究沙箱")
+
+    run_id = f"sbx-{uuid.uuid4().hex[:12]}"
+    container_name = f"aipentest-{run_id}"
+    record_path = runs / f"{run_id}.json"
+    started = time.monotonic()
+    record: dict[str, Any] = {
+        "run_id": run_id,
+        "task_id": task_id,
+        "command": command,
+        "image": resolved_image,
+        "timeout_seconds": timeout_seconds,
+        "network": "none",
+        "workspace": "/workspace",
+        "source_snapshot": "/source" if source_path else "",
+        "status": "blocked",
+        "exit_code": None,
+        "duration_ms": 0,
+        "stdout": "",
+        "stderr": "",
+        "stdout_truncated": False,
+        "stderr_truncated": False,
+        "stdout_total_bytes": 0,
+        "stderr_total_bytes": 0,
+        "stdout_sha256": "",
+        "stderr_sha256": "",
+        "output_path": str(record_path),
+        "error": "",
+    }
+
+    docker = shutil.which("docker")
+    if not docker:
+        record["duration_ms"] = int((time.monotonic() - started) * 1000)
+        record["error"] = "Docker 未安装或不在 PATH 中，研究沙箱不可用"
+        _write_run_record(record_path, record)
+        record["stdout"], response_truncated = _response_text("")
+        record["stderr"] = ""
+        record["response_truncated"] = response_truncated
+        return record
+
+    if not _image_exists(docker, resolved_image):
+        record["duration_ms"] = int((time.monotonic() - started) * 1000)
+        record["error"] = (
+            f"研究沙箱镜像不存在：{resolved_image}；请先手动准备镜像，平台不会自动拉取"
+        )
+        _write_run_record(record_path, record)
+        record["response_truncated"] = False
+        return record
+
+    docker_command = build_sandbox_docker_command(
+        docker=docker,
+        container_name=container_name,
+        image=resolved_image,
+        workspace=workspace,
+        command=command,
+        source_snapshot=source_path,
+    )
+    stdout_bytes = bytearray()
+    stderr_bytes = bytearray()
+    read_state: dict[str, Any] = {
+        "stdout_total_bytes": 0,
+        "stderr_total_bytes": 0,
+        "stdout_truncated": False,
+        "stderr_truncated": False,
+    }
+    process: subprocess.Popen[bytes] | None = None
+    timed_out = False
+    try:
+        process = subprocess.Popen(
+            docker_command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=_docker_environment(),
+            start_new_session=True,
+        )
+        assert process.stdout is not None
+        assert process.stderr is not None
+        readers = [
+            threading.Thread(
+                target=_bounded_reader,
+                args=(process.stdout, stdout_bytes, read_state),
+                kwargs={"key": "stdout", "limit": MAX_CAPTURE_BYTES},
+                daemon=True,
+            ),
+            threading.Thread(
+                target=_bounded_reader,
+                args=(process.stderr, stderr_bytes, read_state),
+                kwargs={"key": "stderr", "limit": MAX_CAPTURE_BYTES},
+                daemon=True,
+            ),
+        ]
+        for reader in readers:
+            reader.start()
+        try:
+            exit_code = process.wait(timeout=timeout_seconds)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _remove_container(docker, container_name)
+            _terminate_process(process)
+            exit_code = process.poll()
+        for reader in readers:
+            reader.join(timeout=2)
+        status = "timed_out" if timed_out else ("completed" if exit_code == 0 else "failed")
+        error = (
+            f"研究沙箱命令超过 {timeout_seconds} 秒上限，已终止容器"
+            if timed_out
+            else ""
+        )
+    except OSError as exc:
+        _remove_container(docker, container_name)
+        if process is not None:
+            _terminate_process(process)
+        exit_code = None
+        status = "blocked"
+        error = f"Docker 沙箱启动失败：{exc}"
+    finally:
+        if process is not None and process.poll() is None:
+            _remove_container(docker, container_name)
+            _terminate_process(process)
+
+    stdout_text = stdout_bytes.decode("utf-8", errors="replace")
+    stderr_text = stderr_bytes.decode("utf-8", errors="replace")
+    record.update({
+        "status": status,
+        "exit_code": exit_code,
+        "duration_ms": int((time.monotonic() - started) * 1000),
+        "stdout": stdout_text,
+        "stderr": stderr_text,
+        "stdout_truncated": bool(read_state["stdout_truncated"]),
+        "stderr_truncated": bool(read_state["stderr_truncated"]),
+        "stdout_total_bytes": int(read_state["stdout_total_bytes"]),
+        "stderr_total_bytes": int(read_state["stderr_total_bytes"]),
+        "stdout_sha256": hashlib.sha256(stdout_bytes).hexdigest(),
+        "stderr_sha256": hashlib.sha256(stderr_bytes).hexdigest(),
+        "error": error,
+    })
+    _write_run_record(record_path, record)
+
+    response_stdout, stdout_response_truncated = _response_text(stdout_text)
+    response_stderr, stderr_response_truncated = _response_text(stderr_text)
+    return {
+        **{key: value for key, value in record.items() if key not in {"stdout", "stderr"}},
+        "stdout": response_stdout,
+        "stderr": response_stderr,
+        "response_truncated": stdout_response_truncated or stderr_response_truncated,
+    }

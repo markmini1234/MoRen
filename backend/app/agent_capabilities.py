@@ -1005,6 +1005,9 @@ def _recon_skill_capabilities() -> tuple[dict[str, Any], ...]:
     return tuple(capabilities)
 
 
+_SKILL_SECTIONS_CACHE: dict[tuple[str, int], tuple[str, tuple[tuple[str, str], ...]]] = {}
+
+
 def _read_skill_excerpt(
     markdown_path: str,
     *,
@@ -1019,16 +1022,25 @@ def _read_skill_excerpt(
     path = (PROJECT_ROOT / markdown_path).resolve()
     if not any(path.is_relative_to(root) for root in roots) or not path.is_file():
         return ""
-    try:
-        _, body = _parse_skill_frontmatter(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return ""
+    mtime_ns = path.stat().st_mtime_ns
+    cache_key = (str(path), mtime_ns)
+    cached_sections = _SKILL_SECTIONS_CACHE.get(cache_key)
+    if cached_sections is None:
+        try:
+            _, body = _parse_skill_frontmatter(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return ""
+        parsed_sections = tuple(_parse_markdown_sections(body))
+        if len(_SKILL_SECTIONS_CACHE) > 256:
+            _SKILL_SECTIONS_CACHE.clear()
+        _SKILL_SECTIONS_CACHE[cache_key] = ("", parsed_sections)
+        cached_sections = _SKILL_SECTIONS_CACHE[cache_key]
+    sections = list(cached_sections[1])
     matched_terms = [
         keyword.lower()
         for keyword in keywords
         if keyword.strip() and keyword.lower() in haystack
     ]
-    sections = _parse_markdown_sections(body)
     scored: list[tuple[int, int, str, str]] = []
     for index, (heading, section_body) in enumerate(sections):
         if _section_is_navigation(heading) or heading == "Overview":
@@ -2051,8 +2063,60 @@ def _row_for(kind: str, definition: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+UNSUPPORTED_POST_EXPLOIT_CATEGORIES = {
+    "Windows 与 AD",
+    "Linux 与容器",
+    "macOS 安全",
+    "移动安全",
+    "二进制利用",
+    "逆向工程",
+    "密码学攻击",
+    "区块链与合约",
+    "取证与隐写",
+}
+
+UNSUPPORTED_POST_EXPLOIT_MARKERS = (
+    "active-directory",
+    "kerberos",
+    "adcs",
+    "dcsync",
+    "bloodhound",
+    "winrm",
+    "smb",
+    "ldap",
+    "entra",
+    "m365",
+    "okta",
+    "cloud-iam",
+    "kubernetes",
+    "k8s",
+    "vcenter",
+    "vpn",
+    "reverse-shell",
+    "container-escape",
+    "sandbox-escape",
+    "kernel-exploitation",
+    "persistence",
+    "lateral",
+    "credential-dump",
+    "privilege-escalation",
+    "post-exploit",
+)
+
+
+def is_unsupported_post_exploit_capability(capability: dict[str, Any]) -> bool:
+    """无本地执行工具支撑或属于后渗透边界的技能，默认仅作人工参考、不注入执行 Agent。"""
+    if str(capability.get("kind") or "") != "skill":
+        return False
+    category = str(capability.get("category") or "")
+    if category in UNSUPPORTED_POST_EXPLOIT_CATEGORIES:
+        return True
+    cap_id = str(capability.get("id") or "").lower()
+    return any(marker in cap_id for marker in UNSUPPORTED_POST_EXPLOIT_MARKERS)
+
+
 def builtin_agent_capabilities() -> list[dict[str, Any]]:
-    return [
+    raw = [
         *(
             _row_for("skill", definition)
             for definition in (
@@ -2064,9 +2128,24 @@ def builtin_agent_capabilities() -> list[dict[str, Any]]:
         *_recon_skill_capabilities(),
         *(_row_for("prompt", definition) for definition in PROMPT_DEFINITIONS),
     ]
+    enriched: list[dict[str, Any]] = []
+    for item in raw:
+        unsupported = is_unsupported_post_exploit_capability(item)
+        content = dict(item.get("content") or {})
+        content["execution_support"] = "reference_only" if unsupported else "executable"
+        enriched.append(
+            {
+                **item,
+                "default_enabled": 0 if unsupported else 1,
+                "content": content,
+            }
+        )
+    return enriched
 
 
 def _builtin_capability_scopes(capability: dict[str, Any]) -> tuple[tuple[str, str], ...]:
+    if is_unsupported_post_exploit_capability(capability):
+        return ()
     capability_id = str(capability["id"])
     kind = str(capability["kind"])
     roles: set[str] = {
@@ -2117,7 +2196,7 @@ def seed_agent_capabilities(connection: sqlite3.Connection) -> None:
               (id, kind, name, description, category, source_names_json,
                source_urls_json, license, risk_level, version, enabled,
                content_json, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
               kind = excluded.kind,
               name = excluded.name,
@@ -2128,6 +2207,12 @@ def seed_agent_capabilities(connection: sqlite3.Connection) -> None:
               license = excluded.license,
               risk_level = excluded.risk_level,
               version = excluded.version,
+              enabled = CASE
+                WHEN excluded.enabled = 0
+                  AND json_extract(agent_capabilities.content_json, '$.execution_support') IS NULL
+                THEN 0
+                ELSE agent_capabilities.enabled
+              END,
               content_json = excluded.content_json,
               updated_at = excluded.updated_at
             """,
@@ -2142,6 +2227,7 @@ def seed_agent_capabilities(connection: sqlite3.Connection) -> None:
                 capability["license"],
                 capability["risk_level"],
                 capability["version"],
+                int(capability.get("default_enabled", 1)),
                 json.dumps(capability["content"], ensure_ascii=False),
                 timestamp,
                 timestamp,

@@ -14,7 +14,10 @@ def test_stage_runners_bind_roles_to_narrow_tool_whitelists() -> None:
     assert get_stage_runner("recon").role_id == "recon"
     assert "nmap" in get_stage_runner("recon").allowed_tools
     assert "semgrep" in get_stage_runner("analyze").allowed_tools
+    assert "knowledge-query" in get_stage_runner("analyze").allowed_tools
     assert "nuclei" in get_stage_runner("research").allowed_tools
+    assert "knowledge-query" in get_stage_runner("validate").allowed_tools
+    assert "knowledge-query" in get_stage_runner("verify").allowed_tools
     assert "nuclei" not in get_stage_runner("report").allowed_tools
 
     policies = agent_team_execution_policies()

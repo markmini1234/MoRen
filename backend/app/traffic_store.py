@@ -39,11 +39,11 @@ TEXT_CONTENT_TYPES = (
     "application/x-www-form-urlencoded",
 )
 SECRET_ASSIGNMENT = re.compile(
-    r"(?i)\b([A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API[_-]?KEY|PRIVATE[_-]?KEY)[A-Z0-9_]*)"
+    r"(?i)\b([A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API[_-]?KEY|PRIVATE[_-]?KEY|TOTP|HOTP|OTP)[A-Z0-9_]*)"
     r"(\s*[:=]\s*)([^\s,;]+)"
 )
 SECRET_JSON_FIELD = re.compile(
-    r'(?i)("(?:[^"]*(?:password|passwd|secret|token|api[_-]?key|private[_-]?key)[^"]*)"\s*:\s*)'
+    r'(?i)("(?:[^"]*(?:password|passwd|secret|token|api[_-]?key|private[_-]?key|totp|hotp|otp)[^"]*)"\s*:\s*)'
     r'"(?:[^"\\]|\\.)*"'
 )
 BEARER_TOKEN = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]+")

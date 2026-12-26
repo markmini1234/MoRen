@@ -91,6 +91,16 @@ def _normalize_path(raw_path: str) -> str:
     )
 
 
+def _usable_endpoint_path(path: str) -> bool:
+    if not path.startswith("/"):
+        return False
+    try:
+        validate_safe_path(path)
+    except ValueError:
+        return False
+    return True
+
+
 def _path_parameters(path: str) -> list[dict[str, Any]]:
     names = re.findall(r"\{([A-Za-z_][A-Za-z0-9_-]{0,79})\}", path)
     return [
@@ -282,7 +292,7 @@ def _merge_operation(
     if method not in HTTP_METHODS:
         method = "GET"
     path = _normalize_path(str(operation.get("path") or ""))
-    if not path.startswith("/"):
+    if not _usable_endpoint_path(path):
         return
     incoming = {**operation, "method": method, "path": path}
     incoming_source = str(incoming.get("source") or "javascript")
@@ -507,6 +517,8 @@ def _extract_javascript_inventory(
         route = _normalize_path(match.group(1))
         if not ASSET_EXT.search(route) and not API_HINT.search(route):
             routes.add(route)
+    endpoints = {path for path in endpoints if _usable_endpoint_path(path)}
+    routes = {path for path in routes if _usable_endpoint_path(path)}
     return operations, endpoints, routes
 
 

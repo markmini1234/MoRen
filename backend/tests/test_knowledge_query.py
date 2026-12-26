@@ -63,7 +63,7 @@ def test_knowledge_query_returns_empty_result_without_fabricating_matches(
     assert result["matched_count"] == 0
 
 
-def test_knowledge_query_rejects_roles_outside_research_and_analysis(
+def test_knowledge_query_rejects_roles_without_readonly_knowledge_access(
     tmp_path,
     monkeypatch,
 ):
@@ -71,9 +71,23 @@ def test_knowledge_query_rejects_roles_outside_research_and_analysis(
 
     with pytest.raises(ValueError, match="不允许查询知识中枢"):
         query_knowledge(
-            "exploit_validation",
+            "finding_reporter",
             KnowledgeQuerySpec(cwe="CWE-89"),
         )
+
+
+def test_validation_role_can_query_readonly_knowledge(
+    tmp_path,
+    monkeypatch,
+):
+    _configure(tmp_path, monkeypatch)
+
+    result = query_knowledge(
+        "exploit_validation",
+        KnowledgeQuerySpec(cwe="CWE-89", limit=3),
+    )
+
+    assert result["returned_count"] <= 3
 
 
 async def test_research_can_combine_local_and_live_source_results(

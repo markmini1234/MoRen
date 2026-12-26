@@ -6,35 +6,55 @@ Env: AIPENTEST_TASK_ID
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import json
+import os
 import re
 import sys
 import time
+from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 import httpx
 
 from ..agent.request_spec import PlannedProbe
-from ..agent.request_policy import (
-    request_action_level,
-    request_is_destructive_read,
-)
+from ..agent.request_policy import request_risk_signals
+from ..domain_probes import build_domain_probes
+from ..http_validation import materialize_probe_case
+from ..finding_dedupe import canonical_finding_fingerprint
+from ..knowledge_query import KnowledgeQuerySpec
+from ..knowledge_router import resolve_stage_knowledge
 from ..scope import target_is_authorized
 from ..store import (
+    add_event,
     create_approval,
+    find_approval_grant,
+    find_pending_scoped_tool_approval,
+    find_rejected_scoped_tool_approval,
     get_auth_profile_secret,
+    get_organization,
     get_settings,
+    get_source,
     get_task,
     list_auth_profiles,
     list_findings,
+    list_tool_executions,
+    record_tool_execution,
+    record_tool_guard_decision,
+    task_has_scoped_tool_approval,
     upsert_finding,
 )
 from ..tool_guard import evaluate_tool_guard
 from ..traffic_store import list_traffic_page, record_traffic_exchange
-from ..finding_dedupe import canonical_finding_fingerprint
-import os
+from .attack_skills import route_and_prompt
+from .http_guard import evaluate_http_probe_guard
+from .sandbox_exec import (
+    DEFAULT_TIMEOUT_SECONDS as SANDBOX_DEFAULT_TIMEOUT_SECONDS,
+    MAX_TIMEOUT_SECONDS as SANDBOX_MAX_TIMEOUT_SECONDS,
+    run_sandbox_command,
+)
 
 
 def _task() -> dict[str, Any]:
@@ -195,6 +215,59 @@ def _tool_defs() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "probe_batch",
+            "description": (
+                "并发批量执行受控 HTTP 探针（单批最多 64 个），共享目标 scope 校验、工具门禁与流量落库。"
+                "适合布尔盲注对照、多参数注入、多身份越权对照，比逐条 probe 快一个数量级。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "probes": {
+                        "type": "array",
+                        "maxItems": 64,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "method": {"type": "string"},
+                                "path": {"type": "string"},
+                                "query": {"type": "object"},
+                                "headers": {"type": "object"},
+                                "body": {},
+                                "raw_body": {"type": "string"},
+                                "content_type": {"type": "string"},
+                                "session": {"type": "string"},
+                                "token": {"type": "string"},
+                                "label": {"type": "string", "description": "可选标记，如 control / test"},
+                            },
+                            "required": ["path"],
+                        },
+                    }
+                },
+                "required": ["probes"],
+            },
+        },
+        {
+            "name": "plan_domain_probes",
+            "description": (
+                "基于任务侦察到的 OpenAPI/接口参数与 body 字段，确定性生成按域最小验证探针"
+                "（越权/注入/批量赋值/SSRF/上传/业务逻辑等），返回 control/test 对照对，"
+                "可直接交给 probe_batch 批量执行。无需模型逐条手写参数。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "domains": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "问题域标识（如 access_control、injection、ssrf、file、mass_assignment 等），留空表示常用域",
+                    },
+                    "max_probes": {"type": "integer", "minimum": 1, "maximum": 300, "default": 80},
+                    "focus": {"type": "string", "description": "可选重点方向，命中攻击技能时附带对应方法与载荷提示"},
+                },
+            },
+        },
+        {
             "name": "login",
             "description": "用用户名/口令登录（自动尝试常见登录路径，可指定 path/headers/totp），返回可复用的 session 句柄。",
             "inputSchema": {
@@ -210,6 +283,31 @@ def _tool_defs() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "sandbox_exec",
+            "description": (
+                "在当前任务的隔离 Docker 沙箱中执行本地分析命令。"
+                "容器无网络、非 root、只读根文件系统；/workspace 可写，"
+                "源码任务会把源码快照只读挂载到 /source。"
+                "仅用于代码分析、编译、反编译和本地脚本原型，不能向目标发包或访问宿主文件。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "在当前任务沙箱内执行的 Shell 命令",
+                    },
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": SANDBOX_MAX_TIMEOUT_SECONDS,
+                        "default": SANDBOX_DEFAULT_TIMEOUT_SECONDS,
+                    },
+                },
+                "required": ["command"],
+            },
+        },
+        {
             "name": "report_finding",
             "description": "登记一条待复核发现（需说明由哪次请求证明）。",
             "inputSchema": {
@@ -218,6 +316,8 @@ def _tool_defs() -> list[dict[str, Any]]:
                     "title": {"type": "string"},
                     "severity": {"type": "string"},
                     "endpoint": {"type": "string"},
+                    "method": {"type": "string", "description": "产生该发现的 HTTP 方法，用于精确匹配流量"},
+                    "exchange_id": {"type": "string", "description": "probe/probe_batch 返回的 exchange_id，优先作为直接证据"},
                     "evidence": {"type": "string"},
                     "reproduction": {
                         "type": "object",
@@ -249,8 +349,32 @@ def _tool_defs() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "knowledge_query",
+            "description": (
+                "查询 AP 本地知识中枢中的指纹、规则、Playbook、Payload、CVE 与验证器。"
+                "只返回紧凑知识包，不执行任何外部请求。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "product": {"type": "string"},
+                    "version": {"type": "string"},
+                    "cwe": {"type": "string"},
+                    "text": {"type": "string"},
+                    "domains": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "可选：technique|cve|vulnerability|payload|tool|rule|validator"
+                        ),
+                    },
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 8},
+                },
+            },
+        },
+        {
             "name": "get_state",
-            "description": "读取当前任务已记录的端点与发现摘要。",
+            "description": "读取当前任务已记录的端点、发现、会话与沙箱运行摘要。",
             "inputSchema": {"type": "object", "properties": {}},
         },
     ]
@@ -272,39 +396,424 @@ def _template_matches_path(template: str, path: str) -> bool:
     return True
 
 
+def _task_traffic(task_id: str, tool_id: str | None = "codex") -> list[dict[str, Any]]:
+    collected: list[dict[str, Any]] = []
+    offset = 0
+    page_size = 1000
+    while True:
+        rows, total = list_traffic_page(
+            task_id=task_id, limit=page_size, offset=offset
+        )
+        collected.extend(rows)
+        offset += len(rows)
+        if not rows or offset >= int(total or 0):
+            break
+    return [
+        row
+        for row in collected
+        if tool_id is None or row.get("tool_id") == tool_id
+    ]
+
+
 def _codex_traffic(task_id: str) -> list[dict[str, Any]]:
-    rows, _ = list_traffic_page(task_id=task_id, limit=500)
-    return [row for row in rows if row.get("tool_id") == "codex"]
+    return _task_traffic(task_id, "codex")
 
 
-def _approval_required(
-    task: dict[str, Any],
-    *,
-    tool_id: str,
-    action_level: int,
-    target: str,
-    arguments: dict[str, Any],
-    reason: str,
-) -> dict[str, Any]:
-    arguments_hash = hashlib.sha256(
-        json.dumps(arguments, ensure_ascii=False, sort_keys=True).encode("utf-8")
-    ).hexdigest()
-    approval = create_approval(
-        task_id=task["id"],
-        project_id=task["project_id"],
-        organization_id=task["organization_id"],
-        action=f"{tool_id} 工具调用",
-        reason=reason,
-        target=target,
-        level=action_level,
+def _source_snapshot_for_task(task: dict[str, Any]) -> Path | None:
+    source_id = str(task.get("source_id") or "")
+    if not source_id:
+        return None
+    source = get_source(source_id)
+    organization = get_organization(str(task["organization_id"]))
+    if (
+        not source
+        or not organization
+        or source["organization_id"] != task["organization_id"]
+    ):
+        raise ValueError("任务关联的源码快照不存在或不属于当前授权单位")
+    snapshot = Path(source["snapshot_path"]).resolve()
+    workspace_root = Path(organization["workspace_path"]).resolve()
+    if not snapshot.is_dir() or not snapshot.is_relative_to(workspace_root):
+        raise ValueError("源码快照目录缺失或不在授权单位工作区内")
+    return snapshot
+
+
+def _sandbox_exec(task: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
+    command = str(args.get("command") or "").strip()
+    if not command:
+        return {"blocked": True, "reason": "sandbox command 不能为空"}
+    timeout_value = args.get("timeout_seconds", SANDBOX_DEFAULT_TIMEOUT_SECONDS)
+    if isinstance(timeout_value, bool):
+        return {"blocked": True, "reason": "timeout_seconds 必须是整数"}
+    try:
+        timeout_seconds = int(timeout_value)
+    except (TypeError, ValueError):
+        return {"blocked": True, "reason": "timeout_seconds 必须是整数"}
+    if not 1 <= timeout_seconds <= SANDBOX_MAX_TIMEOUT_SECONDS:
+        return {
+            "blocked": True,
+            "reason": f"timeout_seconds 必须在 1-{SANDBOX_MAX_TIMEOUT_SECONDS} 之间",
+        }
+
+    tool_id = "sandbox-exec"
+    risk_class = "sandbox:exec"
+    arguments = {
+        "command": command,
+        "timeout_seconds": timeout_seconds,
+    }
+    arguments_text = json.dumps(arguments, ensure_ascii=False, sort_keys=True)
+    arguments_hash = hashlib.sha256(arguments_text.encode("utf-8")).hexdigest()
+    rejected = find_rejected_scoped_tool_approval(
+        task["id"],
+        tool_id,
+        arguments_hash,
+    )
+    auto_approve = bool(
+        get_settings(include_secret=True).get("auto_approve_session", 1)
+    )
+    approval_granted = False
+    session_grant = None
+    if rejected is None:
+        if auto_approve:
+            approval_granted = True
+        else:
+            approval_granted = task_has_scoped_tool_approval(
+                task["id"],
+                tool_id,
+                arguments_hash,
+            )
+            if not approval_granted:
+                session_grant = find_approval_grant(
+                    task["id"],
+                    tool_id,
+                    risk_class,
+                )
+                approval_granted = session_grant is not None
+
+    decision = evaluate_tool_guard(
         tool_id=tool_id,
+        action_level=3,
+        target=str(task["target"]),
+        arguments_text=arguments_text,
+        approval_granted=approval_granted,
+        approval_rejected=rejected is not None,
+    )
+    approval_id = rejected["id"] if rejected else None
+    reason = decision.reason
+    if session_grant and decision.decision == "allow":
+        reason += f"；命中本会话审批授权（{session_grant['scope']}）"
+    if decision.decision == "ask":
+        pending = find_pending_scoped_tool_approval(
+            task["id"],
+            tool_id,
+            arguments_hash,
+        )
+        if pending:
+            approval_id = pending["id"]
+        else:
+            task_config = task.get("task_config") or {}
+            approval = create_approval(
+                task_id=task["id"],
+                project_id=task["project_id"],
+                organization_id=task["organization_id"],
+                action="sandbox_exec 执行沙箱命令",
+                reason=reason,
+                target=str(task["target"]),
+                level=3,
+                tool_id=tool_id,
+                risk_class=risk_class,
+                arguments_hash=arguments_hash,
+                conversation_root_id=str(
+                    task_config.get("conversation_root_id") or task["id"]
+                ),
+            )
+            approval_id = approval["id"]
+    record_tool_guard_decision(
+        task_id=task["id"],
+        worker_id=None,
+        tool_id=tool_id,
+        action_level=3,
+        decision=decision.decision,
+        rule=decision.rule,
+        reason=reason,
+        target=str(task["target"]),
         arguments_hash=arguments_hash,
+        approval_id=approval_id,
+    )
+    if decision.decision != "allow":
+        return {
+            "blocked": True,
+            "approval_required": decision.decision == "ask",
+            "approval_id": approval_id or "",
+            "rule": decision.rule,
+            "reason": reason,
+        }
+
+    try:
+        source_snapshot = _source_snapshot_for_task(task)
+    except ValueError as exc:
+        return {"blocked": True, "reason": str(exc)}
+
+    result = run_sandbox_command(
+        task_id=task["id"],
+        command=command,
+        timeout_seconds=timeout_seconds,
+        source_snapshot=source_snapshot,
+    )
+    status_map = {
+        "completed": "COMPLETED",
+        "failed": "FAILED",
+        "timed_out": "FAILED",
+        "blocked": "BLOCKED",
+    }
+    execution = record_tool_execution(
+        task_id=task["id"],
+        tool_id=tool_id,
+        tool_name="受控研究沙箱",
+        action_level=3,
+        status=status_map.get(str(result.get("status")), "FAILED"),
+        exit_code=result.get("exit_code"),
+        output_path=str(result.get("output_path") or ""),
+        finding_count=0,
+        duration_ms=int(result.get("duration_ms") or 0),
+        coverage={
+            "run_id": result.get("run_id") or "",
+            "image": result.get("image") or "",
+            "network": "none",
+            "workspace": "/workspace",
+            "source_snapshot": result.get("source_snapshot") or "",
+            "stdout_truncated": bool(result.get("stdout_truncated")),
+            "stderr_truncated": bool(result.get("stderr_truncated")),
+            "stdout_total_bytes": int(result.get("stdout_total_bytes") or 0),
+            "stderr_total_bytes": int(result.get("stderr_total_bytes") or 0),
+        },
+        error=str(result.get("error") or ""),
+    )
+    add_event(
+        task["id"],
+        "tool",
+        (
+            "研究沙箱命令完成"
+            if result.get("status") == "completed"
+            else "研究沙箱命令未成功"
+        ),
+        (
+            f"{result.get('image') or ''} · exit {result.get('exit_code')} · "
+            f"{int(result.get('duration_ms') or 0)} ms · 无网络"
+            if result.get("status") != "blocked"
+            else str(result.get("error") or "研究沙箱不可用")
+        ),
+        {
+            "tool": tool_id,
+            "execution_id": execution["id"],
+            "run_id": result.get("run_id") or "",
+            "status": result.get("status") or "",
+            "output_path": result.get("output_path") or "",
+        },
     )
     return {
-        "blocked": True,
-        "approval_required": True,
-        "approval_id": approval["id"],
-        "reason": reason,
+        **result,
+        "tool_execution_id": execution["id"],
+        "approval_id": approval_id or "",
+    }
+
+
+def _request_budget_exhausted(task: dict[str, Any]) -> dict[str, Any] | None:
+    configured = int(
+        ((task.get("task_config") or {}).get("budget") or {}).get("max_http_requests") or 0
+    )
+    if configured <= 0:
+        return None
+    _rows, total = list_traffic_page(task_id=str(task["id"]), limit=1)
+    if int(total or 0) >= configured:
+        return {
+            "blocked": True,
+            "approval_required": False,
+            "rule": "request_budget_exhausted",
+            "reason": f"任务请求预算已用尽（{total}/{configured}）",
+        }
+    return None
+
+
+def _execute_probe_item(
+    task: dict[str, Any],
+    args: dict[str, Any],
+) -> dict[str, Any]:
+    budget_block = _request_budget_exhausted(task)
+    if budget_block is not None:
+        return budget_block
+    target = str(task["target"]).rstrip("/")
+    scopes = task["scope_snapshot"]
+    method = str(args.get("method", "GET")).upper()
+    if method not in {"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"}:
+        method = "GET"
+    path = str(args.get("path", "/"))
+    query_arg = args.get("query")
+    params: dict[str, Any] = (
+        dict(query_arg) if isinstance(query_arg, dict) else {}
+    )
+    body_arg = args.get("body")
+    raw_body_arg = args.get("raw_body")
+    if raw_body_arg is None and body_arg is not None:
+        if method in {"GET", "HEAD", "OPTIONS"} and isinstance(body_arg, dict):
+            for key, value in body_arg.items():
+                params.setdefault(str(key), str(value))
+            body_arg = None
+        elif isinstance(body_arg, (dict, list)):
+            raw_body_arg = json.dumps(body_arg, ensure_ascii=False)
+        elif body_arg is not None:
+            raw_body_arg = str(body_arg)
+    content_type = str(args.get("content_type") or "").strip()
+    extra_headers = args.get("headers")
+    headers: dict[str, str] = {}
+    if isinstance(extra_headers, dict):
+        for key, value in extra_headers.items():
+            headers[str(key)] = str(value)
+    cookies: dict[str, str] = {}
+    session_id = str(args.get("session") or "").strip()
+    if session_id:
+        session = _resolve_session(task, session_id)
+        if not session:
+            return {
+                "error": f"未知 session={session_id}，请先 login 或使用 get_state 返回的 auth:<id>"
+            }
+        headers = {**(session.get("headers") or {}), **headers}
+        cookies.update(session.get("cookies") or {})
+    token = str(args.get("token") or "")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    headers.setdefault("User-Agent", DEFAULT_BROWSER_UA)
+
+    spec_content_type = (
+        content_type.split(";", 1)[0].strip().lower() or None
+    )
+    if spec_content_type not in {
+        "application/json",
+        "application/x-www-form-urlencoded",
+        "text/plain",
+    }:
+        spec_content_type = None
+    spec_body: Any = None
+    if method not in {"GET", "HEAD", "OPTIONS"} and raw_body_arg is not None:
+        spec_body = str(raw_body_arg)
+    probe_kwargs: dict[str, Any] = {
+        "method": method,
+        "path": path,
+        "purpose": "codex tool call",
+        "query": params,
+        "body": spec_body,
+    }
+    if spec_body is not None and spec_content_type == "application/json":
+        try:
+            probe_kwargs["body"] = json.loads(str(raw_body_arg))
+            probe_kwargs["content_type"] = "application/json"
+        except ValueError:
+            probe_kwargs["content_type"] = "text/plain"
+    elif spec_body is not None and spec_content_type == "application/x-www-form-urlencoded":
+        probe_kwargs["body"] = dict(parse_qsl(str(raw_body_arg), keep_blank_values=True))
+        probe_kwargs["content_type"] = "application/x-www-form-urlencoded"
+    elif spec_body is not None:
+        probe_kwargs["content_type"] = "text/plain"
+
+    try:
+        probe = PlannedProbe(**probe_kwargs)
+    except ValueError as exc:
+        return {"blocked": True, "reason": f"请求参数校验失败：{exc}"}
+    files_arg = args.get("files")
+    if not target_is_authorized(f"{target}{path if path.startswith('/') else '/' + path}", scopes):
+        return {"error": "越界，拒绝", "blocked": True, "reason": "目标超出授权范围"}
+    allowed, guard_result = evaluate_http_probe_guard(
+        task,
+        probe,
+        extra_headers=headers,
+        extra_files=files_arg if isinstance(files_arg, list) else None,
+    )
+    if not allowed:
+        return guard_result or {"blocked": True, "reason": "门禁拦截"}
+
+    url = f"{target}/{path.lstrip('/')}"
+    if content_type:
+        headers["Content-Type"] = content_type
+
+    multipart_files: list[tuple[str, tuple[str, bytes, str]]] = []
+    form_data: dict[str, str] = {}
+    if isinstance(files_arg, list) and files_arg:
+        for item in files_arg:
+            if not isinstance(item, dict):
+                continue
+            field = str(item.get("field") or "file")
+            filename = str(item.get("filename") or "upload.bin")
+            fcontent = str(item.get("content") or "").encode("utf-8", "surrogateescape")
+            fct = str(item.get("content_type") or "application/octet-stream")
+            multipart_files.append((field, (filename, fcontent, fct)))
+        if body_arg is not None and isinstance(body_arg, dict):
+            form_data.update({str(k): str(v) for k, v in body_arg.items()})
+
+    started = time.monotonic()
+    with httpx.Client(timeout=20.0, follow_redirects=False) as client:
+        request_kwargs: dict[str, Any] = {
+            "headers": headers,
+            "params": params or None,
+            "cookies": cookies or None,
+        }
+        if multipart_files:
+            request_kwargs["data"] = form_data or None
+            request_kwargs["files"] = multipart_files
+        elif raw_body_arg is not None and method not in {"GET", "HEAD", "OPTIONS"}:
+            request_kwargs["content"] = str(raw_body_arg)
+            if "Content-Type" not in headers and not content_type:
+                request_kwargs["headers"] = {
+                    **headers,
+                    "Content-Type": (
+                        "application/json"
+                        if str(raw_body_arg).lstrip().startswith(("{", "["))
+                        else "text/plain"
+                    ),
+                }
+        resp = client.request(method, url, **request_kwargs)
+    duration_ms = int((time.monotonic() - started) * 1000)
+    effective_url = str(resp.request.url)
+    sent_headers = dict(resp.request.headers)
+    request_headers_meta = {
+        str(k): ("<redacted>" if str(k).lower() in {"authorization", "cookie", "x-api-key"} else str(v))
+        for k, v in sent_headers.items()
+    }
+    request_body_text = resp.request.content.decode("utf-8", errors="replace")
+    exchange = record_traffic_exchange(
+        task_id=task["id"],
+        organization_id=task["organization_id"],
+        tool_id="codex",
+        method=method,
+        url=effective_url,
+        response_status=resp.status_code,
+        response_headers=dict(resp.headers),
+        response_body=resp.content,
+        response_truncated=False,
+        duration_ms=duration_ms,
+        content_type=resp.headers.get("content-type", ""),
+        request_headers=request_headers_meta,
+        request_body=request_body_text or None,
+    )
+    resp_cookies = {str(k): str(v) for k, v in resp.cookies.items()}
+    response_session = session_id
+    if resp_cookies:
+        if response_session and response_session in _SESSIONS:
+            _SESSIONS[response_session]["cookies"].update(resp_cookies)
+        else:
+            response_session = _new_session(cookies=resp_cookies)
+    text = resp.text
+    offset = max(0, int(args.get("body_offset") or 0))
+    limit = min(max(int(args.get("body_limit") or 4000), 200), 20000)
+    return {
+        "status": resp.status_code,
+        "url": effective_url,
+        "exchange_id": exchange["id"],
+        "headers": {str(k): str(v) for k, v in resp.headers.items()},
+        "body": text[offset : offset + limit],
+        "body_total_length": len(text),
+        "body_offset": offset,
+        "body_truncated": offset + limit < len(text),
+        "session": response_session or None,
     }
 
 
@@ -313,199 +822,158 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     task_id = task["id"]
     target = str(task["target"]).rstrip("/")
     scopes = task["scope_snapshot"]
+    if name == "sandbox_exec":
+        return _sandbox_exec(task, args)
     if name == "probe":
-        method = str(args.get("method", "GET")).upper()
-        if method not in {"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"}:
-            method = "GET"
-        path = str(args.get("path", "/"))
-        probe = PlannedProbe(method=method, path=path, purpose="codex tool call")
-        if request_is_destructive_read(probe):
-            return {"blocked": True, "reason": "破坏性只读端点被拦截"}
-        url = f"{target}/{path.lstrip('/')}"
-        if not target_is_authorized(url, scopes):
-            return {"error": "越界，拒绝"}
-        action_level = request_action_level(probe)
-        auto_approve = bool(
-            get_settings(include_secret=True).get("auto_approve_session", 1)
-        )
-        decision = evaluate_tool_guard(
-            tool_id="http-probe",
-            action_level=action_level,
-            target=url,
-            arguments_text=json.dumps(args, ensure_ascii=False),
-            approval_granted=auto_approve,
-        )
-        if decision.decision == "deny":
-            return {
-                "blocked": True,
-                "rule": decision.rule,
-                "reason": decision.reason,
-            }
-        if decision.decision == "ask":
-            return _approval_required(
-                task,
-                tool_id="http-probe",
-                action_level=action_level,
-                target=url,
-                arguments={"method": method, "path": path},
-                reason=decision.reason or "需要人工审批（当前未开启会话级自动放行）",
-            )
-        headers: dict[str, str] = {}
-        cookies: dict[str, str] = {}
-        session_id = str(args.get("session") or "").strip()
-        if session_id:
-            session = _resolve_session(task, session_id)
-            if not session:
-                return {
-                    "error": f"未知 session={session_id}，请先 login、用 probe 自动建立会话，或使用 get_state 返回的 auth:<id>"
-                }
-            headers.update(session.get("headers") or {})
-            cookies.update(session.get("cookies") or {})
-        token = str(args.get("token") or "")
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        extra_headers = args.get("headers")
-        if isinstance(extra_headers, dict):
-            for key, value in extra_headers.items():
-                headers[str(key)] = str(value)
-        headers.setdefault("User-Agent", DEFAULT_BROWSER_UA)
-
-        query = args.get("query")
-        params = query if isinstance(query, dict) else None
-        raw_body = args.get("raw_body")
-        content_type = str(args.get("content_type") or "").strip()
-        json_body: Any = None
-        content: str | None = None
-        if raw_body is not None:
-            content = str(raw_body)
-            if content_type:
-                headers["Content-Type"] = content_type
-        else:
-            body = args.get("body")
-            if isinstance(body, (dict, list)):
-                if method in {"GET", "HEAD", "OPTIONS"}:
-                    if params is None and isinstance(body, dict):
-                        params = body
-                else:
-                    json_body = body
-
-        files_arg = args.get("files")
-        multipart_files: list[tuple[str, tuple[str, bytes, str]]] = []
-        form_data: dict[str, str] = {}
-        if isinstance(files_arg, list) and files_arg:
-            for item in files_arg:
-                if not isinstance(item, dict):
-                    continue
-                field = str(item.get("field") or "file")
-                filename = str(item.get("filename") or "upload.bin")
-                fcontent = str(item.get("content") or "").encode(
-                    "utf-8", "surrogateescape"
+        return _execute_probe_item(task, args)
+    if name == "probe_batch":
+        raw_items = args.get("probes")
+        if not isinstance(raw_items, list) or not raw_items:
+            return {"error": "probe_batch 需要非空 probes 数组"}
+        items = [item for item in raw_items[:64] if isinstance(item, dict)]
+        results: list[dict[str, Any]] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            futures = [pool.submit(_execute_probe_item, task, item) for item in items]
+            for index, future in enumerate(futures):
+                item_args = items[index]
+                try:
+                    result = future.result()
+                except httpx.HTTPError as exc:
+                    result = {"error": str(exc)[:300]}
+                preview_limit = int(item_args.get("body_limit") or 1200)
+                preview_limit = min(max(preview_limit, 100), 8000)
+                if isinstance(result.get("body"), str):
+                    result = {
+                        **result,
+                        "body": result["body"][:preview_limit],
+                        "body_returned": min(
+                            len(result["body"]), preview_limit
+                        ),
+                    }
+                results.append(
+                    {
+                        "index": index,
+                        "label": str(item_args.get("label") or ""),
+                        "method": item_args.get("method") or "GET",
+                        "path": item_args.get("path") or "/",
+                        **result,
+                    }
                 )
-                fct = str(item.get("content_type") or "application/octet-stream")
-                multipart_files.append((field, (filename, fcontent, fct)))
-            if isinstance(json_body, dict):
-                for key, value in json_body.items():
-                    form_data[str(key)] = str(value)
-                json_body = None
-
-        with httpx.Client(timeout=20.0, follow_redirects=False) as client:
-            request_kwargs: dict[str, Any] = {
-                "headers": headers,
-                "params": params,
-                "cookies": cookies or None,
-            }
-            if multipart_files:
-                request_kwargs["data"] = form_data or None
-                request_kwargs["files"] = multipart_files
-            else:
-                request_kwargs["json"] = json_body
-                request_kwargs["content"] = content
-            resp = client.request(method, url, **request_kwargs)
-        effective_url = str(resp.request.url)
-        request_headers_meta: dict[str, str] = {}
-        if "Authorization" in headers:
-            request_headers_meta["authorization"] = "<redacted>"
-        if cookies:
-            request_headers_meta["cookie"] = "<redacted>"
-        request_body_text = ""
-        if content is not None:
-            request_body_text = str(content)
-        elif json_body is not None:
-            request_body_text = json.dumps(json_body, ensure_ascii=False)
-        exchange = record_traffic_exchange(
-            task_id=task_id,
-            organization_id=task["organization_id"],
-            tool_id="codex",
-            method=method,
-            url=effective_url,
-            response_status=resp.status_code,
-            response_headers=dict(resp.headers),
-            response_body=resp.content,
-            response_truncated=False,
-            duration_ms=0,
-            content_type=resp.headers.get("content-type", ""),
-            request_headers=request_headers_meta,
-            request_body=request_body_text or None,
-        )
-        resp_cookies = {str(k): str(v) for k, v in resp.cookies.items()}
-        response_session = session_id
-        if resp_cookies:
-            if response_session and response_session in _SESSIONS:
-                _SESSIONS[response_session]["cookies"].update(resp_cookies)
-            else:
-                response_session = _new_session(cookies=resp_cookies)
-        text = resp.text
-        offset = max(0, int(args.get("body_offset") or 0))
-        limit = int(args.get("body_limit") or 4000)
-        limit = min(max(limit, 200), 20000)
         return {
-            "status": resp.status_code,
-            "url": effective_url,
-            "exchange_id": exchange["id"],
-            "headers": {str(k): str(v) for k, v in resp.headers.items()},
-            "body": text[offset : offset + limit],
-            "body_total_length": len(text),
-            "body_offset": offset,
-            "body_truncated": offset + limit < len(text),
-            "session": response_session or None,
+            "count": len(results),
+            "executed": sum(1 for r in results if not r.get("blocked") and not r.get("error")),
+            "blocked": sum(1 for r in results if r.get("blocked")),
+            "results": results,
+        }
+    if name == "plan_domain_probes":
+        coverage = task.get("coverage") or {}
+        api_recon = coverage.get("api_recon") or {}
+        operations = list(api_recon.get("operations") or [])
+        if not operations:
+            return {
+                "error": "当前任务尚未采集到 OpenAPI/接口操作，无法生成参数化探针；请先探测接口规范或用 probe 手工测试。",
+                "operations_available": 0,
+            }
+        domains = args.get("domains")
+        domain_set = (
+            {str(d) for d in domains if str(d).strip()}
+            if isinstance(domains, list) and domains
+            else {
+                "auth",
+                "access_control",
+                "injection",
+                "ssrf",
+                "file",
+                "business_logic",
+                "mass_assignment",
+            }
+        )
+        max_probes = min(max(int(args.get("max_probes") or 80), 1), 300)
+        profiles = [
+            {
+                "id": str(p.get("id") or ""),
+                "name": str(p.get("name") or ""),
+                "role": str(p.get("role") or ""),
+            }
+            for p in list_auth_profiles(organization_id=task["organization_id"])
+            if p.get("id")
+        ]
+        known_values: dict[str, str] = {}
+        for endpoint in api_recon.get("endpoints") or []:
+            parts = [seg for seg in str(endpoint).strip("/").split("/") if seg and not seg.startswith("{")]
+            if len(parts) >= 2:
+                known_values.setdefault(parts[-2].lower(), parts[-1])
+        probes = build_domain_probes(
+            operations,
+            domains=domain_set,
+            auth_profiles=profiles,
+            known_path_values=known_values,
+            max_probes=max_probes,
+        )
+        rendered = []
+        for probe in probes:
+            case = materialize_probe_case(str(task["id"]), probe)
+            test = case.test
+            item: dict[str, Any] = {
+                "method": test.method,
+                "path": test.path,
+                "purpose": probe.purpose,
+                "semantic": probe.semantic,
+                "validation_kind": probe.validation.kind if probe.validation else "",
+                "risk_signals": list(test.risk_signals),
+            }
+            if test.query:
+                item["query"] = dict(test.query)
+            if test.body is not None:
+                item["body"] = test.body
+            if test.headers:
+                item["headers"] = dict(test.headers)
+            if test.content_type:
+                item["content_type"] = test.content_type
+            if test.auth_profile_id:
+                item["session"] = f"auth:{test.auth_profile_id}"
+            if case.control is not None:
+                control = case.control
+                control_item: dict[str, Any] = {
+                    "method": control.method,
+                    "path": control.path,
+                    "label": "control",
+                }
+                if control.query:
+                    control_item["query"] = dict(control.query)
+                if control.body is not None:
+                    control_item["body"] = control.body
+                if control.headers:
+                    control_item["headers"] = dict(control.headers)
+                if control.content_type:
+                    control_item["content_type"] = control.content_type
+                control_auth = (
+                    control.auth_profile_id or test.auth_profile_id
+                )
+                if control_auth:
+                    control_item["session"] = f"auth:{control_auth}"
+                test_item = {
+                    k: v for k, v in item.items()
+                    if k not in {"purpose", "semantic", "risk_signals", "validation_kind"}
+                }
+                test_item["label"] = "test"
+                item["test"] = test_item
+                item["control"] = control_item
+            rendered.append(item)
+        focus = str(args.get("focus") or "")
+        skill_hint = route_and_prompt(focus, min_confidence=0.25) if focus else {}
+        return {
+            "operations_available": len(operations),
+            "probe_count": len(rendered),
+            "domains": sorted(domain_set),
+            "probes": rendered,
+            "skill_method": skill_hint.get("prompt") or "",
+            "usage": (
+                "将每个探针的 control 与 test 放入 probe_batch.probes（每批最多 64 个）并发执行，"
+                "对比状态码、长度与响应体差异；命中线索后用 report_finding 携带 exchange_id 上报。"
+            ),
         }
     if name == "login":
-        login_probe = PlannedProbe(
-            method="POST",
-            path=str(args.get("path") or "/login"),
-            purpose="codex login",
-        )
-        auto_approve = bool(
-            get_settings(include_secret=True).get("auto_approve_session", 1)
-        )
-        login_decision = evaluate_tool_guard(
-            tool_id="http-probe",
-            action_level=request_action_level(login_probe),
-            target=target,
-            arguments_text=json.dumps(
-                {"username": str(args.get("username") or ""), "path": str(args.get("path") or "")},
-                ensure_ascii=False,
-            ),
-            approval_granted=auto_approve,
-        )
-        if login_decision.decision == "deny":
-            return {
-                "blocked": True,
-                "rule": login_decision.rule,
-                "reason": login_decision.reason,
-            }
-        if login_decision.decision == "ask":
-            return _approval_required(
-                task,
-                tool_id="http-probe",
-                action_level=request_action_level(login_probe),
-                target=target,
-                arguments={
-                    "username": str(args.get("username") or ""),
-                    "path": str(args.get("path") or ""),
-                },
-                reason=login_decision.reason or "登录需要人工审批",
-            )
         username = str(args.get("username", "") or "")
         password = str(args.get("password", "") or "")
         totp = str(args.get("totp", "") or "")
@@ -516,12 +984,6 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             for key, value in extra_headers.items():
                 login_headers[str(key)] = str(value)
         login_headers.setdefault("User-Agent", DEFAULT_BROWSER_UA)
-        token = ""
-        used_path = ""
-        cookies: dict[str, str] = {}
-        last_status = 0
-        last_body = ""
-        attempts: list[dict[str, Any]] = []
         candidate_paths = (
             (explicit_path,)
             if explicit_path
@@ -537,6 +999,12 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 "/signin",
             )
         )
+        token = ""
+        used_path = ""
+        cookies: dict[str, str] = {}
+        last_status = 0
+        last_body = ""
+        attempts: list[dict[str, Any]] = []
         body_variants: list[dict[str, str]] = []
         if totp:
             body_variants = [
@@ -548,11 +1016,46 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 {"email": username, "password": password},
                 {"username": username, "password": password},
             ]
+        budget_block = _request_budget_exhausted(task)
+        if budget_block is not None:
+            return budget_block
         with httpx.Client(timeout=10.0, follow_redirects=False) as client:
-            for login_path in candidate_paths:
+            for raw_login_path in candidate_paths:
+                login_path = (
+                    raw_login_path
+                    if raw_login_path.startswith("/")
+                    else f"/{raw_login_path}"
+                )
+                try:
+                    raw_probe = PlannedProbe(
+                        method="POST",
+                        path=login_path,
+                        body=body_variants[0],
+                        purpose="codex login",
+                    )
+                except ValueError as exc:
+                    return {"blocked": True, "reason": f"登录路径校验失败：{exc}"}
                 url = f"{target}{login_path}"
                 if not target_is_authorized(url, scopes):
                     continue
+                # 登录接口本身含 password 字段，不能因字段名触发 credential_write L3 审批；
+                # 但携带其他任何风险信号（注入/XSS/命令/路径穿越等，含 totp）仍必须走 L3 门禁。
+                non_cred_signals = set(request_risk_signals(raw_probe)) - {"credential_write"}
+                guard_probe = (
+                    raw_probe
+                    if non_cred_signals
+                    else PlannedProbe(
+                        method="POST",
+                        path=login_path,
+                        body={"username": "operator"},
+                        purpose="codex login",
+                    )
+                )
+                allowed, block_reason = evaluate_http_probe_guard(
+                    task, guard_probe, tool_id="http-probe", extra_headers=login_headers
+                )
+                if not allowed:
+                    return block_reason
                 for body_variant in body_variants:
                     try:
                         resp = client.post(url, json=body_variant, headers=login_headers)
@@ -573,15 +1076,11 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                         response_truncated=False,
                         duration_ms=0,
                         content_type=resp.headers.get("content-type", ""),
-                        request_headers={"authorization": "<redacted>"}
-                        if totp
-                        else {},
+                        request_headers={"content-type": "application/json"},
                         request_body=json.dumps(body_variant, ensure_ascii=False),
                     )
                     data: Any = {}
-                    if resp.headers.get("content-type", "").startswith(
-                        "application/json"
-                    ):
+                    if resp.headers.get("content-type", "").startswith("application/json"):
                         try:
                             data = resp.json()
                         except ValueError:
@@ -640,20 +1139,47 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             token_match = _PATH_TOKEN.search(endpoint)
             match_path = token_match.group(0) if token_match else endpoint
         match_path = match_path.rstrip("。.;；")
-        matched: dict[str, Any] | None = None
-        if match_path:
-            for row in reversed(_codex_traffic(task_id)):
+        traffic_rows = _codex_traffic(task_id)
+        traffic_by_id = {str(row.get("id")): row for row in traffic_rows}
+        exchange_arg = str(args.get("exchange_id") or "").strip()
+        if not exchange_arg and isinstance(args.get("reproduction"), dict):
+            steps = (args["reproduction"] or {}).get("steps") or []
+            for step in steps if isinstance(steps, list) else []:
+                if isinstance(step, dict) and step.get("exchange_id"):
+                    exchange_arg = str(step["exchange_id"])
+                    break
+        matched: dict[str, Any] | None = traffic_by_id.get(exchange_arg)
+        method_arg = str(args.get("method") or "").upper()
+        raw_method_match = re.match(
+            r"^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+",
+            raw_endpoint.strip(),
+            flags=re.IGNORECASE,
+        )
+        if not method_arg and raw_method_match:
+            method_arg = raw_method_match.group(1).upper()
+        if matched is None and match_path:
+            for row in reversed(traffic_rows):
+                path = urlsplit(str(row.get("url") or "")).path or "/"
+                if not _template_matches_path(match_path, path):
+                    continue
+                if method_arg and str(row.get("method") or "").upper() != method_arg:
+                    continue
+                matched = row
+                break
+        if matched is None and match_path and method_arg:
+            for row in reversed(traffic_rows):
                 path = urlsplit(str(row.get("url") or "")).path or "/"
                 if _template_matches_path(match_path, path):
                     matched = row
                     break
         exchange_id = str(matched.get("id") or "") if matched else ""
+        matched_headers = matched.get("response_headers") if matched else None
         evidence = {
             "evidence_kind": "web",
             "method": matched.get("method", "") if matched else "",
             "url": matched.get("url", raw_endpoint) if matched else raw_endpoint,
             "status": int(matched.get("response_status") or 0) if matched else 0,
-            "headers": {},
+            "headers": dict(matched_headers) if isinstance(matched_headers, dict) else {},
             "verification": str(args.get("evidence", "")),
             "traffic_exchange_id": exchange_id,
             "engine": "codex",
@@ -690,6 +1216,42 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "has_evidence": bool(exchange_id),
             "matched_exchange": exchange_id,
         }
+    if name == "knowledge_query":
+        domains = args.get("domains")
+        domain_tuple = (
+            tuple(str(value) for value in domains)
+            if isinstance(domains, list)
+            else ()
+        )
+        lookup_values = (
+            str(args.get("product") or ""),
+            str(args.get("version") or ""),
+            str(args.get("cwe") or ""),
+            str(args.get("text") or ""),
+        )
+        if not any(value.strip() for value in lookup_values):
+            return {
+                "error": "knowledge_query 至少需要 product、version、cwe、text 之一"
+            }
+        return resolve_stage_knowledge(
+            role_id="vulnerability_research",
+            stage_id="research",
+            product=lookup_values[0],
+            version=lookup_values[1],
+            cwe=lookup_values[2],
+            text=lookup_values[3],
+            limit=max(1, min(int(args.get("limit") or 5), 8)),
+            queries=(
+                KnowledgeQuerySpec(
+                    product=lookup_values[0],
+                    version=lookup_values[1],
+                    cwe=lookup_values[2],
+                    text=lookup_values[3],
+                    limit=max(1, min(int(args.get("limit") or 5), 8)),
+                    domains=domain_tuple,
+                ),
+            ),
+        )
     if name == "get_state":
         traffic = _codex_traffic(task_id)
         findings = [
@@ -714,6 +1276,17 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             if len(endpoints) >= 40:
                 break
         profile_sessions = _profile_sessions(task)
+        sandbox_runs = [
+            {
+                "id": execution["id"],
+                "status": execution["status"],
+                "exit_code": execution["exit_code"],
+                "duration_ms": execution["duration_ms"],
+                "output_path": execution["output_path"],
+            }
+            for execution in list_tool_executions(task_id)
+            if execution["tool_id"] == "sandbox-exec"
+        ][-10:]
         session_list = [
             {
                 "session": session_id,
@@ -731,6 +1304,7 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "traffic_count": len(traffic),
             "endpoints": endpoints,
             "sessions": session_list,
+            "sandbox_runs": sandbox_runs,
             "findings": [
                 {
                     "title": f.get("title"),

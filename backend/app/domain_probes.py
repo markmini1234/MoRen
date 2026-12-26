@@ -243,10 +243,39 @@ def build_domain_probes(
     probes: list[PlannedProbe] = []
     seen: set[str] = set()
     path_field_seen: set[str] = set()
-    injection_user_pending = True
+    injection_user_pending = any(
+        isinstance(op, dict)
+        and any(
+            isinstance(param, dict)
+            and str(param.get("location") or "").lower() == "path"
+            and any(
+                marker in str(param.get("name") or "").lower()
+                for marker in ("user", "login", "name", "account")
+            )
+            and bool(known_values.get(str(param.get("name") or "").strip().lower()))
+            for param in (op.get("parameters") or [])
+        )
+        for op in operations
+    )
     takeover_seen = False
     seeded_index = 1
-    budget = {"access_control": 6, "injection": 6, "other": 2}
+    quota_total = max(max_probes, 12)
+    budget = {
+        "access_control": max(8, int(quota_total * 0.4)),
+        "injection": max(8, int(quota_total * 0.4)),
+        "other": max(4, quota_total - max(8, int(quota_total * 0.4)) - max(8, int(quota_total * 0.4))),
+    }
+    _DOMAIN_ALIASES = {
+        "auth": "access_control",
+        "auth_session": "access_control",
+        "authorization": "access_control",
+        "mass_assignment": "access_control",
+        "file": "file_deserialization",
+        "upload": "file_deserialization",
+        "deserialization": "file_deserialization",
+        "logic": "business_logic",
+    }
+    wanted = {_DOMAIN_ALIASES.get(item, item) for item in wanted}
 
     def append(
         raw_control: dict[str, Any],
@@ -344,8 +373,6 @@ def build_domain_probes(
             *body_fields,
         ]
         if "injection" in wanted and focus in {"", "injection"}:
-            if method not in {"GET", "HEAD"}:
-                return
             path_field = next(
                 (
                     str(item["name"])
@@ -371,53 +398,77 @@ def build_domain_probes(
                 path_field = ""
             if path_field:
                 path_control = _operation_path_value(
-                    operation,
-                    path_field,
-                    known_values,
+                    operation, path_field, known_values
                 )
-                if path_control in path_field_seen:
-                    return
-                path_field_seen.add(path_control)
-                if any(
-                    marker in path_field.lower()
-                    for marker in ("user", "login", "name", "account")
-                ):
-                    injection_user_pending = False
-                path_variants = _request_variants(
-                    operation,
-                    path_field,
-                    path_control,
-                    f"{path_control}{PATH_INJECTION_VALUE}",
+                if path_control and path_control not in path_field_seen:
+                    path_field_seen.add(path_control)
+                    path_variants = _request_variants(
+                        operation,
+                        path_field,
+                        path_control,
+                        f"{path_control}{PATH_INJECTION_VALUE}",
+                    )
+                    if path_variants:
+                        if any(
+                            marker in path_field.lower()
+                            for marker in ("user", "login", "name", "account")
+                        ):
+                            injection_user_pending = False
+                        append(
+                            path_variants[0],
+                            path_variants[1],
+                            validation_kind="error_signature",
+                            path_variant=True,
+                            purpose=(
+                                f"验证 {method} {path} 路径参数 {path_field} 的报错注入边界"
+                            ),
+                        )
+            marker_fields = [
+                name for name in field_names
+                if not _field_match(name, URL_FIELD_MARKERS)
+                and name not in {path_field}
+            ]
+            for field_name in marker_fields[:2]:
+                variants = _request_variants(
+                    operation, field_name, "probe", "{{PROBE_NONCE}}"
                 )
-                if path_variants:
+                if variants:
                     append(
-                        path_variants[0],
-                        path_variants[1],
-                        validation_kind="error_signature",
-                        path_variant=True,
+                        variants[0],
+                        variants[1],
+                        validation_kind="response_marker",
                         purpose=(
-                            f"验证 {method} {path} 路径参数 "
-                            f"{path_field} 的注入边界"
+                            f"验证 {method} {path} 字段 {field_name} 的输入反射边界"
                         ),
                     )
-            for field_name in field_names:
-                variants = _request_variants(
-                    operation,
-                    field_name,
-                    "probe",
-                    "{{PROBE_NONCE}}",
+            for error_candidate in marker_fields[:4]:
+                err_variants = _request_variants(
+                    operation, error_candidate, "probe1", "probe1'"
                 )
-                if not variants:
-                    continue
-                append(
-                    variants[0],
-                    variants[1],
-                    validation_kind="response_marker",
-                    purpose=(
-                        f"验证 {method} {path} 字段 {field_name} 的输入反射/注入边界"
-                    ),
+                if err_variants:
+                    append(
+                        err_variants[0],
+                        err_variants[1],
+                        validation_kind="error_signature",
+                        purpose=(
+                            f"验证 {method} {path} 字段 {error_candidate} 的 SQL 报错注入边界"
+                        ),
+                    )
+                true_variants = _request_variants(
+                    operation, error_candidate, "probe1", "probe1' AND '1'='1"
                 )
-                break
+                false_variants = _request_variants(
+                    operation, error_candidate, "probe1", "probe1' AND '1'='2"
+                )
+                if true_variants and false_variants:
+                    append(
+                        false_variants[1],
+                        true_variants[1],
+                        validation_kind="length_delta",
+                        purpose=(
+                            f"验证 {method} {path} 字段 {error_candidate} 的布尔 SQL 盲注差分"
+                        ),
+                    )
         if (
             "access_control" in wanted
             and body_fields

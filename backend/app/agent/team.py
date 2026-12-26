@@ -102,6 +102,7 @@ AGENT_ROLES: tuple[AgentRole, ...] = (
         title="受控利用验证",
         mission="只在授权边界内执行获批的最小影响验证，证明到影响边界即停止，不进入后渗透。",
         actions=(
+            "query_knowledge",
             "controlled_http_probe",
             "approval_gated_test",
             "minimal_poc",
@@ -127,6 +128,7 @@ AGENT_ROLES: tuple[AgentRole, ...] = (
         title="独立证据复核",
         mission="独立检查生产者提交的证据、反证和影响边界，决定候选确认、降级或保持待复核。",
         actions=(
+            "query_knowledge",
             "verify_evidence",
             "adversarial_review",
             "promote_or_downgrade",

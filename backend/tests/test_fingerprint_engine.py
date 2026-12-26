@@ -192,3 +192,97 @@ def test_source_manifest_creates_dependency_fingerprints(tmp_path, monkeypatch) 
         and item["version_match"] == "matched"
         for item in matches
     )
+
+
+def test_fingerprint_matcher_uses_fts_and_preserves_partial_results(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    organization = _configure(tmp_path, monkeypatch)
+    task = store_module.create_task_record(
+        "proj_default",
+        organization["id"],
+        "检查 Juice Shop 指纹",
+        "http://127.0.0.1:3000",
+        organization["scopes"],
+    )
+    store_module.update_task(task["id"], status="COMPLETED", phase="completed")
+    store_module.add_event(
+        task["id"],
+        "tool",
+        "同源侦察完成",
+        "OWASP Juice Shop",
+        {
+            "tool": "http-recon",
+            "title": "OWASP Juice Shop",
+            "body_excerpt": "<title>OWASP Juice Shop</title>",
+            "headers": {},
+        },
+    )
+    item = _active_knowledge_item(
+        external_id="FP-TEST-JUICE",
+        product="OWASP Juice Shop",
+        version_range="",
+        kind="fingerprint",
+    )
+    db_module.execute(
+        """
+        INSERT INTO fingerprint_matchers
+          (knowledge_item_id, engine, match_key, matcher_json, product)
+        VALUES (?, 'fofa', '', ?, ?)
+        """,
+        (
+            item["id"],
+            '{"value":"title==\\"OWASP Juice Shop\\""}',
+            "OWASP Juice Shop",
+        ),
+    )
+
+    state = fingerprint_module.sync_task_fingerprints_state(task["id"])
+
+    assert state["status"] == "complete"
+    assert state["matcher"]["matched_rows"] >= 1
+    assert any(
+        observation["product"] == "OWASP Juice Shop"
+        and observation["source_tool"] == "matcher:fofa"
+        for observation in state["observations"]
+    )
+    fts_count = db_module.fetch_one(
+        "SELECT COUNT(*) AS count FROM fingerprint_matcher_fts"
+    )
+    assert fts_count is not None and fts_count["count"] == 1
+
+    monkeypatch.setattr(
+        fingerprint_module,
+        "_matcher_candidates_with_status",
+        lambda task_id: ([], {"status": "partial", "matched_rows": 0}),
+    )
+    partial = fingerprint_module.sync_task_fingerprints_state(task["id"])
+
+    assert partial["status"] == "partial"
+    assert any(
+        observation["product"] == "OWASP Juice Shop"
+        and observation["source_tool"] == "matcher:fofa"
+        for observation in partial["observations"]
+    )
+
+
+def test_fofa_malformed_nested_quote_does_not_match_common_substring() -> None:
+    context = {
+        "status": 200,
+        "headers": {},
+        "header_text": "",
+        "body": '<form><input content="x"></form>',
+        "title": "OWASP Juice Shop",
+    }
+    malformed = 'body="content="Axous" || body="title="Axous Shareware Shop"'
+
+    assert fingerprint_module._evaluate_matcher(
+        "fofa", {"engine": "fofa", "value": malformed}, context
+    ) is False
+    assert fingerprint_module._evaluate_matcher(
+        "tide", {"engine": "tide", "expr": malformed}, context
+    ) is False
+    assert fingerprint_module._evaluate_matcher(
+        "fofa", {"engine": "fofa", "value": 'title="OWASP Juice Shop"'}, context
+    ) is True

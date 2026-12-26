@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .agent.team import AGENT_ROLES_BY_ID
-from .db import fetch_all
+from .db import fetch_all, fetch_one
 from .fingerprint_engine import match_product_version
 from .knowledge_retrieval import (
     confidence_gate,
@@ -233,6 +233,7 @@ def _reference_list(value: Any) -> list[str]:
 
 
 _SEARCH_CACHE: dict[str, tuple[int, str, str]] = {}
+_FTS_AVAILABLE_CACHE: dict[str, bool] = {}
 
 
 def _prepared_row(row: dict[str, Any]):
@@ -252,6 +253,21 @@ def _prepared_row(row: dict[str, Any]):
     compact = text_l.replace(" ", "")
     _SEARCH_CACHE[key] = (marker, text_l, compact)
     return (row, text_l, compact)
+
+
+def _detail_fts_available() -> bool:
+    from . import config as config_module
+
+    db_key = str(config_module.config.db_path)
+    if db_key in _FTS_AVAILABLE_CACHE:
+        return _FTS_AVAILABLE_CACHE[db_key]
+    row = fetch_one(
+        "SELECT 1 AS present FROM sqlite_master "
+        "WHERE type = 'table' AND name = 'knowledge_detail_fts'"
+    )
+    available = bool(row)
+    _FTS_AVAILABLE_CACHE[db_key] = available
+    return available
 
 
 def query_knowledge(role_id: str, query: KnowledgeQuerySpec) -> dict[str, Any]:
@@ -276,20 +292,95 @@ def query_knowledge(role_id: str, query: KnowledgeQuerySpec) -> dict[str, Any]:
         "version_range, status, version, confidence, source_id, source_url, payload_json"
     )
 
-    def _fetch(kinds):
-        if kinds:
-            placeholders = ",".join("?" * len(kinds))
-            return fetch_all(
-                f"SELECT {_cols} FROM knowledge_items WHERE status='active' "
-                f"AND kind IN ({placeholders}) ORDER BY confidence DESC, updated_at DESC LIMIT 20000",
-                tuple(kinds),
-            )
-        return fetch_all(
-            f"SELECT {_cols} FROM knowledge_items WHERE status='active' "
-            "ORDER BY confidence DESC, updated_at DESC LIMIT 20000"
-        )
+    def _fetch(kinds, terms):
+        text_terms = [term for term in terms[:12] if term.strip()]
+        fts_terms = [
+            cleaned
+            for term in text_terms
+            if len(term.strip()) >= 3
+            for cleaned in (term.replace('"', " ").strip(),)
+            if cleaned
+        ]
 
-    rows = _fetch(sorted(target_kinds) if target_kinds else None)
+        def fetch(use_fts: bool):
+            clauses = ["status = 'active'"]
+            params: list[Any] = []
+            if kinds:
+                placeholders = ",".join("?" * len(kinds))
+                clauses.append(f"kind IN ({placeholders})")
+                params.extend(sorted(kinds))
+
+            narrowed: list[str] = []
+            if cwe:
+                narrowed.append("UPPER(cwe) = ?")
+                params.append(cwe)
+            if product:
+                product_tokens = [
+                    token for token in re.split(r"[^a-z0-9]+", product)
+                    if len(token) >= 3
+                ][:3] or [product]
+                per_token = []
+                for token in product_tokens:
+                    pat = f"%{token}%"
+                    per_token.append(
+                        "(LOWER(product) LIKE ? OR LOWER(title) LIKE ? OR LOWER(payload_json) LIKE ?)"
+                    )
+                    params.extend((pat, pat, pat))
+                narrowed.append("(" + " AND ".join(per_token) + ")")
+                if not text and not cwe:
+                    # 产品别名和 affected_products 存在 payload 内，数量很小，
+                    # 保留完整版本候选，避免 SQL 预过滤损失别名召回。
+                    narrowed.append("kind IN ('vulnerability', 'cwe')")
+            if text_terms:
+                if use_fts and fts_terms:
+                    fts_query = " OR ".join(
+                        f'"{term}"' for term in fts_terms
+                    )
+                    narrowed.append(
+                        "rowid IN ("
+                        "SELECT rowid FROM knowledge_detail_fts "
+                        "WHERE knowledge_detail_fts MATCH ?"
+                        ")"
+                    )
+                    params.append(fts_query)
+                    short_terms = [
+                        term for term in text_terms if len(term) < 3
+                    ]
+                    for term in short_terms:
+                        pattern = f"%{term}%"
+                        narrowed.append(
+                            "("
+                            "LOWER(title) LIKE ? OR LOWER(summary) LIKE ? "
+                            "OR LOWER(product) LIKE ?"
+                            ")"
+                        )
+                        params.extend((pattern, pattern, pattern))
+                else:
+                    for term in text_terms:
+                        pattern = f"%{term}%"
+                        narrowed.append(
+                            "("
+                            "LOWER(title) LIKE ? OR LOWER(summary) LIKE ? OR "
+                            "LOWER(product) LIKE ? OR LOWER(payload_json) LIKE ?"
+                            ")"
+                        )
+                        params.extend((pattern, pattern, pattern, pattern))
+            if narrowed:
+                clauses.append("(" + " OR ".join(narrowed) + ")")
+            return fetch_all(
+                f"SELECT {_cols} FROM knowledge_items WHERE "
+                + " AND ".join(clauses)
+                + " ORDER BY confidence DESC, updated_at DESC LIMIT 20000",
+                tuple(params),
+            )
+
+        if text and fts_terms and _detail_fts_available():
+            fast_rows = fetch(use_fts=True)
+            if len(fast_rows) >= 20:
+                return fast_rows
+        return fetch(use_fts=False)
+
+    rows = _fetch(sorted(target_kinds) if target_kinds else None, base_terms)
     prepared_base = [_prepared_row(row) for row in rows]
 
     def build_item(row: dict[str, Any], payload: dict[str, Any], score: float,
@@ -302,7 +393,20 @@ def query_knowledge(role_id: str, query: KnowledgeQuerySpec) -> dict[str, Any]:
         )
         if not isinstance(required_evidence, list):
             required_evidence = [required_evidence]
-        encoded = json.dumps(payload, ensure_ascii=False)
+        payload_lines: list[str] = []
+        payloads = payload.get("payloads")
+        if isinstance(payloads, list) and payloads:
+            payload_lines.append(
+                "载荷: " + " | ".join(str(value)[:200] for value in payloads[:8])
+            )
+        steps = payload.get("steps") or payload.get("check_steps")
+        if isinstance(steps, list) and steps:
+            payload_lines.append(
+                "步骤: " + " -> ".join(str(value)[:200] for value in steps[:6])
+            )
+        if not payload_lines:
+            payload_lines.append(json.dumps(payload, ensure_ascii=False)[:1000])
+        excerpt = "\n".join(payload_lines)[:1200]
         kind = row["kind"]
         return {
             "id": row["id"],
@@ -333,7 +437,7 @@ def query_knowledge(role_id: str, query: KnowledgeQuerySpec) -> dict[str, Any]:
             ][:8],
             "false_positive_notes": _reference_list(payload.get("false_positive_notes")),
             "references": _reference_list(payload.get("references")),
-            "payload_excerpt": encoded[:1200] if not required_evidence else "",
+            "payload_excerpt": excerpt,
             "nuclei_tags": [
                 str(tag).strip().lower()
                 for tag in (payload.get("nuclei_tags") or [])
@@ -402,7 +506,10 @@ def query_knowledge(role_id: str, query: KnowledgeQuerySpec) -> dict[str, Any]:
         merged: dict[str, tuple[float, dict[str, Any], Any, str]] = {
             row["id"]: (score, row, vm, pm) for score, row, vm, pm in candidates
         }
-        prepared_all = [_prepared_row(row) for row in _fetch(None)]
+        prepared_all = [
+            _prepared_row(row)
+            for row in _fetch(None, expanded_terms)
+        ]
         for score, row, vm, pm in collect(prepared_all, expanded_terms, False):
             previous = merged.get(row["id"])
             if previous is None or score > previous[0]:
@@ -416,6 +523,8 @@ def query_knowledge(role_id: str, query: KnowledgeQuerySpec) -> dict[str, Any]:
         ),
         reverse=True,
     )
+    if len(candidates) > 240:
+        candidates = candidates[:240]
     query_terms = _retrieval_tokenize(
         text or " ".join(v for v in (cwe, product, version) if v)
     )

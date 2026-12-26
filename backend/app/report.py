@@ -6,6 +6,10 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .candidate_queue import reconcile_findings
+from .detection_engineering import (
+    build_finding_detection_guidance,
+    build_report_detection_engineering,
+)
 
 
 def safe_code_fence(content: str) -> str:
@@ -191,6 +195,37 @@ def render_markdown_report(
     limitations = (task.get("coverage") or {}).get("limitations", [])
     if limitations:
         lines.extend(f"- 覆盖限制：{item}" for item in limitations)
+    detection_eng = build_report_detection_engineering(confirmed)
+    if detection_eng["rules"]:
+        lines.extend(
+            [
+                "",
+                "## 防御与检测工程建议（ATT&CK / 日志排查 / Sigma 规则草稿）",
+                "",
+                "| ATT&CK 技术 | 战术 | 关联已确认发现数 |",
+                "| --- | --- | --- |",
+            ]
+        )
+        for tech in detection_eng["attack_coverage"]:
+            lines.append(
+                f"| `{tech['technique_id']}` {tech['technique_name']} | {tech['tactic']} | {len(tech['finding_ids'])} |"
+            )
+        lines.append("")
+        for rule in detection_eng["rules"]:
+            lines.extend(
+                [
+                    f"### {rule['title']}（`{rule['endpoint']}` · `{rule['attack']['technique_id']}`）",
+                    "",
+                    f"- **WAF / 防护建议**：{rule['waf_advice']}",
+                    *(f"- **日志排查要点**：{sig}" for sig in rule["hunting_signals"]),
+                    "",
+                    "```yaml",
+                    rule["sigma_rule_yaml"],
+                    "```",
+                    "",
+                ]
+            )
+
     lines.extend(
         [
             "",
@@ -627,6 +662,32 @@ def render_ledger_markdown_report(
           "- 扩大资产/接口覆盖并持续监控。",
           ""]
 
+    ledger_detection = build_report_detection_engineering(confirmed)
+    if ledger_detection["rules"]:
+        L += [
+            "# 九（附）、防御与检测工程建议（ATT&CK / Sigma 草稿）",
+            "",
+            "| ATT&CK 技术 | 战术 | 关联已确认发现数 |",
+            "| --- | --- | --- |",
+        ]
+        for tech in ledger_detection["attack_coverage"]:
+            L.append(
+                f"| `{tech['technique_id']}` {tech['technique_name']} | {tech['tactic']} | {len(tech['finding_ids'])} |"
+            )
+        L.append("")
+        for rule in ledger_detection["rules"][:12]:
+            L += [
+                f"## {rule['title']}（`{rule['endpoint']}` · `{rule['attack']['technique_id']}`）",
+                "",
+                f"- **WAF / 防护建议**：{rule['waf_advice']}",
+                *(f"- **日志排查要点**：{sig}" for sig in rule["hunting_signals"]),
+                "",
+                "```yaml",
+                rule["sigma_rule_yaml"],
+                "```",
+                "",
+            ]
+
     # ---- 十、附录 ----
     L += ["# 十、附录", "",
           "- A. 完整资产清单：见 3.1；",
@@ -656,6 +717,14 @@ def render_json_report(
 ) -> dict[str, Any]:
     gated = reconcile_findings(findings)
     shots = attachments or {}
+    confirmed_with_detection = [
+        {
+            **finding,
+            "detection_guidance": build_finding_detection_guidance(finding),
+        }
+        for finding in gated["confirmed"]
+    ]
+    detection_engineering = build_report_detection_engineering(gated["confirmed"])
     return {
         "schema_version": "1.0",
         "task": {
@@ -678,8 +747,9 @@ def render_json_report(
             "scopes": organization["scopes"],
         },
         "tool_executions": tool_executions or [],
-        "findings": gated["confirmed"],
+        "findings": confirmed_with_detection,
         "unconfirmed_findings": gated["unconfirmed"],
+        "detection_engineering": detection_engineering,
         "attachments": {
             str(finding["id"]): shots[str(finding["id"])]
             for finding in gated["confirmed"]
@@ -709,13 +779,22 @@ def render_sarif_report(
     }
     for finding in reconcile_findings(findings)["confirmed"]:
         rule_id = finding["cwe"] or finding["category"]
+        guidance = build_finding_detection_guidance(finding)
+        rule_tags = list(
+            dict.fromkeys(
+                [
+                    *([finding["cwe"]] if finding["cwe"] else []),
+                    *guidance["attack"]["tags"],
+                ]
+            )
+        )
         rules.setdefault(
             rule_id,
             {
                 "id": rule_id,
                 "name": finding["title"],
                 "shortDescription": {"text": finding["category"]},
-                "properties": {"tags": [finding["cwe"]] if finding["cwe"] else []},
+                "properties": {"tags": rule_tags},
             },
         )
         evidence = finding["evidence"]

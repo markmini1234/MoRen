@@ -8,6 +8,7 @@ from .agent.request_policy import (
 )
 from .agent.request_spec import PlannedProbe
 from .agent.scanner import FetchedPage, run_probes
+from .scope import validate_safe_path
 
 
 SOFT_404_BASELINE = "/__aipentest_soft_404_probe__"
@@ -108,14 +109,20 @@ async def discover_paths(
         }
     known = known_paths or set()
     deferred: list[str] = []
+    usable_seeds: list[str] = []
+    for seed in seed_paths or []:
+        raw_seed = str(seed)
+        if not raw_seed.startswith("/"):
+            continue
+        try:
+            validate_safe_path(raw_seed)
+        except ValueError:
+            continue
+        usable_seeds.append(raw_seed)
     candidates = list(
         dict.fromkeys(
             [
-                *[
-                    path
-                    for path in (seed_paths or [])
-                    if str(path).startswith("/")
-                ],
+                *usable_seeds,
                 *PATH_WORDLIST,
             ]
         )

@@ -7,10 +7,15 @@ import argparse
 import json
 import re
 import sqlite3
+import sys
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "backend"))
+
+from app.fingerprint_engine import _matcher_tokens  # noqa: E402
+
 SUPPORTED = {
     "favicon",
     "wappalyzer",
@@ -111,6 +116,29 @@ def main() -> None:
                     batch,
                 )
                 total += len(batch)
+            connection.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS fingerprint_matcher_fts USING fts5(
+                  tokens,
+                  tokenize='unicode61'
+                )
+                """
+            )
+            connection.execute("DELETE FROM fingerprint_matcher_fts")
+            connection.executemany(
+                "INSERT INTO fingerprint_matcher_fts(rowid, tokens) VALUES (?, ?)",
+                (
+                    (
+                        int(matcher_id),
+                        " ".join(
+                            _matcher_tokens(str(matcher_json or ""))
+                        ),
+                    )
+                    for matcher_id, matcher_json in connection.execute(
+                        "SELECT id, matcher_json FROM fingerprint_matchers ORDER BY id"
+                    )
+                ),
+            )
             print(f"done: {total} executable matchers indexed")
     finally:
         connection.close()

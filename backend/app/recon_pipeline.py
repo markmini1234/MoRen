@@ -6,13 +6,14 @@ from typing import Any
 
 import httpx
 
+from .agent.browser_probe import browser_probe_available, run_browser_recon
 from .agent.scanner import run_recon
 from .api_recon import run_static_api_recon
 from .domain_recon import discover_domain_surface
-from .fingerprint_engine import sync_task_fingerprints
+from .fingerprint_engine import sync_task_fingerprints_state
 from .hypothesis_engine import build_task_hypotheses
 from .learning_engine import build_task_learning
-from .path_recon import discover_paths
+from .path_recon import MAX_PATH_PROBES, discover_paths
 from .session_auth import login_auth_profile
 from .source_store import get_auth_profile_secret
 from .store import (
@@ -222,7 +223,7 @@ async def run_recon_pipeline(
     task: dict[str, Any],
     target: str,
     *,
-    max_requests: int = 24,
+    max_requests: int = 0,
 ) -> dict[str, Any]:
     """Shared recon chain for Agent Loop and Codex main-agent runs."""
     task_id = task["id"]
@@ -265,7 +266,7 @@ async def run_recon_pipeline(
         api_result = await run_static_api_recon(
             target,
             scopes,
-            max_requests=min(8, max(1, max_requests)),
+            max_requests=max_requests if max_requests > 0 else 40,
         )
     except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as exc:
         limitations.append(f"API Recon 失败：{exc}")
@@ -280,7 +281,7 @@ async def run_recon_pipeline(
             auth_api = await run_static_api_recon(
                 target,
                 scopes,
-                max_requests=6,
+                max_requests=min(30, max_requests) if max_requests > 0 else 24,
                 headers=primary_headers,
             )
             api_result = merge_api_recon_surfaces(api_result, auth_api)
@@ -288,13 +289,50 @@ async def run_recon_pipeline(
             limitations.append(f"认证态 API Recon 失败：{exc}")
             api_result["auth_surface"] = {"enabled": True, "error": str(exc)}
 
+    browser_result: dict[str, Any] = {
+        "enabled": False,
+        "status": "unavailable",
+        "pages_visited": 0,
+        "endpoints": [],
+        "routes": [],
+        "console_errors": [],
+        "blocked_requests": 0,
+    }
+    if browser_probe_available():
+        try:
+            raw_browser = await run_browser_recon(
+                target,
+                scopes,
+                headers=primary_headers or None,
+                max_pages=3,
+            )
+            browser_result = {
+                "enabled": True,
+                **{k: v for k, v in raw_browser.items() if k != "findings"},
+                "finding_count": len(raw_browser.get("findings") or []),
+            }
+            merged_endpoints = list(
+                dict.fromkeys(
+                    [
+                        *(api_result.get("endpoints") or []),
+                        *(raw_browser.get("endpoints") or []),
+                        *(raw_browser.get("routes") or []),
+                    ]
+                )
+            )
+            api_result["endpoints"] = merged_endpoints
+        except Exception as exc:
+            limitations.append(f"Playwright 浏览器侦察失败：{exc}")
+            browser_result = {"enabled": True, "status": "failed", "error": str(exc)}
+    coverage["browser_recon"] = browser_result
+
     domain_result: dict[str, Any] = {"status": "disabled", "observations": []}
     if any(scope.strip().startswith(("*.", "http://", "https://")) or "." in scope for scope in scopes):
         try:
             domain_result = await discover_domain_surface(
                 target=target,
                 scopes=scopes,
-                max_hosts=20,
+                max_hosts=100,
             )
         except (httpx.HTTPError, ValueError) as exc:
             limitations.append(f"域名侦察失败：{exc}")
@@ -306,27 +344,65 @@ async def run_recon_pipeline(
         path_result = await discover_paths(
             target=target,
             scopes=scopes,
-            max_requests=min(16, max(2, max_requests - 8)),
+            max_requests=(
+                min(MAX_PATH_PROBES + 1, max(2, max_requests - 8))
+                if max_requests > 0
+                else MAX_PATH_PROBES + 1
+            ),
             known_paths={"/", "/robots.txt", *base.discovered_paths},
             seed_paths=list(api_result.get("endpoints") or []),
             headers=primary_headers,
         )
         discovered_paths = list(path_result.get("discovered_paths") or [])
-        coverage["path_recon"] = {"enabled": True, **path_result}
+        coverage["path_recon"] = {
+            "enabled": True,
+            **{
+                key: value
+                for key, value in path_result.items()
+                if key != "pages"
+            },
+        }
     except (httpx.HTTPError, RuntimeError, ValueError) as exc:
         limitations.append(f"主动路径发现失败：{exc}")
         coverage["path_recon"] = {"enabled": True, "status": "failed", "error": str(exc)}
     coverage["limitations"] = limitations
 
+    observed_hosts = [
+        item
+        for item in domain_result.get("observations") or []
+        if isinstance(item, dict) and item.get("in_scope")
+    ]
+    authenticated_base_status = int(auth_base_surface.get("status") or 0)
+    has_continuing_surface = bool(
+        base.discovered_paths
+        or discovered_paths
+        or api_result.get("endpoints")
+        or observed_hosts
+        or 200 <= authenticated_base_status < 400
+    )
+    blocked_by_403 = base.base.status == 403 and not has_continuing_surface
+    if blocked_by_403:
+        limitations.append(
+            "目标首页返回 HTTP 403，且未发现可继续的授权入口；"
+            "可能被 WAF、User-Agent 或 IP 策略拦截，已停止后续研究阶段。"
+        )
+        coverage["limitations"] = limitations
+
+    event_title = "统一侦察受阻" if blocked_by_403 else "统一侦察完成"
     add_event(
         task_id,
         "tool",
-        "统一侦察完成",
+        event_title,
         (
             f"HTTP {base.base.status} · 标题 {base.title or '无'} · "
             f"{len(api_result.get('endpoints') or [])} 个 API 路径 · "
             f"{len(discovered_paths)} 个主动路径 · "
             f"{len(domain_result.get('observations') or [])} 个域名主机"
+            + (
+                "；未发现可继续的授权入口"
+                if blocked_by_403
+                else ""
+            )
         ),
         {
             "tool": "http-recon",
@@ -347,15 +423,58 @@ async def run_recon_pipeline(
             },
         },
     )
-    update_task(task_id, coverage=coverage)
-    sync_task_fingerprints(task_id)
-    build_task_graph(task_id)
+    fingerprint_sync = sync_task_fingerprints_state(task_id)
+    matcher_state = fingerprint_sync.get("matcher") or {}
+    coverage["fingerprint_sync"] = {
+        "status": fingerprint_sync.get("status") or "complete",
+        **matcher_state,
+    }
+    if coverage["fingerprint_sync"]["status"] != "complete":
+        coverage["limitations"].append(
+            "指纹索引只完成部分匹配或执行失败，未命中不能视为无指纹"
+        )
+    hypotheses: list[dict[str, Any]] = []
+    hypothesis_error = ""
+    try:
+        hypotheses = build_task_hypotheses(task_id)
+    except (RuntimeError, ValueError, OSError) as exc:
+        logger.exception("任务 %s 的假设生成失败", task_id)
+        hypothesis_error = str(exc)[:300]
+        limitations.append(f"漏洞假设生成失败：{hypothesis_error}")
+    coverage["hypotheses"] = {
+        "count": len(hypotheses),
+        "status": "failed" if hypothesis_error else "completed",
+        **({"error": hypothesis_error} if hypothesis_error else {}),
+    }
+    learning_error = ""
     try:
         build_task_learning(task_id)
-    except Exception:
-        logger.exception("任务 %s 的假设或学习记录生成失败", task_id)
-        limitations.append("假设或学习记录生成失败，详见服务日志")
-    sync_agent_surface_graph(task, list(api_result.get("endpoints") or []))
+    except (RuntimeError, ValueError, OSError) as exc:
+        logger.exception("任务 %s 的学习记录生成失败", task_id)
+        learning_error = str(exc)[:300]
+        limitations.append(f"学习记录生成失败：{learning_error}")
+    coverage["learning"] = {
+        "status": "failed" if learning_error else "completed",
+        **({"error": learning_error} if learning_error else {}),
+    }
+    coverage["limitations"] = list(dict.fromkeys(limitations))
+    update_task(task_id, coverage=coverage)
+    build_task_graph(task_id)
+    graph_surfaces = list(
+        dict.fromkeys(
+            [
+                *list(api_result.get("endpoints") or []),
+                *discovered_paths,
+                *list(base.discovered_paths or []),
+            ]
+        )
+    )
+    sync_agent_surface_graph(task, graph_surfaces)
+    if blocked_by_403:
+        raise RuntimeError(
+            "统一侦察失败：目标首页返回 HTTP 403，且未发现可继续的授权入口；"
+            "可能被 WAF、User-Agent 或 IP 策略拦截。"
+        )
 
     return {
         "base": base,
@@ -367,5 +486,6 @@ async def run_recon_pipeline(
         "headers_by_profile": headers_by_profile,
         "coverage": coverage,
         "operations": list(api_result.get("operations") or []),
+        "hypotheses": hypotheses,
         "endpoints": list(api_result.get("endpoints") or []),
     }
