@@ -132,6 +132,14 @@ export interface Finding {
   project_id: string;
   organization_id: string;
   title: string;
+  title_zh?: string;
+  title_en?: string;
+  type_zh?: string;
+  type_en?: string;
+  task_name?: string;
+  task_mode?: string;
+  occurrence_count?: number;
+  first_seen_at?: string;
   severity: Severity;
   status: FindingStatus;
   category: string;

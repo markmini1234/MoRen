@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { ChevronRight, Download, FileSearch, Filter, Search } from "lucide-react";
 import { endpoints } from "../api";
 import { PageHeader } from "../components/PageHeader";
-import { findingStatusLabel, severityMeta } from "../labels";
+import { findingStatusLabel, formatDate, severityMeta } from "../labels";
 import { InventoryContent } from "./MorePages";
 import type { Finding, FindingStatus, Overview, Severity, TaskDetail } from "../types";
 
@@ -12,6 +12,7 @@ interface FindingsPageProps {
   overview: Overview;
   activeTask: TaskDetail | null;
   onOpenFinding: (finding: Finding) => void;
+  onSelectTask?: (taskId: string) => void;
 }
 
 const severities: Severity[] = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"];
@@ -22,7 +23,12 @@ export function FindingsPage({
   findings,
   overview,
   onOpenFinding,
+  onSelectTask,
 }: FindingsPageProps) {
+  const [lang, setLang] = useState<"zh" | "en">(() => {
+    const saved = window.localStorage.getItem("aipentest_lang");
+    return saved === "en" ? "en" : "zh";
+  });
   const [pagedFindings, setPagedFindings] = useState(findings);
   const [total, setTotal] = useState(overview.findings_total);
   const [severity, setSeverity] = useState<string>("ALL");
@@ -38,6 +44,27 @@ export function FindingsPage({
 
   const hasMore = pagedFindings.length < total;
   const distributionTotal = Math.max(overview.findings_total, 1);
+
+  function toggleLang(next: "zh" | "en") {
+    setLang(next);
+    window.localStorage.setItem("aipentest_lang", next);
+    document.documentElement.lang = next === "en" ? "en" : "zh-CN";
+  }
+
+  function displayTitle(finding: Finding): string {
+    return lang === "en"
+      ? finding.title_en || finding.title
+      : finding.title_zh || finding.title;
+  }
+
+  function displaySubtitle(finding: Finding): string {
+    const typeLabel = lang === "en" ? finding.type_en : finding.type_zh;
+    const parts: string[] = [];
+    if (finding.cwe) parts.push(finding.cwe);
+    if (typeLabel && typeLabel !== finding.cwe) parts.push(typeLabel);
+    if (finding.source) parts.push(finding.source);
+    return parts.join(" · ") || finding.category || finding.source;
+  }
 
   useEffect(() => {
     const orgChanged = orgRef.current !== organizationId;
@@ -164,24 +191,42 @@ export function FindingsPage({
         title="成果与资产"
         description="统一管理去重后的漏洞清单与资产指纹；每次任务的原始证据仍然完整保留。"
         actions={
-          organizationId ? (
-            <a
-              className="btn btn-gold"
-              href={`/api/organizations/${organizationId}/findings-report${
-                (() => {
-                  const params = new URLSearchParams();
-                  if (applied.severity !== "ALL") params.set("severity", applied.severity);
-                  if (applied.status !== "ALL") params.set("status", applied.status);
-                  if (applied.query) params.set("query", applied.query);
-                  const qs = params.toString();
-                  return qs ? `?${qs}` : "";
-                })()
-              }`}
-            >
-              <Download size={15} />
-              导出 Markdown 报告
-            </a>
-          ) : undefined
+          <div className="findings-header-actions">
+            <div className="lang-switch" role="group" aria-label="命名语言">
+              <button
+                type="button"
+                className={lang === "zh" ? "active" : ""}
+                onClick={() => toggleLang("zh")}
+              >
+                中文规范
+              </button>
+              <button
+                type="button"
+                className={lang === "en" ? "active" : ""}
+                onClick={() => toggleLang("en")}
+              >
+                EN
+              </button>
+            </div>
+            {organizationId ? (
+              <a
+                className="btn btn-gold"
+                href={`/api/organizations/${organizationId}/findings-report${
+                  (() => {
+                    const params = new URLSearchParams();
+                    if (applied.severity !== "ALL") params.set("severity", applied.severity);
+                    if (applied.status !== "ALL") params.set("status", applied.status);
+                    if (applied.query) params.set("query", applied.query);
+                    const qs = params.toString();
+                    return qs ? `?${qs}` : "";
+                  })()
+                }`}
+              >
+                <Download size={15} />
+                导出 Markdown 报告
+              </a>
+            ) : null}
+          </div>
         }
       />
 
@@ -301,25 +346,65 @@ export function FindingsPage({
               <span>风险</span>
               <span>发现</span>
               <span>位置</span>
+              <span>来源任务与时间</span>
               <span>状态</span>
               <span />
             </div>
             {pagedFindings.map((finding) => (
-              <button className="finding-row" key={finding.id} onClick={() => onOpenFinding(finding)}>
+              <div
+                className="finding-row"
+                key={finding.id}
+                role="button"
+                tabIndex={0}
+                onClick={() => onOpenFinding(finding)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    onOpenFinding(finding);
+                  }
+                }}
+              >
                 <span>
                   <i className={`severity-badge ${finding.severity.toLowerCase()}`}>
                     {severityMeta[finding.severity].label}
                   </i>
                 </span>
                 <span className="finding-main">
-                  <strong>{finding.title}</strong>
-                  <small>
-                    {finding.cwe || finding.category} · {finding.source}
-                  </small>
+                  <strong title={finding.title}>{displayTitle(finding)}</strong>
+                  <small>{displaySubtitle(finding)}</small>
                 </span>
                 <span className="endpoint-cell">
                   <code>{finding.endpoint}</code>
                   <small>{finding.asset.replace(/^https?:\/\//, "")}</small>
+                </span>
+                <span className="finding-task-cell">
+                  <span className="finding-task-top">
+                    {onSelectTask && finding.task_id ? (
+                      <button
+                        type="button"
+                        className="finding-task-link"
+                        title={`跳转至任务 ${finding.task_id}`}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onSelectTask(finding.task_id);
+                        }}
+                      >
+                        {finding.task_name || `任务 #${finding.task_id.slice(-6)}`}
+                      </button>
+                    ) : (
+                      <span className="finding-task-name">
+                        {finding.task_name || `任务 #${finding.task_id.slice(-6)}`}
+                      </span>
+                    )}
+                    {(finding.occurrence_count ?? 1) > 1 && (
+                      <em className="finding-occ-badge" title={`在 ${finding.occurrence_count} 次任务中均命中`}>
+                        ×{finding.occurrence_count}
+                      </em>
+                    )}
+                  </span>
+                  <small title={finding.first_seen_at ? `首次发现：${formatDate(finding.first_seen_at)}` : undefined}>
+                    {formatDate(finding.created_at)}
+                  </small>
                 </span>
                 <span>
                   <i className={`status-badge ${finding.status.toLowerCase()}`}>
@@ -327,7 +412,7 @@ export function FindingsPage({
                   </i>
                 </span>
                 <ChevronRight size={16} />
-              </button>
+              </div>
             ))}
           </div>
         ) : (

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -20,6 +21,7 @@ from .db import (
     transaction,
 )
 from .evidence import validate_confirmation_evidence
+from .finding_naming import normalize_finding_titles
 from .models import validate_model_configuration
 from .scope import validate_scopes
 from .source_store import (
@@ -94,10 +96,60 @@ def _decode_event(row: dict[str, Any]) -> dict[str, Any]:
     return decode_json_fields(row, ("payload",))
 
 
+_TASK_MODE_LABEL = {
+    "web": "Web",
+    "autonomous": "自主协作",
+    "source": "源码审计",
+    "access": "越权对比",
+    "codex": "Codex",
+    "agent_loop": "Agent",
+    "zap": "ZAP",
+    "strix": "Strix",
+    "shannon": "Shannon",
+    "pentagi": "PentAGI",
+}
+
+
+def _derive_task_name(mode: str, prompt: str, task_id: str) -> str:
+    mode_label = _TASK_MODE_LABEL.get(str(mode or "").lower(), str(mode or "任务"))
+    cleaned = re.sub(r"https?://\S+", "", str(prompt or "")).strip()
+    cleaned = re.sub(r"^目标[:：]?\s*", "", cleaned).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    if cleaned:
+        snippet = cleaned[:18] + ("…" if len(cleaned) > 18 else "")
+        return f"{mode_label} · {snippet}"
+    return f"{mode_label} · #{str(task_id or '')[-6:]}"
+
+
 def _decode_finding(row: dict[str, Any]) -> dict[str, Any]:
     decoded = decode_json_fields(row, ("evidence", "reproduction"))
     if not isinstance(decoded.get("reproduction"), dict):
         decoded["reproduction"] = {}
+    naming = normalize_finding_titles(
+        str(decoded.get("title") or ""),
+        cwe=str(decoded.get("cwe") or ""),
+        category=str(decoded.get("category") or ""),
+        endpoint=str(decoded.get("endpoint") or ""),
+    )
+    decoded["title_zh"] = naming["title_zh"]
+    decoded["title_en"] = naming["title_en"]
+    decoded["type_zh"] = naming["type_zh"]
+    decoded["type_en"] = naming["type_en"]
+    task_mode = str(decoded.pop("task_mode", "") or "")
+    task_prompt = str(decoded.pop("task_prompt", "") or "")
+    decoded.pop("task_target", None)
+    if task_mode or task_prompt:
+        decoded["task_mode"] = task_mode
+        decoded["task_name"] = _derive_task_name(
+            task_mode, task_prompt, str(decoded.get("task_id") or "")
+        )
+    else:
+        decoded["task_mode"] = ""
+        decoded["task_name"] = f"任务 #{str(decoded.get('task_id') or '')[-6:]}"
+    decoded["occurrence_count"] = int(decoded.get("occurrence_count") or 1)
+    decoded["first_seen_at"] = str(
+        decoded.get("first_seen_at") or decoded.get("created_at") or ""
+    )
     return decoded
 
 
@@ -478,7 +530,15 @@ def list_findings_page(
         )
         params.extend([pattern] * 6)
     if deduplicate:
-        conditions = [*clauses, "dedupe_rank = 1"]
+        ranked_clauses = [
+            re.sub(
+                r"\b(task_id|organization_id|severity|status|title|endpoint|cwe|category|asset|id)\b",
+                r"ranked.\1",
+                clause,
+            )
+            for clause in clauses
+        ]
+        conditions = [*ranked_clauses, "ranked.dedupe_rank = 1"]
         where = f"WHERE {' AND '.join(conditions)}"
         count_row = fetch_one(
             f"""
@@ -501,40 +561,62 @@ def list_findings_page(
             f"""
             WITH ranked AS (
               SELECT *,
+                COUNT(*) OVER (PARTITION BY organization_id, fingerprint) AS occurrence_count,
+                MIN(created_at) OVER (PARTITION BY organization_id, fingerprint) AS first_seen_at,
                 ROW_NUMBER() OVER (
-                PARTITION BY organization_id, fingerprint
+                  PARTITION BY organization_id, fingerprint
                   ORDER BY
                     CASE status WHEN 'CONFIRMED' THEN 0 ELSE 1 END,
                     updated_at DESC, created_at DESC, id DESC
                 ) AS dedupe_rank
               FROM findings
             )
-            SELECT * FROM ranked
+            SELECT ranked.*,
+                   t.mode AS task_mode,
+                   t.prompt AS task_prompt,
+                   t.target AS task_target
+            FROM ranked
+            LEFT JOIN tasks AS t ON t.id = ranked.task_id
             {where}
             ORDER BY
-              CASE severity WHEN 'CRITICAL' THEN 0 WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2
+              CASE ranked.severity WHEN 'CRITICAL' THEN 0 WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2
                 WHEN 'LOW' THEN 3 ELSE 4 END,
-              created_at DESC,
-              id DESC
+              ranked.created_at DESC,
+              ranked.id DESC
             LIMIT ? OFFSET ?
             """,
             (*params, limit, offset),
         )
     else:
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        f_clauses = [
+            re.sub(
+                r"\b(task_id|organization_id|severity|status|title|endpoint|cwe|category|asset|id)\b",
+                r"f.\1",
+                clause,
+            )
+            for clause in clauses
+        ]
+        where = f"WHERE {' AND '.join(f_clauses)}" if f_clauses else ""
         count_row = fetch_one(
-            f"SELECT COUNT(*) AS total FROM findings {where}",
+            f"SELECT COUNT(*) AS total FROM findings AS f {where}",
             tuple(params),
         )
         rows = fetch_all(
             f"""
-            SELECT * FROM findings
+            SELECT f.*,
+                   1 AS occurrence_count,
+                   f.created_at AS first_seen_at,
+                   t.mode AS task_mode,
+                   t.prompt AS task_prompt,
+                   t.target AS task_target
+            FROM findings AS f
+            LEFT JOIN tasks AS t ON t.id = f.task_id
             {where}
             ORDER BY
-              CASE severity WHEN 'CRITICAL' THEN 0 WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2
+              CASE f.severity WHEN 'CRITICAL' THEN 0 WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2
                 WHEN 'LOW' THEN 3 ELSE 4 END,
-              created_at DESC,
-              id DESC
+              f.created_at DESC,
+              f.id DESC
             LIMIT ? OFFSET ?
             """,
             (*params, limit, offset),

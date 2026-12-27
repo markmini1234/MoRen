@@ -3072,7 +3072,7 @@ a {
 .finding-row {
   display: grid;
   width: 100%;
-  grid-template-columns: 74px minmax(220px, 1.35fr) minmax(190px, 1fr) 94px 20px;
+  grid-template-columns: 74px minmax(220px, 1.45fr) minmax(165px, 0.95fr) minmax(155px, 0.85fr) 92px 20px;
   align-items: center;
   gap: 12px;
   padding: 11px 12px;
@@ -3083,6 +3083,88 @@ a {
   cursor: pointer;
   text-align: left;
   transition: 130ms ease;
+}
+
+.findings-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.lang-switch {
+  display: inline-flex;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.lang-switch button {
+  padding: 5px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted, #898279);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.lang-switch button.active {
+  background: var(--gold, #b88b3b);
+  color: #fff;
+  font-weight: 600;
+}
+
+.finding-task-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.finding-task-top {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.finding-task-link,
+.finding-task-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: inherit;
+}
+
+.finding-task-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.finding-task-link:hover {
+  color: var(--gold, #b88b3b);
+  text-decoration: underline;
+}
+
+.finding-occ-badge {
+  flex-shrink: 0;
+  padding: 1px 5px;
+  border-radius: 999px;
+  font-style: normal;
+  font-size: 10px;
+  font-weight: 600;
+  background: rgba(184, 139, 59, 0.16);
+  color: var(--gold, #b88b3b);
+}
+
+.finding-task-cell small {
+  font-size: 11px;
+  opacity: 0.78;
 }
 
 .finding-row:last-child {

@@ -641,6 +641,10 @@ export default function App() {
         overview={organizationOverview ?? boot.overview}
         activeTask={activeTask}
         onOpenFinding={setSelectedFinding}
+        onSelectTask={(taskId) => {
+          setActiveTaskId(taskId);
+          navigate("chat");
+        }}
       />
     );
   } else if (view === "approvals") {

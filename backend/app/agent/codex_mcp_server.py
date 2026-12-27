@@ -352,11 +352,14 @@ def _tool_defs() -> list[dict[str, Any]]:
         },
         {
             "name": "report_finding",
-            "description": "登记一条待复核发现（需说明由哪次请求证明）。",
+            "description": "登记一条待复核发现（需说明由哪次请求证明）。标题命名规范：遵循系统语言（默认中文），格式为「标准漏洞类型 — 触发点/成因简述」（如「JWT 认证绕过 — 接受 alg=none 伪造令牌」），英文模式为「Standard Type — Cause」，禁止在标题中重复写端点路径或 URL。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "title": {"type": "string"},
+                    "title": {
+                        "type": "string",
+                        "description": "遵循「标准漏洞类型 — 触发点/成因简述」格式，12-28字，禁止包含完整路径或 URL",
+                    },
                     "severity": {"type": "string"},
                     "endpoint": {"type": "string"},
                     "method": {"type": "string", "description": "产生该发现的 HTTP 方法，用于精确匹配流量"},
