@@ -2,7 +2,7 @@ export type ThemeMode = "light" | "dark" | "warm";
 
 export const THEME_STORAGE_KEY = "aipentest.theme";
 const LIGHT_ASSET = "/assets/swiss.css?v=20261224a";
-const WARM_ASSET = "/assets/warm.css?v=20261225a";
+const WARM_ASSET = "/assets/warm.css?v=20261227a";
 const THEME_COLOR: Record<ThemeMode, string> = {
   dark: "#0d0c0a",
   light: "#f4f3ee",

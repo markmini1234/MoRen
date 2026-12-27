@@ -3072,9 +3072,9 @@ a {
 .finding-row {
   display: grid;
   width: 100%;
-  grid-template-columns: 74px minmax(220px, 1.45fr) minmax(165px, 0.95fr) minmax(155px, 0.85fr) 92px 20px;
+  grid-template-columns: 64px minmax(200px, 1.25fr) minmax(150px, 0.85fr) minmax(150px, 0.8fr) 88px 20px;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   padding: 11px 12px;
   border: 0;
   border-bottom: 1px solid rgba(255, 255, 255, 0.05);
@@ -8780,7 +8780,8 @@ a {
   }
 
   .finding-row > span:nth-child(3),
-  .finding-row > span:nth-child(4) {
+  .finding-row > span:nth-child(4),
+  .finding-row > span:nth-child(5) {
     display: none;
   }
 
