@@ -102,13 +102,14 @@ const runningStatuses = new Set([
   "AWAITING_APPROVAL",
   "AWAITING_INPUT",
 ]);
-const terminalStatuses = new Set(["COMPLETED", "FAILED", "CANCELLED"]);
 
 const followupSuggestions = [
   "优先复核待确认发现，并补充可复现证据",
   "沿认证上下文、权限边界与 API 参数继续深挖",
   "检查上一轮未覆盖的问题域与业务逻辑",
 ];
+
+type ComposerMode = "ask" | "queue" | "steer" | "continue";
 
 const planStatusLabel: Record<PlanStep["status"], string> = {
   pending: "等待调度",
@@ -1022,20 +1023,28 @@ export function ConversationRun({
   const [actionBusy, setActionBusy] = useState("");
   const [error, setError] = useState("");
   const [qaMessages, setQaMessages] = useState<TaskQaMessage[]>([]);
-  const [qaInput, setQaInput] = useState("");
-  const [qaBusy, setQaBusy] = useState(false);
-  const [qaError, setQaError] = useState("");
-  const [qaOpen, setQaOpen] = useState(false);
-  const [steerMode, setSteerMode] = useState<"immediate" | "queue">("immediate");
+  const [selectedComposerMode, setSelectedComposerMode] =
+    useState<ComposerMode>("ask");
   const head = conversation[conversation.length - 1];
   const latestEventCount = head?.events.length ?? 0;
+  const headRunning = head ? runningStatuses.has(head.status) : false;
 
   useEffect(() => {
     feedRef.current?.scrollTo({
       top: feedRef.current.scrollHeight,
       behavior: "smooth",
     });
-  }, [conversation.length, latestEventCount, head?.status]);
+  }, [
+    conversation.length,
+    latestEventCount,
+    head?.status,
+    qaMessages.length,
+    busy,
+  ]);
+
+  useEffect(() => {
+    setSelectedComposerMode(headRunning ? "ask" : "continue");
+  }, [head?.id, headRunning]);
 
   useEffect(() => {
     if (!head?.id) return;
@@ -1057,7 +1066,11 @@ export function ConversationRun({
 
   const steerable = steerableModes.has(head.mode);
   const running = runningStatuses.has(head.status);
-  const terminal = terminalStatuses.has(head.status);
+  const hasCodexThread =
+    head.engine === "codex" &&
+    Boolean(
+      (head.coverage as Record<string, unknown> | undefined)?.codex_thread_id,
+    );
   const confirmed = head.findings.filter(
     (finding) => finding.status === "CONFIRMED",
   ).length;
@@ -1066,22 +1079,69 @@ export function ConversationRun({
       finding.severity === "CRITICAL" || finding.severity === "HIGH",
   ).length;
 
+  const composerModes: Array<{ mode: ComposerMode; label: string }> = running
+    ? steerable
+      ? [
+          { mode: "ask", label: "提问 · 只读" },
+          { mode: "queue", label: "纠偏 · 排队" },
+          { mode: "steer", label: "纠偏 · 打断" },
+        ]
+      : [{ mode: "ask", label: "提问 · 只读" }]
+    : steerable
+      ? [
+          {
+            mode: "continue",
+            label: hasCodexThread ? "继续对话" : "继续深挖",
+          },
+          { mode: "ask", label: "提问 · 只读" },
+        ]
+      : [{ mode: "ask", label: "提问 · 只读" }];
+  const composerMode: ComposerMode = composerModes.some(
+    (option) => option.mode === selectedComposerMode,
+  )
+    ? selectedComposerMode
+    : composerModes[0].mode;
+  const composerCopy: Record<ComposerMode, string> = {
+    ask: "只读问答：基于当前任务快照回答，不影响任务执行",
+    queue: "补充指令会排队，等当前轮结束后生效",
+    steer: "补充指令会打断当前轮并注入主 Agent",
+    continue: hasCodexThread
+      ? "继续和 Codex 主 Agent 对话"
+      : "基于本轮结论继续深挖同一目标",
+  };
+  const composerPlaceholder: Record<ComposerMode, string> = {
+    ask: "问一个与任务进度无关的问题，例如：API Recon 为什么返回 403？",
+    queue: "例如：停止重复目录枚举，优先检查刚发现接口的认证与越权边界…",
+    steer: "例如：停止重复目录枚举，优先检查刚发现接口的认证与越权边界…",
+    continue: hasCodexThread
+      ? "继续和 Codex 主 Agent 对话，例如：再确认 /users/v1/_debug 现在是否仍泄露明文口令…"
+      : "例如：复核待确认发现，沿认证上下文继续验证越权与业务逻辑…",
+  };
+  const composerSendLabel: Record<ComposerMode, string> = {
+    ask: "只读提问",
+    queue: "发送运行中纠偏",
+    steer: "发送运行中纠偏",
+    continue: hasCodexThread ? "继续对话" : "继续深挖",
+  };
+  const minMessageLength = composerMode === "ask" ? 2 : 4;
+
   async function submitMessage(event: FormEvent) {
     event.preventDefault();
     const cleaned = message.trim();
-    if (cleaned.length < 4 || busy || !steerable) return;
+    if (cleaned.length < minMessageLength || busy) return;
     setBusy(true);
     setError("");
     try {
-      if (running) {
-        await onSteerTask(head.id, cleaned, steerMode);
-      } else if (terminal) {
-        const hasCodexThread =
-          head.engine === "codex" &&
-          Boolean(
-            (head.coverage as Record<string, unknown> | undefined)
-              ?.codex_thread_id,
-          );
+      if (composerMode === "ask") {
+        const result = await endpoints.askTask(head.id, cleaned);
+        setQaMessages(result.messages);
+      } else if (composerMode === "queue" || composerMode === "steer") {
+        await onSteerTask(
+          head.id,
+          cleaned,
+          composerMode === "queue" ? "queue" : "immediate",
+        );
+      } else {
         if (hasCodexThread) {
           await onSendTaskMessage(head.id, cleaned);
         } else {
@@ -1095,25 +1155,6 @@ export function ConversationRun({
       );
     } finally {
       setBusy(false);
-    }
-  }
-
-  async function submitQa(event: FormEvent) {
-    event.preventDefault();
-    const cleaned = qaInput.trim();
-    if (cleaned.length < 2 || qaBusy) return;
-    setQaBusy(true);
-    setQaError("");
-    try {
-      const result = await endpoints.askTask(head.id, cleaned);
-      setQaMessages(result.messages);
-      setQaInput("");
-    } catch (caught) {
-      setQaError(
-        caught instanceof Error ? caught.message : "提问失败，请检查服务端状态",
-      );
-    } finally {
-      setQaBusy(false);
     }
   }
 
@@ -1240,70 +1281,35 @@ export function ConversationRun({
               onOpenApprovals={onOpenApprovals}
             />
           ))}
-        </div>
-
-        <section className={`qa-panel ${qaOpen ? "open" : ""}`}>
-          <button
-            type="button"
-            className="qa-toggle"
-            onClick={() => setQaOpen((value) => !value)}
-          >
-            <Sparkles size={14} />
-            问主 Agent（只读问答，不影响任务）
-            <em>
-              {qaOpen
-                ? "收起"
-                : qaMessages.some((item) => item.role === "assistant")
-                  ? `${qaMessages.filter((item) => item.role === "assistant").length} 条回答`
-                  : "点开提问"}
-            </em>
-          </button>
-          {qaOpen && (
-            <div className="qa-body">
-              {qaMessages.length > 0 && (
-                <div className="qa-feed">
-                  {qaMessages.map((item) => (
-                    <article key={item.id} className={`qa-message ${item.role}`}>
-                      <header>
-                        <strong>
-                          {item.role === "operator" ? "操作员" : "主 Agent"}
-                        </strong>
-                        <time>{formatDate(item.created_at)}</time>
-                      </header>
-                      <p>{item.content}</p>
-                    </article>
-                  ))}
-                </div>
+          {(qaMessages.length > 0 || (busy && composerMode === "ask")) && (
+            <section className="qa-inline">
+              <header className="qa-inline-head">
+                <Sparkles size={13} />
+                <span>只读问答</span>
+                <em>基于任务快照 · 不影响任务</em>
+              </header>
+              {qaMessages.map((item) => (
+                <article key={item.id} className={`qa-message ${item.role}`}>
+                  <header>
+                    <strong>
+                      {item.role === "operator" ? "只读提问" : "只读回答"}
+                    </strong>
+                    <time>{formatDate(item.created_at)}</time>
+                  </header>
+                  <p>{item.content}</p>
+                </article>
+              ))}
+              {busy && composerMode === "ask" && (
+                <article className="qa-message assistant pending">
+                  <header>
+                    <strong>只读回答</strong>
+                  </header>
+                  <p>正在基于任务快照回答…</p>
+                </article>
               )}
-              {qaError && <div className="inline-error">{qaError}</div>}
-              <form className="qa-form" onSubmit={submitQa}>
-                <textarea
-                  rows={2}
-                  value={qaInput}
-                  onChange={(event) => setQaInput(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (
-                      event.key === "Enter" &&
-                      !event.shiftKey &&
-                      !event.nativeEvent.isComposing
-                    ) {
-                      event.preventDefault();
-                      event.currentTarget.form?.requestSubmit();
-                    }
-                  }}
-                  placeholder="问一个与任务进度无关的问题，例如：API Recon 为什么返回 403？"
-                />
-                <button
-                  type="submit"
-                  className="btn btn-ghost"
-                  disabled={qaBusy || qaInput.trim().length < 2}
-                >
-                  {qaBusy ? "回答中…" : "提问"}
-                </button>
-              </form>
-            </div>
+            </section>
           )}
-        </section>
+        </div>
 
         {error && (
           <div className="inline-error conversation-inline-error">
@@ -1316,39 +1322,25 @@ export function ConversationRun({
           <div className="conversation-composer-head">
             <span>
               <Sparkles size={14} />
-              {running
-                ? steerMode === "queue"
-                  ? "补充指令会排队，等当前轮结束后生效；提问请用上方「问主 Agent」"
-                  : "补充指令会打断当前轮并注入主 Agent；只想提问请用上方「问主 Agent」"
-                : "基于本轮结论继续深挖同一目标"}
+              {composerCopy[composerMode]}
             </span>
-            <em>
-              {running
-                ? steerMode === "queue"
-                  ? "运行中纠偏（排队）"
-                  : "运行中纠偏（会打断）"
-                : terminal
-                  ? "创建同线程下一轮"
-                  : "等待任务结束"}
-            </em>
-            {running && (
-              <span className="steer-mode-toggle">
+            <span
+              className="composer-mode-toggle"
+              role="group"
+              aria-label="输入模式"
+            >
+              {composerModes.map((option) => (
                 <button
+                  key={option.mode}
                   type="button"
-                  className={steerMode === "immediate" ? "active" : ""}
-                  onClick={() => setSteerMode("immediate")}
+                  className={composerMode === option.mode ? "active" : ""}
+                  aria-pressed={composerMode === option.mode}
+                  onClick={() => setSelectedComposerMode(option.mode)}
                 >
-                  立即注入
+                  {option.label}
                 </button>
-                <button
-                  type="button"
-                  className={steerMode === "queue" ? "active" : ""}
-                  onClick={() => setSteerMode("queue")}
-                >
-                  排队
-                </button>
-              </span>
-            )}
+              ))}
+            </span>
           </div>
           <textarea
             rows={3}
@@ -1365,33 +1357,31 @@ export function ConversationRun({
               }
             }}
             title="回车发送，Shift+回车换行"
-            disabled={!steerable || busy}
-            placeholder={
-              running
-                ? "例如：停止重复目录枚举，优先检查刚发现接口的认证与越权边界…"
-                : head.engine === "codex"
-                  ? "继续和 Codex 主 Agent 对话，例如：再确认 /users/v1/_debug 现在是否仍泄露明文口令…"
-                : "例如：复核待确认发现，沿认证上下文继续验证越权与业务逻辑…"
-            }
+            disabled={busy}
+            placeholder={composerPlaceholder[composerMode]}
           />
           <div className="conversation-composer-bottom">
             <div className="conversation-suggestions">
-              {followupSuggestions.map((suggestion) => (
-                <button
-                  key={suggestion}
-                  type="button"
-                  disabled={busy}
-                  onClick={() => setMessage(suggestion)}
-                >
-                  {suggestion}
-                </button>
-              ))}
+              {composerMode !== "ask" &&
+                followupSuggestions.map((suggestion) => (
+                  <button
+                    key={suggestion}
+                    type="button"
+                    disabled={busy}
+                    onClick={() => setMessage(suggestion)}
+                  >
+                    {suggestion}
+                  </button>
+                ))}
             </div>
             <button
               type="submit"
               className="send-btn"
-              disabled={!steerable || busy || message.trim().length < 4}
-              aria-label={running ? "发送运行中纠偏" : "继续深挖"}
+              disabled={
+                busy || message.trim().length < minMessageLength
+              }
+              aria-label={composerSendLabel[composerMode]}
+              title={composerSendLabel[composerMode]}
             >
               {busy ? (
                 <LoaderCircle size={18} className="spin" />

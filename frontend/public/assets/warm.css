@@ -9870,12 +9870,6 @@ a {
   gap: 5px;
 }
 
-.conversation-composer-head em {
-  color: #a89c7f;
-  font-size: 8px;
-  font-style: normal;
-}
-
 .conversation-composer textarea {
   display: block;
   width: 100%;
@@ -10135,42 +10129,28 @@ a {
   color: var(--muted);
 }
 
-.qa-panel {
-  margin: 0 0 10px;
-  border: 1px solid rgba(30, 25, 17, 0.128);
-  border-radius: 12px;
-  background: rgba(30, 25, 17, 0.032);
-}
-.qa-toggle {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 12px;
-  background: transparent;
-  border: 0;
-  color: inherit;
-  cursor: pointer;
-  font-size: 13px;
-  text-align: left;
-}
-.qa-toggle em {
-  margin-left: auto;
-  font-style: normal;
-  opacity: 0.6;
-  font-size: 12px;
-}
-.qa-body {
-  border-top: 1px solid rgba(30, 25, 17, 0.096);
-  padding: 10px 12px 12px;
-}
-.qa-feed {
-  max-height: 220px;
-  overflow-y: auto;
+.qa-inline {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  margin-bottom: 10px;
+  margin: 4px 6px 10px;
+  padding: 12px 14px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 12px;
+  background: rgba(30, 25, 17, 0.019);
+}
+.qa-inline-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: #8d7d61;
+  font-size: 10px;
+}
+.qa-inline-head em {
+  margin-left: auto;
+  color: #a89c7f;
+  font-size: 9px;
+  font-style: normal;
 }
 .qa-message {
   border-radius: 8px;
@@ -10180,6 +10160,9 @@ a {
 }
 .qa-message.assistant {
   background: rgba(41, 123, 82, 0.07);
+}
+.qa-message.pending {
+  opacity: 0.7;
 }
 .qa-message header {
   display: flex;
@@ -10192,28 +10175,15 @@ a {
   margin: 0;
   white-space: pre-wrap;
 }
-.qa-form {
-  display: flex;
-  gap: 8px;
-  align-items: flex-end;
-}
-.qa-form textarea {
-  flex: 1;
-  resize: vertical;
-  border-radius: 8px;
-  border: 1px solid rgba(30, 25, 17, 0.192);
-  background: rgba(70, 55, 32, 0.1);
-  color: inherit;
-  padding: 8px 10px;
-  font-size: 13px;
-}
 
-.steer-mode-toggle {
+.composer-mode-toggle {
   display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 4px;
   margin-left: 8px;
 }
-.steer-mode-toggle button {
+.composer-mode-toggle button {
   border: 1px solid rgba(30, 25, 17, 0.192);
   background: transparent;
   color: inherit;
@@ -10223,7 +10193,10 @@ a {
   cursor: pointer;
   opacity: 0.7;
 }
-.steer-mode-toggle button.active {
+.composer-mode-toggle button:hover {
+  opacity: 1;
+}
+.composer-mode-toggle button.active {
   background: rgba(192, 153, 25, 0.18);
   border-color: rgba(192, 153, 25, 0.5);
   opacity: 1;
