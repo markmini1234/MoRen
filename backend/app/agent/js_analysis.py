@@ -208,3 +208,64 @@ def analyze_javascript(script: str, script_url: str) -> list[dict[str, Any]]:
             break
 
     return findings
+
+
+_JS_LIBRARY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("jquery", re.compile(r"jQuery\s+v?(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)", re.IGNORECASE)),
+    ("angular", re.compile(r"AngularJS\s+v?(\d+\.\d+\.\d+)", re.IGNORECASE)),
+    ("lodash", re.compile(r"lodash[^0-9]{0,20}(\d+\.\d+\.\d+)", re.IGNORECASE)),
+    ("moment", re.compile(r"moment\.js[^0-9]{0,20}(\d+\.\d+\.\d+)", re.IGNORECASE)),
+    ("bootstrap", re.compile(r"Bootstrap\s+v?(\d+\.\d+\.\d+)", re.IGNORECASE)),
+    ("vue", re.compile(r"Vue\.js\s+v?(\d+\.\d+\.\d+)", re.IGNORECASE)),
+    ("react", re.compile(r"React\s+v?(\d+\.\d+\.\d+)", re.IGNORECASE)),
+    ("dompurify", re.compile(r"DOMPurify\s+v?(\d+\.\d+\.\d+)", re.IGNORECASE)),
+    ("axios", re.compile(r"axios\s+v?(\d+\.\d+\.\d+)", re.IGNORECASE)),
+    ("handlebars", re.compile(r"handlebars\s+v?(\d+\.\d+\.\d+)", re.IGNORECASE)),
+)
+
+
+def extract_js_libraries(script: str, script_url: str = "") -> list[dict[str, str]]:
+    """从前端 JS 源码或内联 package.json 片段中静态提取第三方依赖名称与版本。"""
+    found: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for name, pattern in _JS_LIBRARY_PATTERNS:
+        match = pattern.search(script)
+        if match:
+            version = match.group(1)
+            key = (name, version)
+            if key not in seen:
+                seen.add(key)
+                found.append(
+                    {
+                        "name": name,
+                        "version": version,
+                        "ecosystem": "npm",
+                        "source": _script_path(script_url) if script_url else "inline",
+                    }
+                )
+    return found
+
+
+def parse_sourcemap_json(raw_text: str) -> dict[str, Any]:
+    """解析公开暴露的 .map SourceMap 文件，统计原始源码路径与是否内嵌源码内容。"""
+    import json
+
+    try:
+        data = json.loads(raw_text)
+    except ValueError:
+        return {"valid": False, "sources": [], "has_sources_content": False}
+    if not isinstance(data, dict) or not isinstance(data.get("sources"), list):
+        return {"valid": False, "sources": [], "has_sources_content": False}
+    sources = [str(s)[:240] for s in data.get("sources") or [] if s][:200]
+    contents = data.get("sourcesContent")
+    has_content = isinstance(contents, list) and any(
+        isinstance(item, str) and item.strip() for item in contents
+    )
+    return {
+        "valid": True,
+        "version": data.get("version"),
+        "file": str(data.get("file") or "")[:180],
+        "sources": sources,
+        "source_count": len(data.get("sources") or []),
+        "has_sources_content": has_content,
+    }

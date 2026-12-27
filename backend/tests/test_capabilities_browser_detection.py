@@ -87,6 +87,10 @@ def test_browser_probe_scope_and_snapshot_analysis() -> None:
     assert "CWE-1021" in cwes
     assert "CWE-79" in cwes
     assert all(f.status == "NEEDS_REVIEW" for f in findings)
+    assert all(f.evidence.get("evidence_kind") == "browser" for f in findings)
+    from app.evidence import validate_confirmation_evidence
+    for f in findings:
+        validate_confirmation_evidence(f.evidence)
 
 
 def test_browser_recon_honestly_reports_unavailable_when_missing(monkeypatch) -> None:
@@ -200,24 +204,30 @@ def test_extended_evidence_kinds_validation() -> None:
             }
         )
 
-    validate_confirmation_evidence(
-        {
-            "evidence_kind": "concurrency",
-            "url": "http://127.0.0.1:8000/api/vote",
-            "attempts": 5,
-            "success_count": 5,
-            "verification": "5 次并发提交均返回 200",
-        }
+
+def test_js_library_extraction_and_sourcemap_parsing() -> None:
+    from app.agent.js_analysis import extract_js_libraries, parse_sourcemap_json
+
+    libs = extract_js_libraries("/*! jQuery v3.4.1 */ /* AngularJS v1.7.9 */", "http://127.0.0.1:3000/main.js")
+    names = {(lib["name"], lib["version"]) for lib in libs}
+    assert ("jquery", "3.4.1") in names
+    assert ("angular", "1.7.9") in names
+
+    parsed = parse_sourcemap_json(
+        '{"version":3,"file":"main.js","sources":["src/app.ts"],"sourcesContent":["const x=1;"]}'
     )
-    validate_confirmation_evidence(
-        {
-            "evidence_kind": "differential",
-            "url": "http://127.0.0.1:8000/api/items",
-            "control_status": 200,
-            "test_status": 500,
-            "verification": "对照组与触发组响应差分成立",
-        }
-    )
+    assert parsed["valid"] is True
+    assert parsed["source_count"] == 1
+    assert parsed["has_sources_content"] is True
+    assert parse_sourcemap_json("not json")["valid"] is False
+
+
+def test_codex_mcp_exposes_browser_recon_and_dependency_audit() -> None:
+    from app.agent.codex_mcp_server import _tool_defs
+
+    tool_names = {tool["name"] for tool in _tool_defs()}
+    assert "browser_recon" in tool_names
+    assert "dependency_audit" in tool_names
 
 
 def test_scanner_detects_exposed_bak_files() -> None:

@@ -440,6 +440,36 @@ def _tool_defs() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "dependency_audit",
+            "description": "只读供应链与前端依赖漏洞分析（SCA）：输入依赖列表或 package.json / JS 文本，自动提取组件版本并比对本地知识库与 OSV 漏洞库，返回命中的 CVE/版本范围。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dependencies": {
+                        "type": "array",
+                        "description": "依赖列表，每项含 name、version、可选 ecosystem（默认 npm）",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "version": {"type": "string"},
+                                "ecosystem": {"type": "string"},
+                            },
+                            "required": ["name"],
+                        },
+                    },
+                    "package_json": {
+                        "type": "string",
+                        "description": "可选：原始 package.json 文本，自动解析 dependencies / devDependencies",
+                    },
+                    "js_text": {
+                        "type": "string",
+                        "description": "可选：前端 JS 文本，自动提取已知前端库版本",
+                    },
+                },
+            },
+        },
+        {
             "name": "get_state",
             "description": "读取当前任务已记录的端点、发现、会话与沙箱运行摘要。",
             "inputSchema": {"type": "object", "properties": {}},
@@ -1715,6 +1745,84 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             )
         except ValueError as exc:
             return {"blocked": True, "reason": str(exc)}
+    if name == "dependency_audit":
+        from .js_analysis import extract_js_libraries
+        from ..fingerprint_engine import match_product_version
+        from ..knowledge_store import list_knowledge_page
+
+        deps: list[dict[str, str]] = []
+        raw_deps = args.get("dependencies")
+        if isinstance(raw_deps, list):
+            for entry in raw_deps[:50]:
+                if isinstance(entry, dict) and str(entry.get("name") or "").strip():
+                    deps.append(
+                        {
+                            "name": str(entry["name"]).strip(),
+                            "version": str(entry.get("version") or "").strip().lstrip("^~>=< "),
+                            "ecosystem": str(entry.get("ecosystem") or "npm").strip(),
+                        }
+                    )
+        pkg_text = str(args.get("package_json") or "").strip()
+        if pkg_text:
+            try:
+                pkg = json.loads(pkg_text)
+            except ValueError:
+                pkg = {}
+            if isinstance(pkg, dict):
+                for section in ("dependencies", "devDependencies"):
+                    block = pkg.get(section)
+                    if isinstance(block, dict):
+                        for dep_name, dep_ver in list(block.items())[:50]:
+                            deps.append(
+                                {
+                                    "name": str(dep_name).strip(),
+                                    "version": str(dep_ver or "").strip().lstrip("^~>=< "),
+                                    "ecosystem": "npm",
+                                }
+                            )
+        js_text = str(args.get("js_text") or "")
+        if js_text:
+            deps.extend(extract_js_libraries(js_text))
+
+        deduped: list[dict[str, str]] = []
+        seen_deps: set[tuple[str, str]] = set()
+        for dep in deps:
+            key = (dep["name"].lower(), dep["version"])
+            if key not in seen_deps:
+                seen_deps.add(key)
+                deduped.append(dep)
+
+        matches: list[dict[str, Any]] = []
+        for dep in deduped[:30]:
+            items, _ = list_knowledge_page(
+                query=dep["name"],
+                kind="vulnerability",
+                status="active",
+                limit=15,
+                offset=0,
+            )
+            for item in items:
+                hit = match_product_version(dep["name"], dep["version"], item)
+                if hit is not None:
+                    matches.append(
+                        {
+                            "dependency": dep["name"],
+                            "version": dep["version"],
+                            "ecosystem": dep["ecosystem"],
+                            "external_id": item.get("external_id") or "",
+                            "title": item.get("title") or "",
+                            "severity": item.get("severity") or "",
+                            "cwe": item.get("cwe") or "",
+                            "version_range": item.get("version_range") or "",
+                            "version_match": hit.get("version_match") or "",
+                        }
+                    )
+        return {
+            "dependencies_analyzed": len(deduped),
+            "dependencies": deduped[:30],
+            "vulnerability_matches": matches[:50],
+            "match_count": len(matches),
+        }
     if name == "get_state":
         traffic = _codex_traffic(task_id)
         findings = [

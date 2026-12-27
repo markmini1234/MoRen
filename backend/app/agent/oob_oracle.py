@@ -191,11 +191,18 @@ async def verify_oob_ssrf(
         while waited < wait_seconds:
             await asyncio.sleep(0.25)
             waited += 0.25
-            if oracle.poll(token):
+            hits = oracle.poll(token)
+            if hits:
                 return {
                     "status": "verified",
                     "validator": "oob-ssrf",
                     "cwe": "CWE-918",
+                    "evidence_kind": "oob",
+                    "url": injected_url,
+                    "callback_token": token,
+                    "callback_received": True,
+                    "callback_hits": hits,
+                    "verification": f"目标服务端回连了注入的 OOB 地址（{target['param']} 参数，token={token}），盲 SSRF 成立",
                     "reason": f"目标服务端回连了注入的 OOB 地址（{target['param']} 参数），盲 SSRF 成立",
                 }
     return None

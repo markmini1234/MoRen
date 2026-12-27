@@ -123,11 +123,14 @@ def analyze_browser_snapshot(
                 cwe="CWE-1021",
                 endpoint="/",
                 evidence={
-                    "evidence_kind": "web",
+                    "evidence_kind": "browser",
                     "method": "GET",
                     "url": target,
                     "status": status,
                     "headers": {k: v for k, v in headers.items() if k in {"content-type", "content-security-policy", "x-frame-options"}},
+                    "routes": list(snapshot.get("routes") or [])[:20],
+                    "endpoints": list(snapshot.get("endpoints") or [])[:20],
+                    "console_errors": list(snapshot.get("console_errors") or [])[:10],
                     "verification": "Playwright 主文档响应既未设置 X-Frame-Options 也未在 CSP 中声明 frame-ancestors。",
                 },
                 impact="敏感业务页面可能被第三方站点通过 iframe 嵌入并诱导用户点击执行非预期操作。",
@@ -157,12 +160,14 @@ def analyze_browser_snapshot(
                     cwe="CWE-79",
                     endpoint=f"/?{CANARY_PARAM}=...",
                     evidence={
-                        "evidence_kind": "web",
+                        "evidence_kind": "browser",
                         "method": "GET",
                         "url": f"{target.rstrip('/')}/?{CANARY_PARAM}=<redacted>",
                         "status": status or 200,
                         "headers": headers,
                         "dom_canary_reflected": True,
+                        "routes": list(snapshot.get("routes") or [])[:20],
+                        "console_errors": list(snapshot.get("console_errors") or [])[:10],
                         "verification": "Playwright 渲染后的 DOM HTML 中检测到无害探针标记以未转义标签/事件上下文形态出现，需人工复核具体 sink。",
                     },
                     impact="若前端脚本直接将 URL 参数/Hash 写入 innerHTML 或危险属性，攻击者可在受害者浏览器上下文执行脚本。",
@@ -313,6 +318,9 @@ async def run_browser_recon(
         "document_headers": document_headers,
         "dom_canary": canary,
         "canary_dom_html": canary_dom_html,
+        "routes": routes,
+        "endpoints": endpoints,
+        "console_errors": console_errors,
     }
     findings = analyze_browser_snapshot(target, snapshot)
     return {

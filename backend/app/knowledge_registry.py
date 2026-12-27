@@ -22,8 +22,6 @@ VALIDATOR_BINDINGS = {
     "tool": "VALIDATOR-HTTP-EVIDENCE",
     "browser": "VALIDATOR-HTTP-EVIDENCE",
     "oob": "VALIDATOR-HTTP-EVIDENCE",
-    "concurrency": "VALIDATOR-HTTP-EVIDENCE",
-    "differential": "VALIDATOR-HTTP-EVIDENCE",
 }
 
 
