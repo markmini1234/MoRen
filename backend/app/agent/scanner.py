@@ -709,6 +709,47 @@ def _debug_candidate(page: FetchedPage) -> dict[str, Any] | None:
     }
 
 
+BACKUP_FILE_EXTENSIONS = (
+    ".bak",
+    ".old",
+    ".orig",
+    ".swp",
+    ".sql",
+    ".tar.gz",
+    ".tgz",
+    "~",
+)
+
+
+def _backup_file_candidate(page: FetchedPage) -> dict[str, Any] | None:
+    path_lower = (page.path or "").lower().rstrip("/")
+    if page.status != 200 or page.is_html or not page.body:
+        return None
+    if not any(path_lower.endswith(ext) for ext in BACKUP_FILE_EXTENSIONS):
+        return None
+    if len(page.body) < 16:
+        return None
+    evidence = _base_evidence(page)
+    evidence.update(
+        {
+            "signature": "exposed-backup-file",
+            "content_length": len(page.body),
+            "preview": page.text[:240],
+            "verification": f"同源 GET 访问备份路径 {page.path} 返回 HTTP 200 非 HTML 文件内容（{len(page.body)} 字节）。",
+        }
+    )
+    return {
+        "title": "备份或历史残留文件可被直接读取",
+        "severity": "MEDIUM",
+        "status": "CONFIRMED",
+        "category": "backup-exposure",
+        "cwe": "CWE-530",
+        "evidence": evidence,
+        "impact": "备份文件（如 .bak/.old/.sql）可能泄露依赖清单、源码片段、内部配置或历史凭证。",
+        "remediation": "从 Web 发布目录清除所有 .bak/.old/.orig/.sql 等备份文件，并在网关层禁止访问备份扩展名。",
+    }
+
+
 def _archive_candidate(page: FetchedPage) -> dict[str, Any] | None:
     is_zip = page.body.startswith((b"PK\x03\x04", b"PK\x05\x06"))
     if page.status != 200 or not is_zip:
@@ -1069,6 +1110,7 @@ def analyze_pages(
     # 这些检测器不依赖固定路径，按响应内容判定，覆盖任意接口返回的
     # 明文凭据、调试信息与接口文档。
     content_detectors = (
+        _backup_file_candidate,
         _credential_exposure_candidate,
         _openapi_candidate,
         _generic_debug_candidate,

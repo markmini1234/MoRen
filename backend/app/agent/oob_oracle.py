@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import secrets
 import threading
 import time
@@ -18,31 +19,66 @@ from .http_verifiers import _apply
 
 
 class _Handler(BaseHTTPRequestHandler):
-    def do_GET(self) -> None:  # noqa: N802
+    def _handle(self, method: str) -> None:
         oracle = getattr(self.server, "oracle", None)
         if oracle is not None:
-            oracle._record(self.path)
+            oracle._record(
+                self.path,
+                method=method,
+                remote_addr=str(self.client_address[0]) if self.client_address else "",
+                user_agent=str(self.headers.get("User-Agent") or "")[:160],
+            )
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
         self.end_headers()
-        self.wfile.write(b"ok")
+        if method != "HEAD":
+            self.wfile.write(b"ok")
+
+    def do_GET(self) -> None:  # noqa: N802
+        self._handle("GET")
+
+    def do_POST(self) -> None:  # noqa: N802
+        self._handle("POST")
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        self._handle("HEAD")
 
     def log_message(self, *args: Any) -> None:
         return
 
 
 class OOBOracle:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        bind_host: str | None = None,
+        callback_host: str | None = None,
+        port: int | None = None,
+    ) -> None:
         self._hits: dict[str, list[dict[str, Any]]] = {}
         self._lock = threading.Lock()
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self._bind_host = (
+            bind_host
+            or os.environ.get("AIPENTEST_OOB_BIND_HOST", "").strip()
+            or "127.0.0.1"
+        )
+        self._callback_host = (
+            callback_host
+            or os.environ.get("AIPENTEST_OOB_CALLBACK_HOST", "").strip()
+            or ("127.0.0.1" if self._bind_host in {"0.0.0.0", "::"} else self._bind_host)
+        )
+        env_port = os.environ.get("AIPENTEST_OOB_PORT", "").strip()
+        self._requested_port = (
+            int(port) if port is not None else (int(env_port) if env_port.isdigit() else 0)
+        )
         self._port = 0
 
     def start(self) -> "OOBOracle":
         if self._httpd is not None:
             return self
-        httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        httpd = ThreadingHTTPServer((self._bind_host, self._requested_port), _Handler)
         httpd.oracle = self  # type: ignore[attr-defined]
         self._port = httpd.server_address[1]
         thread = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -53,7 +89,7 @@ class OOBOracle:
 
     @property
     def base_url(self) -> str:
-        return f"http://127.0.0.1:{self._port}"
+        return f"http://{self._callback_host}:{self._port}"
 
     def mint(self) -> tuple[str, str]:
         token = secrets.token_hex(8)
@@ -61,12 +97,27 @@ class OOBOracle:
             self._hits.setdefault(token, [])
         return token, f"{self.base_url}/oob/{token}"
 
-    def _record(self, path: str) -> None:
+    def _record(
+        self,
+        path: str,
+        *,
+        method: str = "GET",
+        remote_addr: str = "",
+        user_agent: str = "",
+    ) -> None:
         if "/oob/" not in path:
             return
         token = path.split("/oob/", 1)[1].split("?")[0].split("/")[0]
         with self._lock:
-            self._hits.setdefault(token, []).append({"path": path, "time": time.time()})
+            self._hits.setdefault(token, []).append(
+                {
+                    "path": path,
+                    "method": method,
+                    "remote_addr": remote_addr,
+                    "user_agent": user_agent,
+                    "time": time.time(),
+                }
+            )
 
     def poll(self, token: str) -> list[dict[str, Any]]:
         with self._lock:

@@ -20,6 +20,10 @@ VALIDATOR_BINDINGS = {
     "source": "VALIDATOR-SOURCE-EVIDENCE",
     "web": "VALIDATOR-HTTP-EVIDENCE",
     "tool": "VALIDATOR-HTTP-EVIDENCE",
+    "browser": "VALIDATOR-HTTP-EVIDENCE",
+    "oob": "VALIDATOR-HTTP-EVIDENCE",
+    "concurrency": "VALIDATOR-HTTP-EVIDENCE",
+    "differential": "VALIDATOR-HTTP-EVIDENCE",
 }
 
 

@@ -161,3 +161,127 @@ def test_detection_engineering_and_report_integration() -> None:
     sarif = render_sarif_report(task, [finding])
     rule_tags = sarif["runs"][0]["tool"]["driver"]["rules"][0]["properties"]["tags"]
     assert "attack.t1190" in rule_tags
+
+
+def test_extended_evidence_kinds_validation() -> None:
+    import pytest
+    from app.evidence import validate_confirmation_evidence
+
+    validate_confirmation_evidence(
+        {
+            "evidence_kind": "browser",
+            "url": "http://127.0.0.1:8000/app",
+            "dom_canary_reflected": True,
+            "verification": "Playwright DOM 观测到未转义反射",
+        }
+    )
+    with pytest.raises(ValueError):
+        validate_confirmation_evidence(
+            {"evidence_kind": "browser", "url": "http://127.0.0.1:8000", "verification": "缺观测"}
+        )
+
+    validate_confirmation_evidence(
+        {
+            "evidence_kind": "oob",
+            "url": "http://127.0.0.1:8000/fetch",
+            "callback_token": "tok123",
+            "callback_received": True,
+            "verification": "OOB 监听器收到对应 token 回调",
+        }
+    )
+    with pytest.raises(ValueError):
+        validate_confirmation_evidence(
+            {
+                "evidence_kind": "oob",
+                "url": "http://127.0.0.1:8000/fetch",
+                "callback_token": "tok123",
+                "callback_received": False,
+                "verification": "未收到回调",
+            }
+        )
+
+    validate_confirmation_evidence(
+        {
+            "evidence_kind": "concurrency",
+            "url": "http://127.0.0.1:8000/api/vote",
+            "attempts": 5,
+            "success_count": 5,
+            "verification": "5 次并发提交均返回 200",
+        }
+    )
+    validate_confirmation_evidence(
+        {
+            "evidence_kind": "differential",
+            "url": "http://127.0.0.1:8000/api/items",
+            "control_status": 200,
+            "test_status": 500,
+            "verification": "对照组与触发组响应差分成立",
+        }
+    )
+
+
+def test_scanner_detects_exposed_bak_files() -> None:
+    from app.agent.scanner import FetchedPage, _backup_file_candidate
+
+    bak_page = FetchedPage(
+        path="/ftp/package.json.bak",
+        url="http://127.0.0.1:8000/ftp/package.json.bak",
+        status=200,
+        headers={"content-type": "application/octet-stream"},
+        set_cookies=[],
+        content_type="application/octet-stream",
+        body=b'{"name":"demo-app","dependencies":{"express":"4.17.1"}}',
+    )
+    hit = _backup_file_candidate(bak_page)
+    assert hit is not None
+    assert hit["cwe"] == "CWE-530"
+    assert hit["category"] == "backup-exposure"
+
+    html_404 = FetchedPage(
+        path="/ftp/package.json.bak",
+        url="http://127.0.0.1:8000/ftp/package.json.bak",
+        status=200,
+        headers={"content-type": "text/html"},
+        set_cookies=[],
+        content_type="text/html",
+        body=b"<html><body>Not Found</body></html>",
+    )
+    assert _backup_file_candidate(html_404) is None
+
+
+def test_oob_oracle_respects_custom_callback_host() -> None:
+    from app.agent.oob_oracle import OOBOracle
+
+    oracle = OOBOracle(bind_host="0.0.0.0", callback_host="oob.example.internal", port=9000)
+    oracle._port = 9000
+    token, url = oracle.mint()
+    assert url == f"http://oob.example.internal:9000/oob/{token}"
+
+
+def test_report_ledger_section_6_3_uses_real_counts() -> None:
+    from app.report import render_ledger_markdown_report
+
+    md = render_ledger_markdown_report(
+        organization={"name": "Org", "authorization_ref": "AUTH", "scopes": ["http://127.0.0.1:8000"]},
+        tasks=[
+            {
+                "id": "t1",
+                "target": "http://127.0.0.1:8000",
+                "status": "COMPLETED",
+                "coverage": {
+                    "hypotheses": {"count": 4},
+                    "fingerprints": {"count": 7},
+                    "capabilities": {"count": 3},
+                    "knowledge": {"query_count": 2},
+                    "tools": [{"rule_registry": [{"id": "r1"}, {"id": "r2"}]}],
+                },
+            }
+        ],
+        findings=[],
+        assets=[],
+    )
+    assert "| CVE / 漏洞假设匹配 | 4 |" in md
+    assert "| 激活漏洞规则绑定 | 2 |" in md
+    assert "| 指纹观测命中 | 7 |" in md
+    assert "| 知识中枢查询命中 | 2 |" in md
+    assert "| 注入技能 / 提示词 | 3 |" in md

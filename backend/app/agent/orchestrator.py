@@ -1849,6 +1849,18 @@ def _promote_verified_agent_finding(
     merge_finding_evidence(finding["id"], evidence_patch)
     if verdict.get("status") != "verified":
         return "NEEDS_REVIEW"
+    verified_exchange_id = str(evidence_patch.get("traffic_exchange_id") or "")
+    if verified_exchange_id:
+        bind_finding_traffic(
+            finding["id"],
+            [
+                {
+                    "exchange_id": verified_exchange_id,
+                    "role": "verification",
+                    "note": "独立复测绑定的流量证据",
+                }
+            ],
+        )
     verified_rows, _ = _apply_evidence_verification(
         task_id, [{"id": finding["id"]}]
     )
@@ -8645,6 +8657,17 @@ class NativeOrchestrator:
                     source="Agent Loop",
                     fingerprint=fingerprint,
                 )
+                if exch.get("exchange_id"):
+                    bind_finding_traffic(
+                        saved["id"],
+                        [
+                            {
+                                "exchange_id": str(exch["exchange_id"]),
+                                "role": "verification",
+                                "note": "Agent Loop 候选发现关联流量",
+                            }
+                        ],
+                    )
                 persisted.append(saved)
                 add_event(
                     task_id,

@@ -654,11 +654,36 @@ def render_ledger_markdown_report(
           f"| 发现漏洞 | {final_total} |",
           f"| 确认漏洞 | {len(confirmed)} |",
           f"| 误报 | {false_positives} |",
-          f"| 待人工确认 | {len(unconfirmed)} |",
-          "", "## 6.3 知识库使用情况", "", "| 知识来源 | 使用数量 |", "|---|---:|",
-          "| CVE 情报库 | — |", "| 漏洞规则库 | — |", "| 指纹库 | — |",
-          "| PoC 资源库 | — |", "| 历史案例库 | — |", "| 自定义 Skill | — |",
-          "（台账汇总未统计逐次使用量）", "",
+          f"| 待人工确认 | {len(unconfirmed)} |"]
+    kb_hypotheses = 0
+    kb_rules = 0
+    kb_fingerprints = 0
+    kb_skills = 0
+    kb_queries = 0
+    for t in tasks:
+        cov = t.get("coverage") or {}
+        if isinstance(cov.get("hypotheses"), dict):
+            kb_hypotheses += int(cov["hypotheses"].get("count") or 0)
+        if isinstance(cov.get("fingerprints"), dict):
+            kb_fingerprints += int(cov["fingerprints"].get("count") or 0)
+        if isinstance(cov.get("capabilities"), dict):
+            kb_skills += int(
+                cov["capabilities"].get("count")
+                or len(cov["capabilities"].get("items") or [])
+            )
+        if isinstance(cov.get("knowledge"), dict):
+            kb_queries += int(cov["knowledge"].get("query_count") or cov["knowledge"].get("items_returned") or 0)
+        for tool in cov.get("tools") or []:
+            if isinstance(tool, dict):
+                kb_rules += len(tool.get("rule_registry") or [])
+
+    L += ["", "## 6.3 知识库使用情况", "", "| 知识来源 | 使用数量 |", "|---|---:|",
+          f"| CVE / 漏洞假设匹配 | {kb_hypotheses} |",
+          f"| 激活漏洞规则绑定 | {kb_rules} |",
+          f"| 指纹观测命中 | {kb_fingerprints} |",
+          f"| 知识中枢查询命中 | {kb_queries} |",
+          f"| 注入技能 / 提示词 | {kb_skills} |",
+          "",
           "## 6.4 AI 可靠性评估", "",
           f"- AI 判断是否有充分证据：已确认 {len(confirmed)} 条均经 PoC 门禁复测；",
           f"- 是否存在误报：见状态=误报项（当前 {sum(1 for f in findings if str(f.get('status')).upper()=='FALSE_POSITIVE')}）；",

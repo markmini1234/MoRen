@@ -789,6 +789,37 @@ def _matcher_candidates_with_status(
         seen_rows.add(row_id)
         rows.append(row)
 
+    def _is_weak_noise_matcher(engine: str, matcher: dict[str, Any]) -> bool:
+        if engine == "favicon":
+            return False
+        expr_value = str(matcher.get("value") or matcher.get("expression") or "").strip()
+        if expr_value:
+            return len(expr_value) < 4
+        part = str(matcher.get("part") or "body").lower()
+        keywords = [
+            str(k).strip()
+            for k in (
+                matcher.get("keyword")
+                or matcher.get("words")
+                or matcher.get("keywords")
+                or []
+            )
+            if str(k).strip()
+        ]
+        regexes = [
+            str(r).strip()
+            for r in (matcher.get("regex") or matcher.get("regexes") or [])
+            if str(r).strip()
+        ]
+        favicon = matcher.get("favicon_hash") or matcher.get("favicon")
+        if not keywords and not regexes and not favicon:
+            # 仅靠 HTTP 状态码匹配（无任何正文/头/标题/图标特征）属于高噪音规则
+            return True
+        if part == "body" and not regexes and not favicon and len(keywords) == 1:
+            if len(keywords[0]) < 4:
+                return True
+        return False
+
     matched_rows: list[dict[str, Any]] = []
     invalid_rows = 0
     for row in rows:
@@ -797,32 +828,49 @@ def _matcher_candidates_with_status(
         except json.JSONDecodeError:
             invalid_rows += 1
             continue
+        if _is_weak_noise_matcher(str(row["engine"] or ""), matcher):
+            continue
         if _evaluate_matcher(row["engine"], matcher, context):
             matched_rows.append(row)
     candidates: list[dict[str, Any]] = []
+    selected_rows: list[dict[str, Any]] = []
     seen: set[str] = set()
     for row in matched_rows[:100]:
         item_id = str(row["knowledge_item_id"])
         if item_id in seen:
             continue
         seen.add(item_id)
-        item = get_knowledge_item(item_id)
+        selected_rows.append(row)
+    items_by_id: dict[str, dict[str, Any]] = {}
+    if selected_rows:
+        placeholders = ",".join("?" for _ in selected_rows)
+        for item_row in fetch_all(
+            f"SELECT id, product, title FROM knowledge_items WHERE id IN ({placeholders})",
+            tuple(str(r["knowledge_item_id"]) for r in selected_rows),
+        ):
+            items_by_id[str(item_row["id"])] = item_row
+    for row in selected_rows:
+        item_id = str(row["knowledge_item_id"])
+        item = items_by_id.get(item_id)
         if not item:
             continue
         product = str(item.get("product") or item.get("title") or "").strip()
         if not product:
             continue
+        matcher_obj = json.loads(row["matcher_json"])
+        part = str(matcher_obj.get("part") or "body").lower()
+        confidence = 0.8 if (row["engine"] == "favicon" or part in {"header", "headers", "title"}) else 0.65
         candidates.append(
             {
                 "product": product[:120],
                 "version": "",
-                "confidence": 0.7,
+                "confidence": confidence,
                 "source_tool": f"matcher:{row['engine']}",
                 "evidence": {
                     "kind": "matcher",
                     "engine": row["engine"],
                     "knowledge_item_id": item_id,
-                    "matcher": json.loads(row["matcher_json"]),
+                    "matcher": matcher_obj,
                 },
             }
         )

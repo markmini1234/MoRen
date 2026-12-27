@@ -96,3 +96,77 @@ def test_failed_migration_restores_pre_migration_backup(tmp_path: Path) -> None:
     connection.close()
     assert table is None
     assert list((tmp_path / "backups").glob("pre-migration-v3-*.db"))
+
+
+def test_finding_traffic_binding_backfill_migration(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from dataclasses import replace
+
+    from app import config as config_module
+    from app import db as db_module
+    from app import store as store_module
+    from app import traffic_store as traffic_module
+
+    test_config = replace(
+        config_module.config,
+        data_dir=tmp_path,
+        db_path=tmp_path / "backfill.db",
+        workspaces_dir=tmp_path / "workspaces",
+    )
+    monkeypatch.setattr(db_module, "config", test_config)
+    monkeypatch.setattr(store_module, "config", test_config)
+    monkeypatch.setattr(traffic_module, "config", test_config)
+    db_module.initialize_database()
+    organization = store_module.get_organization("org_lab")
+    assert organization is not None
+    task = store_module.create_task_record(
+        "proj_default",
+        organization["id"],
+        "回填绑定",
+        "https://example.test",
+        organization["scopes"],
+    )
+    exchange = traffic_module.record_traffic_exchange(
+        task_id=task["id"],
+        organization_id=organization["id"],
+        tool_id="codex",
+        method="GET",
+        url="https://example.test/api/users",
+        response_status=200,
+        response_headers={"content-type": "application/json"},
+        response_body=b"{}",
+        response_truncated=False,
+        duration_ms=5,
+        content_type="application/json",
+    )
+    finding = store_module.upsert_finding(
+        task_id=task["id"],
+        project_id="proj_default",
+        organization_id=organization["id"],
+        title="越权读取用户列表",
+        severity="HIGH",
+        status="NEEDS_REVIEW",
+        category="codex",
+        cwe="CWE-639",
+        cve="",
+        asset="https://example.test",
+        endpoint="/api/users",
+        evidence={"traffic_exchange_id": exchange["id"], "method": "GET"},
+        impact="impact",
+        remediation="remediation",
+        source="Codex Agent",
+        fingerprint="backfill-fp",
+    )
+    assert traffic_module.list_finding_traffic(finding["id"]) == []
+
+    connection = sqlite3.connect(test_config.db_path)
+    connection.execute("DELETE FROM schema_migrations WHERE version >= 40")
+    connection.commit()
+    connection.close()
+
+    migrate_database(test_config.db_path)
+
+    linked = traffic_module.list_finding_traffic(finding["id"])
+    assert [item["id"] for item in linked] == [exchange["id"]]
+    assert linked[0]["role"] == "verification"

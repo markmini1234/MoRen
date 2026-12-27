@@ -48,7 +48,11 @@ from ..store import (
     upsert_finding,
 )
 from ..tool_guard import evaluate_tool_guard
-from ..traffic_store import list_traffic_page, record_traffic_exchange
+from ..traffic_store import (
+    bind_finding_traffic,
+    list_traffic_page,
+    record_traffic_exchange,
+)
 from ..waf import (
     RATE_LIMIT_STATUSES,
     build_probe_variants,
@@ -408,6 +412,27 @@ def _tool_defs() -> list[dict[str, Any]]:
                         ),
                     },
                     "limit": {"type": "integer", "minimum": 1, "maximum": 8},
+                },
+            },
+        },
+        {
+            "name": "browser_recon",
+            "description": "受控无头浏览器只读侦察（Playwright）：渲染现代 SPA、采集运行时 XHR/Fetch 端点、SPA 路由、控制台错误、防点击劫持头与无害 DOM 反射线索。未安装 Playwright 时如实返回 unavailable。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "站内起始路径，默认 /",
+                    },
+                    "session": {
+                        "type": "string",
+                        "description": "可选会话标识（auth:<id> 或 login 返回的 session）",
+                    },
+                    "max_pages": {
+                        "type": "integer",
+                        "description": "最多访问同源 SPA 路由数（1-5，默认 3）",
+                    },
                 },
             },
         },
@@ -1603,6 +1628,17 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             source="Codex Agent",
             fingerprint=fingerprint,
         )
+        if exchange_id:
+            bind_finding_traffic(
+                saved["id"],
+                [
+                    {
+                        "exchange_id": exchange_id,
+                        "role": "verification",
+                        "note": "Codex report_finding 证据绑定",
+                    }
+                ],
+            )
         return {
             "saved": True,
             "finding_id": saved["id"],
@@ -1645,6 +1681,37 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 ),
             ),
         )
+    if name == "browser_recon":
+        from .browser_probe import run_browser_recon
+
+        budget_block = _request_budget_exhausted(task)
+        if budget_block is not None:
+            return budget_block
+        start_path = str(args.get("path") or "/").strip() or "/"
+        if not start_path.startswith("/"):
+            start_path = f"/{start_path}"
+        start_url = f"{target}{start_path}" if start_path != "/" else target
+        if not target_is_authorized(start_url, scopes):
+            return {"blocked": True, "reason": "浏览器侦察起始路径超出授权范围"}
+        browser_headers: dict[str, str] = {}
+        session_id = str(args.get("session") or "").strip()
+        if session_id:
+            session = _resolve_session(task, session_id)
+            if not session:
+                return {"error": f"未知 session={session_id}"}
+            browser_headers.update(session.get("headers") or {})
+        max_pages = max(1, min(int(args.get("max_pages") or 3), 5))
+        try:
+            return asyncio.run(
+                run_browser_recon(
+                    start_url,
+                    scopes,
+                    headers=browser_headers or None,
+                    max_pages=max_pages,
+                )
+            )
+        except ValueError as exc:
+            return {"blocked": True, "reason": str(exc)}
     if name == "get_state":
         traffic = _codex_traffic(task_id)
         findings = [

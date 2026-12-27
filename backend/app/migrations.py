@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 
-LATEST_SCHEMA_VERSION = 39
+LATEST_SCHEMA_VERSION = 40
 
 
 @dataclass(frozen=True)
@@ -979,6 +979,40 @@ PRODUCT_MATCH_AND_PLACEHOLDER_MIGRATION = Migration(
 )
 
 
+FINDING_TRAFFIC_BINDING_BACKFILL_MIGRATION = Migration(
+    version=40,
+    name="finding_traffic_binding_backfill",
+    statements=(
+        # Codex / Agent Loop 曾只把 traffic_exchange_id 写进 evidence，没有写绑定行，
+        # 导致详情浮窗看不到流量包。这里按 evidence 回填绑定表（仅限同任务的有效交换）。
+        """
+        INSERT OR IGNORE INTO finding_traffic_bindings
+          (id, finding_id, exchange_id, role, note, created_at)
+        SELECT
+          'binding_backfill_' || f.id,
+          f.id,
+          t.id,
+          CASE WHEN UPPER(f.status) = 'CONFIRMED' THEN 'proof' ELSE 'verification' END,
+          '迁移回填：从发现证据 traffic_exchange_id 关联',
+          strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now')
+        FROM findings f
+        JOIN traffic_exchanges t
+          ON t.id = CASE WHEN json_valid(f.evidence)
+                         THEN json_extract(f.evidence, '$.traffic_exchange_id') END
+         AND t.task_id = f.task_id
+        WHERE CASE WHEN json_valid(f.evidence)
+                   THEN json_extract(f.evidence, '$.traffic_exchange_id') END IS NOT NULL
+          AND CASE WHEN json_valid(f.evidence)
+                   THEN json_extract(f.evidence, '$.traffic_exchange_id') END != ''
+          AND NOT EXISTS (
+            SELECT 1 FROM finding_traffic_bindings b
+            WHERE b.finding_id = f.id AND b.exchange_id = t.id
+          )
+        """,
+    ),
+)
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     INDEX_MIGRATION,
     DUAL_GRAPH_MIGRATION,
@@ -1018,6 +1052,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     FINGERPRINT_MATCHER_SEARCH_MIGRATION,
     KNOWLEDGE_DETAIL_FTS_MIGRATION,
     PRODUCT_MATCH_AND_PLACEHOLDER_MIGRATION,
+    FINDING_TRAFFIC_BINDING_BACKFILL_MIGRATION,
 )
 
 

@@ -291,3 +291,72 @@ def test_fingerprint_matcher_and_product_match() -> None:
 
     matched = fe.match_product_version("Apache Log4j", "", {"product": "Log4j2", "version_range": "", "payload": {"affected_products": [{"product": "Log4j2", "vendor": "Apache", "display_name": "Apache Log4j2", "version_range": ""}]}})
     assert matched is not None
+
+
+def test_promote_verified_agent_finding_binds_traffic(tmp_path, monkeypatch) -> None:
+    task = _setup_db(tmp_path, monkeypatch)
+    organization = store_module.get_organization("org_lab")
+    assert organization is not None
+    exchange = traffic_module.record_traffic_exchange(
+        task_id=task["id"],
+        organization_id=organization["id"],
+        tool_id="codex",
+        method="GET",
+        url="https://target.test/api/users",
+        response_status=200,
+        response_headers={"content-type": "application/json"},
+        response_body=b'{"users": []}',
+        response_truncated=False,
+        duration_ms=5,
+        content_type="application/json",
+    )
+    finding = store_module.upsert_finding(
+        task_id=task["id"],
+        project_id="proj_default",
+        organization_id=organization["id"],
+        title="越权读取用户列表",
+        severity="HIGH",
+        status="NEEDS_REVIEW",
+        category="codex",
+        cwe="CWE-639",
+        cve="",
+        asset="https://target.test",
+        endpoint="/api/users",
+        evidence={
+            "method": "GET",
+            "url": "https://target.test/api/users",
+            "status": 200,
+            "headers": {"content-type": "application/json"},
+        },
+        impact="impact",
+        remediation="remediation",
+        source="Codex Agent",
+        fingerprint="promote-bind-fp",
+    )
+    assert traffic_module.list_finding_traffic(finding["id"]) == []
+
+    status = orch_module._promote_verified_agent_finding(
+        task["id"],
+        finding,
+        {
+            "status": "verified",
+            "validator": "agent-loop-retest",
+            "reason": "双身份复测通过",
+            "cwe": "",
+        },
+        [
+            {
+                "exchange_id": exchange["id"],
+                "method": "GET",
+                "url": "https://target.test/api/users",
+                "status": 200,
+                "headers": {"content-type": "application/json"},
+            }
+        ],
+    )
+
+    linked = traffic_module.list_finding_traffic(finding["id"])
+    assert [item["id"] for item in linked] == [exchange["id"]]
+    assert linked[0]["role"] == (
+        "proof" if status == "CONFIRMED" else "verification"
+    )

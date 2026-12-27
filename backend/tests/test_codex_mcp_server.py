@@ -49,12 +49,18 @@ def test_report_finding_matches_absolute_url_and_strips_method(monkeypatch) -> N
         ],
     )
     captured: dict[str, object] = {}
+    bound: list[tuple[str, list[dict[str, str]]]] = []
 
     def fake_upsert(**kwargs):
         captured.update(kwargs)
         return {"id": "vuln_1", **kwargs}
 
     monkeypatch.setattr(mcp, "upsert_finding", fake_upsert)
+    monkeypatch.setattr(
+        mcp,
+        "bind_finding_traffic",
+        lambda finding_id, refs: bound.append((finding_id, refs)) or [],
+    )
     result = mcp._exec_tool(
         "report_finding",
         {
@@ -67,6 +73,8 @@ def test_report_finding_matches_absolute_url_and_strips_method(monkeypatch) -> N
     assert result["has_evidence"] is True
     assert result["matched_exchange"] == "traffic_1"
     assert captured["endpoint"] == "https://example.test/admin/login"
+    assert bound and bound[0][0] == "vuln_1"
+    assert bound[0][1][0]["exchange_id"] == "traffic_1"
 
 
 def test_codex_mcp_knowledge_query_uses_stage_router(monkeypatch) -> None:
