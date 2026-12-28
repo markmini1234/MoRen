@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 
-LATEST_SCHEMA_VERSION = 40
+LATEST_SCHEMA_VERSION = 41
 
 
 @dataclass(frozen=True)
@@ -1013,6 +1013,40 @@ FINDING_TRAFFIC_BINDING_BACKFILL_MIGRATION = Migration(
 )
 
 
+CODEX_AGENT_SESSION_MIGRATION = Migration(
+    version=41,
+    name="codex_agent_sessions_and_evidence_cache",
+    statements=(
+        """
+        CREATE TABLE IF NOT EXISTS agent_sessions (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          session_id TEXT NOT NULL,
+          headers_json TEXT NOT NULL DEFAULT '{}',
+          cookies_json TEXT NOT NULL DEFAULT '{}',
+          name TEXT NOT NULL DEFAULT '',
+          role TEXT NOT NULL DEFAULT '',
+          source TEXT NOT NULL DEFAULT 'runtime',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE(task_id, session_id)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_agent_sessions_task ON agent_sessions(task_id)",
+        """
+        CREATE TABLE IF NOT EXISTS agent_evidence_cache (
+          task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          kind TEXT NOT NULL,
+          cache_key TEXT NOT NULL,
+          payload_json TEXT NOT NULL DEFAULT '{}',
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (task_id, kind, cache_key)
+        )
+        """,
+    ),
+)
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     INDEX_MIGRATION,
     DUAL_GRAPH_MIGRATION,
@@ -1053,6 +1087,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     KNOWLEDGE_DETAIL_FTS_MIGRATION,
     PRODUCT_MATCH_AND_PLACEHOLDER_MIGRATION,
     FINDING_TRAFFIC_BINDING_BACKFILL_MIGRATION,
+    CODEX_AGENT_SESSION_MIGRATION,
 )
 
 

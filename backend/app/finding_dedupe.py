@@ -74,7 +74,8 @@ ISSUE_BUCKETS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 _DEDUPE_BUCKET_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("xss", ("xss", "跨站", "cross-site scripting", "html injection")),
+    ("csrf", ("csrf", "跨站请求伪造", "cross-site request forgery", "anti-csrf")),
+    ("xss", ("xss", "跨站脚本", "跨站攻击", "cross-site scripting", "html injection")),
     ("nosqli", ("nosql",)),
     ("sqli", (
         "sql injection", "sql 注入", "sql注入", "sqli",
@@ -84,13 +85,13 @@ _DEDUPE_BUCKET_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     )),
     ("xxe", ("xxe", "xml external", "外部实体")),
     ("captcha", ("captcha", "验证码")),
-    ("csrf", ("csrf", "跨站请求伪造", "cross-site request forgery", "anti-csrf")),
     ("jwt-alg-none", (
         "alg=none", "alg: none", "未签名", "unsigned token", "unsigned jwt",
         "forged jwt", "algorithm confusion", "签名绕过",
     )),
-    ("jwt-leak", (
-        "口令哈希", "password hash", "hash leak", "token leak",
+    ("pwd-hash", (
+        "口令哈希", "密码哈希", "password hash", "password_hash",
+        "hash leak", "token leak",
     )),
     ("coupon", ("coupon", "优惠券", "折扣码")),
     ("nft-web3", ("nft", "web3", "blockchain", "wallet depletion", "honey pot")),
@@ -114,6 +115,9 @@ _DEDUPE_BUCKET_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("metrics", (
         "metrics", "prometheus", "访问日志", "日志泄露", "access log", "access-log",
         "audit log", "审计日志", "log disclosure", "监控指标", "指标端点", "logs", "日志",
+    )),
+    ("dir-listing", (
+        "目录列表", "目录浏览", "目录清单", "目录暴露", "directory listing",
     )),
     ("fileread", (
         "ftp", "path traversal", "null-byte", "null byte", "路径穿越", "空字节", "穿越",
@@ -225,7 +229,27 @@ def _is_takeover_title(title: str) -> bool:
     return any(pattern.search(str(title or "")) for pattern in _TAKEOVER_ACTION_PATTERNS)
 
 
-def dedupe_bucket(title: str) -> str:
+_GENERIC_DIFFERENTIAL_TITLES = (
+    "受控输入导致归一化响应变化",
+    "响应差异",
+    "differential response",
+)
+_SQLI_EVIDENCE_MARKERS = (
+    "' or ",
+    "%27+or",
+    "%27 or",
+    "or+1%3d1",
+    "or 1=1",
+    "union+select",
+    "union select",
+    "sleep(",
+    "waitfor delay",
+    "'--",
+    "%27--",
+)
+
+
+def dedupe_bucket(title: str, evidence_hint: str = "") -> str:
     """面向去重的保守问题分类：命中已知同义词返回统一桶名，否则退回原标题核心词。"""
     text = str(title or "").lower()
     for bucket, markers in _DEDUPE_BUCKET_RULES:
@@ -233,6 +257,10 @@ def dedupe_bucket(title: str) -> str:
             return "takeover"
         if any(marker in text for marker in markers):
             return bucket
+    if evidence_hint and any(marker in text for marker in _GENERIC_DIFFERENTIAL_TITLES):
+        hint = str(evidence_hint).lower()
+        if any(marker in hint for marker in _SQLI_EVIDENCE_MARKERS):
+            return "sqli"
     legacy = issue_bucket(title)
     return _LEGACY_BUCKET_ALIASES.get(legacy, legacy)
 
@@ -269,19 +297,23 @@ def issue_bucket(title: str) -> str:
     return title_core(title)
 
 
-_GLOBAL_ASSET_BUCKETS = frozenset({"jwt-alg-none", "headers", "csrf"})
+_GLOBAL_ASSET_BUCKETS = frozenset({"jwt-alg-none", "headers"})
 
 
-def finding_signature(title: str, endpoint: str) -> tuple[str, str]:
-    bucket = dedupe_bucket(title)
+def finding_signature(
+    title: str, endpoint: str, evidence_hint: str = ""
+) -> tuple[str, str]:
+    bucket = dedupe_bucket(title, evidence_hint)
     if bucket in _GLOBAL_ASSET_BUCKETS:
         return "*", bucket
     path = _normalize_path(endpoint)
     return path, bucket
 
 
-def canonical_finding_fingerprint(asset: str, title: str, endpoint: str) -> str:
+def canonical_finding_fingerprint(
+    asset: str, title: str, endpoint: str, evidence_hint: str = ""
+) -> str:
     """跨来源统一的 Web 发现指纹：资产 + 归一化路径 + 去重问题桶。"""
-    path, bucket = finding_signature(title, endpoint)
+    path, bucket = finding_signature(title, endpoint, evidence_hint)
     material = f"{FINGERPRINT_PREFIX}|{_normalize_asset(asset)}|{path}|{bucket}"
     return hashlib.sha256(material.encode("utf-8")).hexdigest()[:24]

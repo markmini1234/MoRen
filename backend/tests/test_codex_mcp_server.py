@@ -1,3 +1,6 @@
+import threading
+from dataclasses import replace
+
 from app.agent import codex_mcp_server as mcp
 
 
@@ -208,3 +211,281 @@ def test_sandbox_exec_records_tool_execution(monkeypatch) -> None:
     assert recorded["tool_id"] == "sandbox-exec"
     assert recorded["action_level"] == 3
     assert recorded["status"] == "COMPLETED"
+
+
+def test_probe_race_fires_concurrent_burst_and_reports_anomaly(monkeypatch) -> None:
+    task = {
+        "id": "task_race",
+        "target": "https://example.test",
+        "scope_snapshot": ["https://example.test"],
+        "task_config": {},
+    }
+    monkeypatch.setattr(mcp, "_task", lambda: task)
+    monkeypatch.setattr(mcp, "list_traffic_page", lambda **kwargs: ([], 0))
+    lock = threading.Lock()
+    calls: list[str] = []
+
+    def fake_execute(_task, args):
+        with lock:
+            calls.append(str(args.get("path")))
+            index = len(calls)
+        if index <= 2:
+            return {
+                "status": 200,
+                "body": '{"redeemed":true}',
+                "exchange_id": f"ex_{index}",
+            }
+        return {
+            "status": 429,
+            "body": '{"error":"coupon already used"}',
+            "exchange_id": f"ex_{index}",
+        }
+
+    monkeypatch.setattr(mcp, "_execute_probe_item", fake_execute)
+
+    result = mcp._exec_tool(
+        "probe_race", {"path": "/api/coupons/redeem", "concurrency": 4}
+    )
+
+    assert result["concurrency"] == 4
+    assert result["executed"] == 4
+    assert result["status_counts"] == {"200": 2, "429": 2}
+    assert result["multiple_successes"] is True
+    assert result["anomaly"] is True
+    assert len(result["results"]) == 4
+    assert all(item["exchange_id"].startswith("ex_") for item in result["results"])
+
+
+def test_probe_race_blocks_when_budget_cannot_cover_burst(monkeypatch) -> None:
+    task = {
+        "id": "task_race",
+        "target": "https://example.test",
+        "scope_snapshot": ["https://example.test"],
+        "task_config": {"budget": {"max_http_requests": 5}},
+    }
+    monkeypatch.setattr(mcp, "_task", lambda: task)
+    monkeypatch.setattr(mcp, "list_traffic_page", lambda **kwargs: ([], 3))
+    monkeypatch.setattr(
+        mcp,
+        "_execute_probe_item",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("不应发出请求")),
+    )
+
+    result = mcp._exec_tool(
+        "probe_race", {"path": "/api/coupons/redeem", "concurrency": 4}
+    )
+
+    assert result["blocked"] is True
+    assert result["rule"] == "request_budget_exhausted"
+
+
+class _FakeOracle:
+    base_url = "http://127.0.0.1:9999"
+
+    def __init__(self) -> None:
+        self.hits: dict[str, list[dict[str, str]]] = {}
+
+    def mint(self):
+        self.hits["tok1"] = []
+        return "tok1", f"{self.base_url}/oob/tok1"
+
+    def poll(self, token: str):
+        return list(self.hits.get(token, []))
+
+
+def test_oob_mint_and_poll_reports_callback(monkeypatch) -> None:
+    task = {
+        "id": "task_oob",
+        "target": "https://example.test",
+        "scope_snapshot": ["https://example.test"],
+        "task_config": {},
+    }
+    oracle = _FakeOracle()
+    monkeypatch.setattr(mcp, "_task", lambda: task)
+    monkeypatch.setattr(mcp, "get_oob", lambda: oracle)
+
+    minted = mcp._exec_tool("oob_mint", {"note": "blind ssrf"})
+    assert minted["token"] == "tok1"
+    assert minted["callback_url"] == "http://127.0.0.1:9999/oob/tok1"
+    assert minted["listener"] == "http://127.0.0.1:9999"
+
+    pending = mcp._exec_tool("oob_poll", {"token": "tok1"})
+    assert pending["callback_received"] is False
+    assert pending["hit_count"] == 0
+
+    oracle.hits["tok1"] = [
+        {"path": "/oob/tok1", "method": "GET", "remote_addr": "127.0.0.1"}
+    ]
+    hit = mcp._exec_tool("oob_poll", {"token": "tok1"})
+    assert hit["callback_received"] is True
+    assert hit["hit_count"] == 1
+
+
+def test_report_finding_uses_oob_evidence_when_callback_received(monkeypatch) -> None:
+    task = {
+        "id": "task_oob",
+        "target": "https://example.test",
+        "scope_snapshot": ["https://example.test"],
+        "project_id": "proj",
+        "organization_id": "org",
+    }
+    oracle = _FakeOracle()
+    oracle.hits["tok1"] = [{"path": "/oob/tok1", "method": "GET"}]
+    monkeypatch.setattr(mcp, "_task", lambda: task)
+    monkeypatch.setattr(mcp, "get_oob", lambda: oracle)
+    monkeypatch.setattr(mcp, "_codex_traffic", lambda task_id: [])
+    monkeypatch.setattr(mcp, "list_tool_executions", lambda task_id: [])
+    monkeypatch.setattr(mcp, "_lookup_evidence", lambda *args: None)
+    captured: dict[str, object] = {}
+
+    def fake_upsert(**kwargs):
+        captured.update(kwargs)
+        return {"id": "vuln_oob", **kwargs}
+
+    monkeypatch.setattr(mcp, "upsert_finding", fake_upsert)
+    monkeypatch.setattr(mcp, "bind_finding_traffic", lambda *args, **kwargs: [])
+
+    result = mcp._exec_tool(
+        "report_finding",
+        {
+            "title": "盲 SSRF — 服务端回连 OOB 地址",
+            "endpoint": "/api/fetch",
+            "evidence": "目标服务端请求了注入的回调地址",
+            "oob_token": "tok1",
+        },
+    )
+
+    assert result["saved"] is True
+    evidence = captured["evidence"]
+    assert evidence["evidence_kind"] == "oob"
+    assert evidence["callback_token"] == "tok1"
+    assert evidence["callback_received"] is True
+
+
+def test_report_finding_rejects_oob_token_without_callback(monkeypatch) -> None:
+    task = {
+        "id": "task_oob",
+        "target": "https://example.test",
+        "scope_snapshot": ["https://example.test"],
+        "project_id": "proj",
+        "organization_id": "org",
+    }
+    oracle = _FakeOracle()
+    oracle.hits["tok1"] = []
+    monkeypatch.setattr(mcp, "_task", lambda: task)
+    monkeypatch.setattr(mcp, "get_oob", lambda: oracle)
+    monkeypatch.setattr(mcp, "_codex_traffic", lambda task_id: [])
+    monkeypatch.setattr(mcp, "list_tool_executions", lambda task_id: [])
+
+    result = mcp._exec_tool(
+        "report_finding",
+        {
+            "title": "盲 SSRF — 尚未收到回连",
+            "endpoint": "/api/fetch",
+            "evidence": "猜测存在 SSRF",
+            "oob_token": "tok1",
+        },
+    )
+
+    assert result["rejected"] is True
+    assert result["oob_received"] is False
+
+
+def test_dependency_audit_auto_persists_version_matches(monkeypatch) -> None:
+    task = {
+        "id": "task_sca",
+        "target": "https://example.test",
+        "scope_snapshot": ["https://example.test"],
+        "project_id": "proj",
+        "organization_id": "org",
+    }
+    monkeypatch.setattr(mcp, "_task", lambda: task)
+    monkeypatch.setattr(
+        mcp,
+        "record_tool_execution",
+        lambda **kwargs: {"id": "tool_sca", **kwargs},
+    )
+    monkeypatch.setattr(
+        "app.agent.js_analysis.extract_js_libraries",
+        lambda text: [],
+    )
+    monkeypatch.setattr(
+        "app.fingerprint_engine.match_product_version",
+        lambda name, version, item: {"version_match": "matched"},
+    )
+    monkeypatch.setattr(
+        "app.knowledge_store.list_knowledge_page",
+        lambda **kwargs: (
+            [
+                {
+                    "external_id": "CVE-2021-23337",
+                    "title": "lodash command injection",
+                    "severity": "high",
+                    "cwe": "CWE-1321",
+                    "version_range": "<4.17.21",
+                }
+            ],
+            1,
+        ),
+    )
+    saved: list[dict[str, object]] = []
+
+    def fake_upsert(**kwargs):
+        saved.append(kwargs)
+        return {"id": "vuln_sca", **kwargs}
+
+    monkeypatch.setattr(mcp, "upsert_finding", fake_upsert)
+
+    result = mcp._exec_tool(
+        "dependency_audit",
+        {"dependencies": [{"name": "lodash", "version": "4.17.15"}]},
+    )
+
+    assert result["persisted_count"] == 1
+    assert len(saved) == 1
+    assert saved[0]["cve"] == "CVE-2021-23337"
+    assert saved[0]["category"] == "dependency"
+    assert saved[0]["endpoint"] == "dependency/npm/lodash@4.17.15"
+    assert saved[0]["evidence"]["evidence_kind"] == "tool"
+    assert saved[0]["evidence"]["tool_execution_id"] == "tool_sca"
+
+
+def test_agent_session_is_shared_via_database(tmp_path, monkeypatch) -> None:
+    from app import config as config_module
+    from app import db as db_module
+    from app import store as store_module
+    from app import traffic_store as traffic_module
+
+    test_config = replace(
+        config_module.config,
+        data_dir=tmp_path,
+        db_path=tmp_path / "sessions.db",
+        workspaces_dir=tmp_path / "workspaces",
+    )
+    for module in (db_module, store_module, traffic_module, mcp):
+        monkeypatch.setattr(module, "config", test_config, raising=False)
+    db_module.initialize_database()
+    org = store_module.get_organization("org_lab")
+    task = store_module.create_task_record(
+        "proj_default",
+        org["id"],
+        "session test",
+        "https://target.test",
+        ["https://target.test"],
+    )
+    session_id = mcp._new_session(
+        task,
+        headers={"Authorization": "Bearer abc"},
+        cookies={"sid": "cookie-1"},
+    )
+    mcp._SESSIONS.clear()
+
+    resolved = mcp._resolve_session(task, session_id)
+
+    assert resolved is not None
+    assert resolved["headers"]["Authorization"] == "Bearer abc"
+    assert resolved["cookies"]["sid"] == "cookie-1"
+    merged = mcp.merge_agent_session_cookies(
+        task["id"], session_id, {"theme": "dark"}
+    )
+    assert merged == {"sid": "cookie-1", "theme": "dark"}

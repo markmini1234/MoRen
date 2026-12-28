@@ -244,6 +244,75 @@ _EXPOSED_FILE_RE = re.compile(
 )
 
 
+_HYPOTHESIS_DOMAIN_KINDS: dict[str, tuple[str, ...]] = {
+    "idor_bola": ("access_control",),
+    "unauth_or_bfla": ("access_control", "auth_session"),
+    "mass_assignment": ("business_logic",),
+    "open_redirect": ("client_frontend",),
+}
+
+
+def domain_contract_slice(
+    contract: dict[str, Any] | None,
+    domain_ids: tuple[str, ...] | list[str],
+) -> dict[str, Any]:
+    """从完整 TargetContract 切出指定安全域的端点、假设与角色，供专职 Worker 使用。"""
+    contract = contract or {}
+    wanted = [str(domain_id) for domain_id in domain_ids]
+    specs = [spec for spec in _COVERAGE_DOMAINS if spec["id"] in wanted]
+    hints = tuple(
+        str(hint).lower() for spec in specs for hint in spec["path_hints"]
+    )
+    endpoints = [
+        endpoint
+        for endpoint in (contract.get("endpoints") or [])
+        if isinstance(endpoint, dict)
+        and any(hint in str(endpoint.get("path") or "").lower() for hint in hints)
+    ]
+    if len(endpoints) < 8:
+        seen = {
+            (str(endpoint.get("method") or ""), str(endpoint.get("path") or ""))
+            for endpoint in endpoints
+        }
+        for endpoint in contract.get("endpoints") or []:
+            if not isinstance(endpoint, dict):
+                continue
+            key = (
+                str(endpoint.get("method") or ""),
+                str(endpoint.get("path") or ""),
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            endpoints.append(endpoint)
+            if len(endpoints) >= 12:
+                break
+    hypotheses = [
+        hypothesis
+        for hypothesis in (contract.get("derived_hypotheses") or [])
+        if isinstance(hypothesis, dict)
+        and set(
+            _HYPOTHESIS_DOMAIN_KINDS.get(str(hypothesis.get("kind") or ""), ())
+        )
+        & set(wanted)
+    ]
+    return {
+        "target": str(contract.get("target") or ""),
+        "domains": [
+            {
+                "id": spec["id"],
+                "label": spec["label"],
+                "suggested_next": spec["suggested_next"],
+            }
+            for spec in specs
+        ],
+        "endpoints": endpoints[:24],
+        "derived_hypotheses": hypotheses[:12],
+        "roles": contract.get("roles") or [],
+        "endpoint_count": len(endpoints),
+    }
+
+
 def compute_domain_coverage_ledger(
     *,
     contract: dict[str, Any] | None,

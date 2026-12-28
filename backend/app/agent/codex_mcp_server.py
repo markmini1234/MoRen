@@ -14,7 +14,9 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit
@@ -36,13 +38,19 @@ from ..store import (
     find_pending_scoped_tool_approval,
     find_rejected_scoped_tool_approval,
     get_auth_profile_secret,
+    get_agent_evidence,
+    get_agent_session,
     get_organization,
     get_settings,
     get_source,
     get_task,
+    list_agent_sessions,
     list_auth_profiles,
     list_findings,
     list_tool_executions,
+    merge_agent_session_cookies,
+    create_agent_session,
+    put_agent_evidence,
     record_tool_execution,
     record_tool_guard_decision,
     task_has_scoped_tool_approval,
@@ -63,6 +71,7 @@ from ..waf import (
 )
 from .attack_skills import route_and_prompt
 from .http_guard import evaluate_http_probe_guard
+from .oob_oracle import get_oob
 from .sandbox_exec import (
     DEFAULT_TIMEOUT_SECONDS as SANDBOX_DEFAULT_TIMEOUT_SECONDS,
     MAX_TIMEOUT_SECONDS as SANDBOX_MAX_TIMEOUT_SECONDS,
@@ -78,8 +87,8 @@ def _task() -> dict[str, Any]:
     return task
 
 
-# 会话句柄表：login 成功后在网关进程内保存 Authorization/Cookie，probe 用 session=id
-# 复用，避免模型手抄超长 JWT 导致字符损坏。进程随单次 Codex 任务存活。
+# 会话句柄表：login 成功后保存 Authorization/Cookie（DB 为准，进程内缓存加速），
+# probe 用 session=id 复用，避免模型手抄超长 JWT 导致字符损坏。并行 Worker 共享同一会话池。
 _SESSIONS: dict[str, dict[str, Any]] = {}
 _SESSION_SEQ = [0]
 _VERIFIED_SPECS: dict[str, dict[str, Any]] = {}
@@ -92,11 +101,18 @@ DEFAULT_BROWSER_UA = (
 
 
 def _new_session(
+    task: dict[str, Any] | None = None,
     headers: dict[str, str] | None = None,
     cookies: dict[str, str] | None = None,
 ) -> str:
-    _SESSION_SEQ[0] += 1
-    session_id = f"s{_SESSION_SEQ[0]}"
+    task_id = str((task or {}).get("id") or "")
+    if task_id:
+        session_id = create_agent_session(
+            task_id, headers=headers, cookies=cookies
+        )
+    else:
+        _SESSION_SEQ[0] += 1
+        session_id = f"s{_SESSION_SEQ[0]}"
     _SESSIONS[session_id] = {
         "headers": dict(headers or {}),
         "cookies": dict(cookies or {}),
@@ -144,12 +160,34 @@ def _profile_sessions(task: dict[str, Any]) -> dict[str, dict[str, Any]]:
 def _resolve_session(task: dict[str, Any], session_id: str) -> dict[str, Any] | None:
     if not session_id:
         return None
+    task_id = str(task.get("id") or "")
+    if task_id and not session_id.startswith("auth:"):
+        stored = get_agent_session(task_id, session_id)
+        if stored is not None:
+            _SESSIONS[session_id] = stored
+            return stored
     if session_id in _SESSIONS:
         return _SESSIONS[session_id]
     for key, session in _profile_sessions(task).items():
         if session_id == key or session.get("name") == session_id:
             return session
     return None
+
+
+def _cache_evidence(
+    task_id: str, kind: str, cache_key: str, payload: dict[str, Any]
+) -> None:
+    if not task_id or not cache_key:
+        return
+    put_agent_evidence(task_id, kind, cache_key, payload)
+
+
+def _lookup_evidence(
+    task_id: str, kind: str, cache_key: str
+) -> dict[str, Any] | None:
+    if not task_id or not cache_key:
+        return None
+    return get_agent_evidence(task_id, kind, cache_key)
 
 
 def _extract_token(data: Any) -> str:
@@ -263,6 +301,35 @@ def _tool_defs() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "probe_race",
+            "description": (
+                "并发竞态探针：受控同时发出 2-15 个相同请求（默认 10），用于点赞并发、"
+                "验证码/限流绕过、优惠券并发核销等竞态验证。返回每个 exchange_id、"
+                "状态码分布与正文哈希分布，多请求同时成功或响应不一致时标记 anomaly=true。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "method": {"type": "string", "default": "POST"},
+                    "path": {"type": "string"},
+                    "query": {"type": "object"},
+                    "headers": {"type": "object"},
+                    "body": {},
+                    "raw_body": {"type": "string"},
+                    "content_type": {"type": "string"},
+                    "session": {"type": "string"},
+                    "token": {"type": "string"},
+                    "concurrency": {
+                        "type": "integer",
+                        "minimum": 2,
+                        "maximum": 15,
+                        "default": 10,
+                    },
+                },
+                "required": ["path"],
+            },
+        },
+        {
             "name": "waf_probe",
             "description": (
                 "识别 WAF 并做有界变异重试。先发基线请求并识别 WAF 指纹；"
@@ -368,6 +435,10 @@ def _tool_defs() -> list[dict[str, Any]]:
                     "endpoint": {"type": "string"},
                     "method": {"type": "string", "description": "产生该发现的 HTTP 方法，用于精确匹配流量"},
                     "exchange_id": {"type": "string", "description": "probe/probe_batch 返回的 exchange_id，优先作为直接证据"},
+                    "oob_token": {
+                        "type": "string",
+                        "description": "oob_mint 返回的 token；若 oob_poll 已收到目标回连，将作为 OOB 证据落库并可自动确认",
+                    },
                     "evidence": {"type": "string"},
                     "reproduction": {
                         "type": "object",
@@ -488,7 +559,7 @@ def _tool_defs() -> list[dict[str, Any]]:
         },
         {
             "name": "dependency_audit",
-            "description": "只读供应链与前端依赖漏洞分析（SCA）：输入依赖列表或 package.json / JS 文本，自动提取组件版本并比对本地知识库与 OSV 漏洞库，返回命中的 CVE/版本范围。",
+            "description": "只读供应链与前端依赖漏洞分析（SCA）：输入依赖列表或 package.json / JS 文本，自动提取组件版本并比对本地知识库与 OSV 漏洞库，返回命中的 CVE/版本范围；命中明确版本 CVE 时自动生成待复核发现记录（无需再手动 report_finding）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -514,6 +585,37 @@ def _tool_defs() -> list[dict[str, Any]]:
                         "description": "可选：前端 JS 文本，自动提取已知前端库版本",
                     },
                 },
+            },
+        },
+        {
+            "name": "oob_mint",
+            "description": (
+                "生成一个带外回连（OOB）回调地址，用于盲 SSRF、盲 XXE、无回显注入的客观证明。"
+                "把 callback_url 注入目标参数后，用 oob_poll(token) 查询是否收到回连；"
+                "同一次会话内完成 mint → 注入 → poll。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "note": {"type": "string", "description": "可选：标注该 token 的用途"},
+                },
+            },
+        },
+        {
+            "name": "oob_poll",
+            "description": "查询 oob_mint 生成 token 是否收到目标回连（盲 SSRF/XXE/无回显注入）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "token": {"type": "string"},
+                    "wait_seconds": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 10,
+                        "default": 0,
+                    },
+                },
+                "required": ["token"],
             },
         },
         {
@@ -980,9 +1082,17 @@ def _execute_probe_item(
     response_session = session_id
     if resp_cookies:
         if response_session and response_session in _SESSIONS:
-            _SESSIONS[response_session]["cookies"].update(resp_cookies)
+            if task["id"]:
+                merged_cookies = merge_agent_session_cookies(
+                    str(task["id"]), response_session, resp_cookies
+                )
+                _SESSIONS[response_session]["cookies"] = dict(
+                    merged_cookies if merged_cookies is not None else resp_cookies
+                )
+            else:
+                _SESSIONS[response_session]["cookies"].update(resp_cookies)
         else:
-            response_session = _new_session(cookies=resp_cookies)
+            response_session = _new_session(task, cookies=resp_cookies)
     text = resp.text
     offset = max(0, int(args.get("body_offset") or 0))
     limit = min(max(int(args.get("body_limit") or 4000), 200), 20000)
@@ -1360,6 +1470,146 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         return _sandbox_exec(task, args)
     if name == "probe":
         return _execute_probe_item(task, args)
+    if name == "probe_race":
+        concurrency = min(max(int(args.get("concurrency") or 10), 2), 15)
+        budget_block = _request_budget_exhausted(task)
+        if budget_block is not None:
+            return budget_block
+        configured_budget = int(
+            ((task.get("task_config") or {}).get("budget") or {}).get(
+                "max_http_requests"
+            )
+            or 0
+        )
+        if configured_budget > 0:
+            _rows, used = list_traffic_page(task_id=str(task["id"]), limit=1)
+            if int(used or 0) + concurrency > configured_budget:
+                return {
+                    "blocked": True,
+                    "approval_required": False,
+                    "rule": "request_budget_exhausted",
+                    "reason": (
+                        f"并发竞态需要 {concurrency} 次请求，剩余预算不足"
+                        f"（{used}/{configured_budget}）"
+                    ),
+                }
+        barrier = threading.Barrier(concurrency)
+
+        def _fire(index: int) -> dict[str, Any]:
+            barrier.wait(timeout=10)
+            started = time.monotonic()
+            result = _execute_probe_item(task, dict(args))
+            return {
+                "index": index,
+                "elapsed_ms": int((time.monotonic() - started) * 1000),
+                **result,
+            }
+
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=concurrency
+        ) as pool:
+            futures = [pool.submit(_fire, index) for index in range(concurrency)]
+            results: list[dict[str, Any]] = []
+            for future in futures:
+                try:
+                    results.append(future.result())
+                except (
+                    httpx.HTTPError,
+                    OSError,
+                    threading.BrokenBarrierError,
+                ) as exc:
+                    results.append({"error": str(exc)[:300]})
+        completed = [
+            result
+            for result in results
+            if not result.get("blocked") and not result.get("error")
+        ]
+        status_counts = Counter(
+            int(result.get("status") or 0) for result in completed
+        )
+        body_hashes = Counter(
+            hashlib.sha256(
+                str(result.get("body") or "").encode("utf-8", "replace")
+            ).hexdigest()[:12]
+            for result in completed
+        )
+        success_count = sum(
+            1 for result in completed if 200 <= int(result.get("status") or 0) < 300
+        )
+        return {
+            "concurrency": concurrency,
+            "executed": len(completed),
+            "success_count": success_count,
+            "status_counts": {str(key): value for key, value in status_counts.items()},
+            "body_hash_counts": dict(body_hashes),
+            "multiple_successes": success_count > 1,
+            "anomaly": len(status_counts) > 1 or len(body_hashes) > 1,
+            "results": [
+                {
+                    "index": result.get("index"),
+                    "status": result.get("status"),
+                    "exchange_id": result.get("exchange_id"),
+                    "elapsed_ms": result.get("elapsed_ms"),
+                    "session": result.get("session"),
+                    "body_preview": str(result.get("body") or "")[:200],
+                    **(
+                        {"error": result["error"]}
+                        if result.get("error")
+                        else {}
+                    ),
+                    **(
+                        {
+                            "blocked": True,
+                            "reason": result.get("reason"),
+                        }
+                        if result.get("blocked")
+                        else {}
+                    ),
+                }
+                for result in results
+            ],
+            "usage": (
+                "multiple_successes=true 表示多个并发请求同时返回 2xx（如优惠券被重复核销）；"
+                "anomaly=true 表示并发请求出现状态码或正文差异。请结合业务语义判断竞态是否成立，"
+                "并把 results[].exchange_id 传给 report_finding。"
+            ),
+        }
+    if name == "oob_mint":
+        oracle = get_oob()
+        token, callback_url = oracle.mint()
+        return {
+            "token": token,
+            "callback_url": callback_url,
+            "listener": oracle.base_url,
+            "note": str(args.get("note") or ""),
+            "usage": (
+                "把 callback_url 注入 url/uri/link/callback/webhook/host 等参数，"
+                "目标服务端请求该地址后用 oob_poll(token) 确认回连。"
+            ),
+        }
+    if name == "oob_poll":
+        token = str(args.get("token") or "").strip()
+        if not token:
+            return {"error": "oob_poll 需要 token"}
+        wait_seconds = min(max(float(args.get("wait_seconds") or 0), 0.0), 10.0)
+        oracle = get_oob()
+        hits = oracle.poll(token)
+        deadline = time.monotonic() + wait_seconds
+        while not hits and time.monotonic() < deadline:
+            time.sleep(0.25)
+            hits = oracle.poll(token)
+        return {
+            "token": token,
+            "callback_received": bool(hits),
+            "hit_count": len(hits),
+            "hits": hits,
+            "usage": (
+                "callback_received=true 表示目标确实回连了 OOB 地址，"
+                "可将 token 作为 report_finding(oob_token=...) 的客观证据。"
+                if hits
+                else "尚未收到回连：确认 callback_url 可被目标访问，或稍后再次 oob_poll。"
+            ),
+        }
     if name == "waf_probe":
         return _waf_probe(task, args)
     if name == "probe_batch":
@@ -1651,7 +1901,7 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         session_headers: dict[str, str] = {}
         if token:
             session_headers["Authorization"] = f"Bearer {token}"
-        session_id = _new_session(headers=session_headers, cookies=cookies)
+        session_id = _new_session(task, headers=session_headers, cookies=cookies)
         return {
             "got_token": bool(token),
             "session": session_id,
@@ -1716,10 +1966,14 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     matched = row
                     break
         matched_status = int(matched.get("response_status") or 0) if matched else 0
-        browser_ev = _VERIFIED_BROWSER.get(match_path)
+        browser_ev = _VERIFIED_BROWSER.get(match_path) or _lookup_evidence(
+            task_id, "browser", match_path
+        )
         title_lower = str(args.get("title") or "").lower()
         if browser_ev is None and any(k in title_lower for k in ("xss", "dom", "csp", "clickjack", "spa", "跨站", "路由")):
-            browser_ev = _VERIFIED_BROWSER.get("__latest__")
+            browser_ev = _VERIFIED_BROWSER.get("__latest__") or _lookup_evidence(
+                task_id, "browser", "__latest__"
+            )
         non_web_tools = [
             ex
             for ex in list_tool_executions(task_id)
@@ -1733,8 +1987,27 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 for k in ("cve", "dependency", "library", "package", "依赖", "供应链", "组件", "xss", "dom", "spa", "source", "源码", "clickjack")
             )
         )
+        oob_token = str(args.get("oob_token") or "").strip()
+        oob_hits: list[dict[str, Any]] = []
+        if oob_token:
+            oob_hits = get_oob().poll(oob_token)
+            if not oob_hits:
+                return {
+                    "rejected": True,
+                    "blocked": True,
+                    "oob_received": False,
+                    "reason": (
+                        f"OOB token {oob_token} 尚未收到任何回连；请先用 oob_poll 确认 "
+                        "callback_received=true 再上报，或去掉 oob_token 以普通证据保留待复核。"
+                    ),
+                }
         # No tool evidence, no finding：HTTP 端点必须有真实流量或 browser_verify 证据；非 Web 类发现允许绑定工具执行
-        if (matched is None or matched_status <= 0) and browser_ev is None and not (non_web_tools and is_non_web_finding):
+        if (
+            (matched is None or matched_status <= 0)
+            and browser_ev is None
+            and not oob_hits
+            and not (non_web_tools and is_non_web_finding)
+        ):
             return {
                 "rejected": True,
                 "blocked": True,
@@ -1774,7 +2047,21 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 }
         exchange_id = str(matched.get("id") or "") if (matched and matched_status > 0) else ""
         matched_headers = matched.get("response_headers") if (matched and matched_status > 0) else None
-        if browser_ev is not None:
+        if oob_hits:
+            evidence = {
+                "evidence_kind": "oob",
+                "method": str(matched.get("method") or args.get("method") or "") if matched else str(args.get("method") or ""),
+                "url": str(matched.get("url") or raw_endpoint) if matched else (endpoint or raw_endpoint),
+                "status": matched_status,
+                "headers": {},
+                "callback_token": oob_token,
+                "callback_received": True,
+                "callback_hits": oob_hits,
+                "verification": str(args.get("evidence") or f"目标服务端回连了注入的 OOB 地址（token={oob_token}）"),
+                "traffic_exchange_id": exchange_id,
+                "engine": "codex",
+            }
+        elif browser_ev is not None:
             evidence = {
                 **browser_ev,
                 "verification": str(args.get("evidence") or browser_ev.get("verification") or ""),
@@ -1792,7 +2079,9 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 "traffic_exchange_id": exchange_id,
                 "engine": "codex",
             }
-            spec_evidence = _VERIFIED_SPECS.get(exchange_id)
+            spec_evidence = _VERIFIED_SPECS.get(exchange_id) or _lookup_evidence(
+                task_id, "spec", exchange_id
+            )
             if isinstance(spec_evidence, dict):
                 for key in (
                     "verification_spec",
@@ -2006,6 +2295,8 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     norm_key = verify_path.split("?", 1)[0].split("#", 1)[0] or "/"
                     _VERIFIED_BROWSER[norm_key] = res["evidence"]
                     _VERIFIED_BROWSER["__latest__"] = res["evidence"]
+                    _cache_evidence(task_id, "browser", norm_key, res["evidence"])
+                    _cache_evidence(task_id, "browser", "__latest__", res["evidence"])
             return res
         except ValueError as exc:
             return {"blocked": True, "reason": str(exc)}
@@ -2081,7 +2372,7 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                             "version_match": hit.get("version_match") or "",
                         }
                     )
-        record_tool_execution(
+        execution = record_tool_execution(
             task_id=task_id,
             tool_id="dependency-audit",
             tool_name="Dependency Audit (SCA)",
@@ -2093,14 +2384,101 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             duration_ms=0,
             coverage={"dependencies_analyzed": len(deduped)},
         )
+        persisted: list[dict[str, str]] = []
+        seen_matches: set[tuple[str, str]] = set()
+        for match in matches:
+            if match.get("version_match") != "matched":
+                continue
+            dep_name = str(match.get("dependency") or "")
+            external_id = str(match.get("external_id") or "")
+            match_key = (dep_name.lower(), external_id)
+            if match_key in seen_matches:
+                continue
+            seen_matches.add(match_key)
+            version = str(match.get("version") or "")
+            ecosystem = str(match.get("ecosystem") or "npm")
+            endpoint = f"dependency/{ecosystem}/{dep_name}@{version}"
+            title = (
+                f"依赖组件漏洞 — {dep_name} {version} 命中 {external_id}"
+                if external_id
+                else f"依赖组件漏洞 — {dep_name} {version}"
+            )
+            evidence = {
+                "evidence_kind": "tool",
+                "endpoint": endpoint,
+                "url": (
+                    f"https://osv.dev/vulnerability/{external_id}"
+                    if external_id
+                    else task["target"]
+                ),
+                "verification": (
+                    f"依赖清单 {dep_name}@{version} 命中知识库 "
+                    f"{external_id or match.get('title')}：受影响版本范围 "
+                    f"{match.get('version_range') or '未收录'}，匹配方式 "
+                    f"{match.get('version_match') or '版本匹配'}。"
+                ),
+                "tool_execution_id": str(execution["id"]),
+                "tool_id": "dependency-audit",
+                "dependency": dep_name,
+                "version": version,
+                "ecosystem": ecosystem,
+                "cve": external_id,
+                "cwe": str(match.get("cwe") or ""),
+                "version_range": str(match.get("version_range") or ""),
+                "engine": "codex",
+            }
+            saved = upsert_finding(
+                task_id=task_id,
+                project_id=task["project_id"],
+                organization_id=task["organization_id"],
+                title=title[:200],
+                severity=str(match.get("severity") or "medium").upper(),
+                status="NEEDS_REVIEW",
+                category="dependency",
+                cwe=str(match.get("cwe") or ""),
+                cve=external_id,
+                asset=task["target"],
+                endpoint=endpoint,
+                evidence=evidence,
+                reproduction={
+                    "entry_point": f"{dep_name}@{version}",
+                    "steps": [
+                        {
+                            "request": (
+                                f"核对依赖 {dep_name}@{version} 与受影响版本范围 "
+                                f"{match.get('version_range') or '未收录'}"
+                            ),
+                            "expected": f"升级 {dep_name} 至受影响范围之外的版本",
+                            "proves": f"命中 {external_id or match.get('title')}",
+                        }
+                    ],
+                },
+                impact="使用已知存在漏洞的依赖版本，可能被对应 CVE 利用。",
+                remediation="升级该依赖到不受影响版本，并复核传递依赖与构建产物。",
+                source="Codex Agent",
+                fingerprint=canonical_finding_fingerprint(
+                    task["target"], title, endpoint
+                ),
+            )
+            persisted.append(
+                {
+                    "finding_id": str(saved["id"]),
+                    "cve": external_id,
+                    "dependency": dep_name,
+                    "version": version,
+                }
+            )
         return {
             "dependencies_analyzed": len(deduped),
             "dependencies": deduped[:30],
             "vulnerability_matches": matches[:50],
             "match_count": len(matches),
+            "persisted_findings": persisted,
+            "persisted_count": len(persisted),
             "hint": (
-                "已命中已知漏洞依赖，请立即对高危/明确版本命中的 CVE 调用 report_finding 登记入库。"
-                if matches
+                f"已自动落库 {len(persisted)} 条依赖漏洞发现（待复核），无需重复调用 "
+                "report_finding；可继续补充人工验证证据。"
+                if persisted
                 else ""
             ),
         }
@@ -2157,8 +2535,14 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             ev = spec_res["evidence"]
             if spec_res.get("exchange_id"):
                 _VERIFIED_SPECS[str(spec_res["exchange_id"])] = ev
+                _cache_evidence(
+                    task_id, "spec", str(spec_res["exchange_id"]), ev
+                )
             if ev.get("follow_up_exchange_id"):
                 _VERIFIED_SPECS[str(ev["follow_up_exchange_id"])] = ev
+                _cache_evidence(
+                    task_id, "spec", str(ev["follow_up_exchange_id"]), ev
+                )
         return spec_res
     if name == "get_state":
         traffic = _codex_traffic(task_id)
@@ -2222,11 +2606,29 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             }
             for session_id, session in profile_sessions.items()
         ]
+        runtime_sessions = {
+            row["session_id"]: row for row in list_agent_sessions(task_id)
+        }
+        for session_id, session in _SESSIONS.items():
+            runtime_sessions.setdefault(
+                session_id,
+                {
+                    "session_id": session_id,
+                    "name": session.get("name") or "",
+                    "role": session.get("role") or "",
+                },
+            )
         session_list.extend(
-            {"session": session_id, "name": "", "role": "", "source": "runtime"}
-            for session_id in sorted(_SESSIONS)
+            {
+                "session": session_id,
+                "name": row.get("name") or "",
+                "role": row.get("role") or "",
+                "source": "runtime",
+            }
+            for session_id, row in sorted(runtime_sessions.items())
         )
         return {
+            "worker": os.environ.get("AIPENTEST_WORKER", ""),
             "traffic_count": len(traffic),
             "endpoints": endpoints,
             "sessions": session_list,

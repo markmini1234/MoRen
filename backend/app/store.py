@@ -4200,3 +4200,124 @@ def tool_inventory() -> list[dict[str, Any]]:
             entry["binary_source"] = runtime.binary_source
         tools.append(entry)
     return tools
+
+
+def create_agent_session(
+    task_id: str,
+    *,
+    headers: dict[str, str] | None = None,
+    cookies: dict[str, str] | None = None,
+    name: str = "",
+    role: str = "",
+) -> str:
+    timestamp = now_iso()
+    with transaction() as connection:
+        cursor = connection.execute(
+            "INSERT INTO agent_sessions "
+            "(task_id, session_id, headers_json, cookies_json, name, role, source, "
+            "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'runtime', ?, ?)",
+            (
+                task_id,
+                new_id("pending"),
+                json.dumps(dict(headers or {}), ensure_ascii=False),
+                json.dumps(dict(cookies or {}), ensure_ascii=False),
+                name,
+                role,
+                timestamp,
+                timestamp,
+            ),
+        )
+        row_id = int(cursor.lastrowid or 0)
+        session_id = f"s{row_id}"
+        connection.execute(
+            "UPDATE agent_sessions SET session_id = ? WHERE id = ?",
+            (session_id, row_id),
+        )
+    return session_id
+
+
+def merge_agent_session_cookies(
+    task_id: str, session_id: str, cookies: dict[str, str]
+) -> dict[str, str] | None:
+    with transaction() as connection:
+        row = connection.execute(
+            "SELECT cookies_json FROM agent_sessions "
+            "WHERE task_id = ? AND session_id = ?",
+            (task_id, session_id),
+        ).fetchone()
+        if row is None:
+            return None
+        merged = {**json.loads(row["cookies_json"] or "{}"), **cookies}
+        connection.execute(
+            "UPDATE agent_sessions SET cookies_json = ?, updated_at = ? "
+            "WHERE task_id = ? AND session_id = ?",
+            (json.dumps(merged, ensure_ascii=False), now_iso(), task_id, session_id),
+        )
+    return merged
+
+
+def get_agent_session(task_id: str, session_id: str) -> dict[str, Any] | None:
+    row = fetch_one(
+        "SELECT headers_json, cookies_json, name, role FROM agent_sessions "
+        "WHERE task_id = ? AND session_id = ?",
+        (task_id, session_id),
+    )
+    if row is None:
+        return None
+    return {
+        "headers": json.loads(row["headers_json"] or "{}"),
+        "cookies": json.loads(row["cookies_json"] or "{}"),
+        "name": row["name"] or "",
+        "role": row["role"] or "",
+    }
+
+
+def list_agent_sessions(task_id: str) -> list[dict[str, Any]]:
+    rows = fetch_all(
+        "SELECT session_id, headers_json, cookies_json, name, role, updated_at "
+        "FROM agent_sessions WHERE task_id = ? ORDER BY id ASC",
+        (task_id,),
+    )
+    return [
+        {
+            "session_id": row["session_id"],
+            "headers": json.loads(row["headers_json"] or "{}"),
+            "cookies": json.loads(row["cookies_json"] or "{}"),
+            "name": row["name"] or "",
+            "role": row["role"] or "",
+            "updated_at": row["updated_at"],
+        }
+        for row in rows
+    ]
+
+
+def put_agent_evidence(
+    task_id: str, kind: str, cache_key: str, payload: dict[str, Any]
+) -> None:
+    execute(
+        "INSERT INTO agent_evidence_cache "
+        "(task_id, kind, cache_key, payload_json, updated_at) "
+        "VALUES (?, ?, ?, ?, ?) "
+        "ON CONFLICT(task_id, kind, cache_key) DO UPDATE SET "
+        "payload_json = excluded.payload_json, updated_at = excluded.updated_at",
+        (
+            task_id,
+            kind,
+            cache_key,
+            json.dumps(payload, ensure_ascii=False),
+            now_iso(),
+        ),
+    )
+
+
+def get_agent_evidence(
+    task_id: str, kind: str, cache_key: str
+) -> dict[str, Any] | None:
+    row = fetch_one(
+        "SELECT payload_json FROM agent_evidence_cache "
+        "WHERE task_id = ? AND kind = ? AND cache_key = ?",
+        (task_id, kind, cache_key),
+    )
+    if row is None:
+        return None
+    return json.loads(row["payload_json"] or "{}")

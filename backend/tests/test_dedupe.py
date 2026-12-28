@@ -180,3 +180,42 @@ def test_upsert_same_fingerprint_keeps_confirmed_status_and_highest_severity(
     assert kept["severity"] == "HIGH"
     assert kept["evidence"]["verification"] == "confirmed"
     assert len(store_module.list_findings(task_id=task["id"])) == 1
+
+
+def test_csrf_scoped_per_endpoint_and_pwd_hash_and_dir_listing_buckets() -> None:
+    assert finding_signature(
+        "跨站请求伪造 — 跨源 GET 请求可修改用户密码", "/rest/user/change-password"
+    ) == ("/rest/user/change-password", "csrf")
+    assert finding_signature(
+        "跨站请求伪造 — 跨源注册管理员账户无 CSRF 校验", "/api/Users"
+    ) == ("/api/users", "csrf")
+    assert finding_signature(
+        "密码哈希泄露 — 登录 JWT 内嵌完整用户密码哈希", "/rest/user/login"
+    ) == ("/rest/user/login", "pwd-hash")
+    assert finding_signature(
+        "敏感文件目录暴露 — 未认证浏览 FTP 备份与凭据库", "/ftp"
+    ) == ("/ftp", "dir-listing")
+    asset = "http://localhost:3000"
+    assert canonical_finding_fingerprint(
+        asset, "跨站请求伪造 — 跨源 GET 请求可修改用户密码", "/rest/user/change-password"
+    ) != canonical_finding_fingerprint(
+        asset, "跨站请求伪造 — 跨源注册管理员账户无 CSRF 校验", "/api/Users"
+    )
+
+
+def test_generic_differential_title_uses_sqli_evidence_hint() -> None:
+    asset = "http://localhost:3000"
+    plain = canonical_finding_fingerprint(
+        asset, "受控输入导致归一化响应变化", "/rest/products/search"
+    )
+    hinted = canonical_finding_fingerprint(
+        asset,
+        "受控输入导致归一化响应变化",
+        "/rest/products/search",
+        "GET /rest/products/search?q=%25%27+OR+1%3D1+--",
+    )
+    sqli = canonical_finding_fingerprint(
+        asset, "SQL 注入 — 商品搜索 q 参数 UNION 读取任意数据", "/rest/products/search"
+    )
+    assert hinted == sqli
+    assert plain != sqli

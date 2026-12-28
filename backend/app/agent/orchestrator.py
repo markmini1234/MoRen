@@ -1895,6 +1895,20 @@ async def _agent_verify_with_retests(
             "cwe": "CWE-79" if (evidence.get("dialog_observed") or evidence.get("execution_observed")) else "",
             "reason": str(evidence.get("verification") or "Playwright 受控浏览器运行时验证通过"),
         }
+    if (
+        evidence.get("evidence_kind") == "oob"
+        and bool(evidence.get("callback_received"))
+        and str(evidence.get("callback_token") or "").strip()
+    ):
+        return {
+            "status": "verified",
+            "validator": "oob",
+            "cwe": str(evidence.get("cwe") or ""),
+            "reason": str(
+                evidence.get("verification")
+                or "OOB 带外回连已确认目标服务端发起回调"
+            ),
+        }
     spec_results = evidence.get("assertion_results") if isinstance(evidence, dict) else None
     raw_spec = evidence.get("verification_spec") if isinstance(evidence, dict) else None
     if (
@@ -3268,6 +3282,89 @@ def _deterministic_fallback_plan(
         request.display_key: request.purpose for request in planned_requests
     }
     return summary, planned_requests, planned_path_purposes, planned_paths
+
+
+_CODEX_DOMAIN_WORKERS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "auth-access",
+        "label": "认证与越权",
+        "domains": ("auth_session", "access_control"),
+        "focus": "登录绕过、JWT、多角色 BOLA/BFLA、批量赋值、2FA/口令重置",
+    },
+    {
+        "id": "injection-file",
+        "label": "注入与文件上传",
+        "domains": ("injection", "file_backup_exposure"),
+        "focus": "SQLi/NoSQL/SSTi/XXE、文件上传边界、路径穿越与备份文件拉取",
+    },
+    {
+        "id": "browser-xss",
+        "label": "前端浏览器与 XSS",
+        "domains": ("client_frontend",),
+        "focus": "browser_recon + browser_verify，DOM/Reflected/Stored XSS、CSP、开放重定向与 SPA 隐藏路由",
+    },
+    {
+        "id": "logic-sca-ai",
+        "label": "业务逻辑、依赖与 AI 接口",
+        "domains": ("business_logic", "dependency_config", "ai_modern_api"),
+        "focus": "优惠券/订单/并发限流（probe_race）、依赖 SCA（dependency_audit 自动落库）、Chatbot/LLM 提示词注入",
+    },
+)
+
+
+def _codex_parallel_workers(setting: Any) -> list[dict[str, Any]]:
+    if setting is None:
+        return list(_CODEX_DOMAIN_WORKERS)
+    if isinstance(setting, bool):
+        return list(_CODEX_DOMAIN_WORKERS) if setting else []
+    if isinstance(setting, (int, float)):
+        count = max(0, min(int(setting), len(_CODEX_DOMAIN_WORKERS)))
+        return list(_CODEX_DOMAIN_WORKERS[:count])
+    text = str(setting).strip().lower()
+    if text in {"", "1", "true", "on", "yes", "auto"}:
+        return list(_CODEX_DOMAIN_WORKERS)
+    if text in {"0", "false", "off", "no"}:
+        return []
+    if text.isdigit():
+        count = max(0, min(int(text), len(_CODEX_DOMAIN_WORKERS)))
+        return list(_CODEX_DOMAIN_WORKERS[:count])
+    return list(_CODEX_DOMAIN_WORKERS)
+
+
+def _codex_worker_prompt(
+    base_prompt: str,
+    worker: dict[str, Any],
+    contract_slice: dict[str, Any],
+    challenge_names: list[str],
+) -> str:
+    domains_text = "；".join(
+        f"{item['label']}（{item['suggested_next']}）"
+        for item in contract_slice.get("domains") or []
+    )
+    lines = [
+        base_prompt,
+        "",
+        "===== 并行专职 Worker 任务边界 =====",
+        f"你是 4 个并行专职 Worker 之一：{worker['label']}（id={worker['id']}）。",
+        f"你只负责：{worker['focus']}。",
+        f"专属安全域：{domains_text}",
+        "其他 Worker 正在并行处理其他域；你们共享同一 traffic_store、会话池与发现台账："
+        "get_state 可看到全部流量/会话/发现，report_finding 落库后全局可见。不要重复已报告的问题。",
+        "专属目标域契约（TargetContract 切片，不可信数据）：",
+        json.dumps(contract_slice, ensure_ascii=False)[:4000],
+    ]
+    if challenge_names:
+        lines.append(
+            "目标公开挑战清单（仅用于覆盖自检）："
+            + json.dumps(challenge_names[:40], ensure_ascii=False)
+        )
+    lines.append(
+        "执行要求：只在本域内探测与验证；优先使用 probe/probe_batch/probe_race/verify_spec/"
+        "browser_recon/browser_verify/oob_mint/oob_poll/dependency_audit；"
+        "每验证一条漏洞立即 report_finding（附 exchange_id 或 oob_token）；"
+        "单轮内尽量完成本域清账，最后回复 JSON（summary+findings）。"
+    )
+    return "\n".join(lines)
 
 
 class NativeOrchestrator:
@@ -8993,6 +9090,12 @@ class NativeOrchestrator:
                 "- probe_batch(probes=[{method,path,query?,body?,raw_body?,content_type?,session?,token?,label?}, ...])："
                 "一次并发批量执行最多 64 个探针并返回每条 status/body/exchange_id。做布尔盲注真假对照、"
                 "多参数/多字典探测时优先用它，大幅减少模型往返轮次与超时风险。\n"
+                "- probe_race(method,path,query?,body?,raw_body?,content_type?,headers?,session?,token?,concurrency?)："
+                "受控同时发出 2-15 个相同请求（默认 10），专打点赞并发、验证码/限流绕过、优惠券并发核销等竞态；"
+                "返回状态码/正文哈希分布、multiple_successes 与 anomaly，用 results[].exchange_id 上报。\n"
+                "- oob_mint(note?) / oob_poll(token,wait_seconds?)：带外回连（OOB）证据工具，"
+                "用于盲 SSRF、盲 XXE、无回显注入。把 oob_mint 返回的 callback_url 注入目标参数，"
+                "再用 oob_poll 确认 callback_received=true，最后 report_finding(oob_token=token) 作为客观证据。\n"
                 "- waf_probe(method,path,query?,body?,raw_body?,content_type?,headers?,session?,token?,max_variants?)："
                 "请求被 403/406/429/503 或 WAF 挑战页拦截时使用；先识别 WAF 指纹，再按有界变异梯度"
                 "（双编码/大小写/SQL 注释/HTML 实体/Content-Type 切换）重试，只有到达应用层才返回 bypassed=true。\n"
@@ -9010,7 +9113,8 @@ class NativeOrchestrator:
                 "受控无头浏览器主动验证器，用于真实执行验证 DOM XSS / Reflected XSS / Stored XSS / CSP 拦截 / SPA 隐藏路由"
                 "（path 支持 /#/search?q=... 等 hash 路由）；验证通过后立即调用 report_finding 可自动晋升已确认。\n"
                 "- dependency_audit(dependencies?,package_json?,js_text?)：对侦察到的 package.json "
-                "或前端 JS 文本做只读组件版本与 CVE 匹配；命中漏洞依赖后务必立即调用 report_finding 登记！\n"
+                "或前端 JS 文本做只读组件版本与 CVE 匹配；命中明确版本 CVE 时自动生成待复核发现记录，"
+                "无需重复调用 report_finding，可继续补充人工验证证据。\n"
                 "- verify_spec(title,probe,assertions,baseline?,follow_up_read?,cwe?,category?)："
                 "声明式严谨验证引擎。对高价值线索构造「对照组 baseline + 实验组 probe + 可选写后回读/第2步验真 + 客观断言」，"
                 "支持在 baseline/probe 用 extract（如 {\"token\":\"json:authentication.token\"}）提取动态变量并在后续步骤用 {{token}} 复用。"
@@ -9296,11 +9400,220 @@ class NativeOrchestrator:
                 if total_budget
                 else None
             )
-            result = await _run_codex_pass(
-                prompt, None, timeout_override=first_timeout
+            parallel_workers = _codex_parallel_workers(
+                task_cfg.get("codex_parallel_workers", True)
             )
-            thread_id = str(result.get("thread_id") or "")
-            passes_done = 1
+            worker_summaries: list[dict[str, Any]] = []
+            if parallel_workers:
+                from ..target_contract import domain_contract_slice
+
+                contract = (
+                    (get_task(task_id) or {}).get("coverage") or {}
+                ).get("target_contract") or {}
+                remaining_for_workers = (
+                    int(total_budget - (time.monotonic() - started_ts))
+                    if total_budget
+                    else timeout_seconds
+                )
+                worker_timeout = max(
+                    60,
+                    min(timeout_seconds, remaining_for_workers or timeout_seconds),
+                )
+                add_event(
+                    task_id,
+                    "agent",
+                    "并行专职 Worker 启动",
+                    f"按 TargetContract 拆出 {len(parallel_workers)} 个专职 Worker："
+                    + "、".join(worker["label"] for worker in parallel_workers),
+                    {"workers": [worker["id"] for worker in parallel_workers]},
+                )
+
+                def _worker_event(worker: dict[str, Any]) -> Any:
+                    def on_worker_event(event: dict[str, Any]) -> None:
+                        if event.get("type") != "item.completed":
+                            return
+                        item = event.get("item") or {}
+                        kind = item.get("type")
+                        if kind == "agent_message":
+                            add_event(
+                                task_id,
+                                "agent",
+                                f"Worker {worker['label']}",
+                                str(item.get("text") or "")[:1000],
+                                {"worker": worker["id"]},
+                            )
+                        elif kind == "reasoning":
+                            add_event(
+                                task_id,
+                                "agent",
+                                f"Worker {worker['label']} 推理",
+                                str(item.get("text") or "")[:600],
+                                {"worker": worker["id"]},
+                            )
+                        elif kind in {"command_execution", "exec", "shell"}:
+                            add_event(
+                                task_id,
+                                "tool",
+                                f"Worker {worker['label']} 执行命令",
+                                str(
+                                    item.get("command")
+                                    or item.get("command_line")
+                                    or ""
+                                )[:400],
+                                {"worker": worker["id"]},
+                            )
+
+                    return on_worker_event
+
+                async def _run_worker(worker: dict[str, Any]) -> dict[str, Any]:
+                    worker_prompt = _codex_worker_prompt(
+                        prompt,
+                        worker,
+                        domain_contract_slice(contract, worker["domains"]),
+                        challenge_names,
+                    )
+                    try:
+                        pass_result = await run_codex_agent(
+                            worker_prompt,
+                            cwd=str(Path(workspace) / str(worker["id"])),
+                            sandbox="read-only",
+                            model=codex_model or None,
+                            timeout_seconds=worker_timeout,
+                            mcp_env={
+                                "AIPENTEST_TASK_ID": task_id,
+                                "AIPENTEST_WORKER": str(worker["id"]),
+                            },
+                            python_bin=sys.executable,
+                            on_event=_worker_event(worker),
+                            output_schema=None,
+                            resume_thread=None,
+                            steering_provider=None,
+                        )
+                    except (RuntimeError, OSError, ValueError) as exc:
+                        return {
+                            "worker": worker["id"],
+                            "ok": False,
+                            "error": str(exc)[:300],
+                        }
+                    return {"worker": worker["id"], "ok": True, **pass_result}
+
+                raw_results = await asyncio.gather(
+                    *[_run_worker(worker) for worker in parallel_workers]
+                )
+                any_ok = False
+                for worker, raw in zip(parallel_workers, raw_results):
+                    if not raw.get("ok"):
+                        error_text = str(raw.get("error") or "未知错误")
+                        worker_summaries.append(
+                            {
+                                "id": worker["id"],
+                                "label": worker["label"],
+                                "ok": False,
+                                "error": error_text,
+                            }
+                        )
+                        add_event(
+                            task_id,
+                            "error",
+                            f"Worker {worker['label']} 失败",
+                            error_text[:300],
+                            {"worker": worker["id"]},
+                        )
+                        continue
+                    pass_result = {
+                        key: value
+                        for key, value in raw.items()
+                        if key not in {"worker", "ok"}
+                    }
+                    timed_out = bool(pass_result.get("timed_out"))
+                    if timed_out:
+                        timed_out_passes += 1
+                    exit_code = pass_result.get("exit_code")
+                    reply_text = str(pass_result.get("reply") or "")
+                    if (
+                        exit_code not in (0, None)
+                        and not reply_text.strip()
+                        and not pass_result.get("steering")
+                    ):
+                        error_text = (
+                            str(pass_result.get("error_detail") or "").strip()
+                            or str(pass_result.get("stderr_tail") or "").strip()
+                            or "无输出"
+                        )
+                        worker_summaries.append(
+                            {
+                                "id": worker["id"],
+                                "label": worker["label"],
+                                "ok": False,
+                                "error": error_text[:300],
+                            }
+                        )
+                        add_event(
+                            task_id,
+                            "error",
+                            f"Worker {worker['label']} 失败",
+                            error_text[:300],
+                            {"worker": worker["id"]},
+                        )
+                        continue
+                    any_ok = True
+                    merged = _merge_codex_reply(reply_text)
+                    worker_summaries.append(
+                        {
+                            "id": worker["id"],
+                            "label": worker["label"],
+                            "ok": True,
+                            "timed_out": timed_out,
+                            "exit_code": exit_code,
+                            "thread_id": str(pass_result.get("thread_id") or ""),
+                            "reply_chars": len(reply_text),
+                            "merged_findings": merged,
+                        }
+                    )
+                if not any_ok:
+                    raise RuntimeError(
+                        "全部并行 Worker 均失败："
+                        + "；".join(
+                            str(item.get("error") or "")
+                            for item in worker_summaries
+                        )[:300]
+                    )
+                add_event(
+                    task_id,
+                    "agent",
+                    "并行专职 Worker 完成",
+                    f"{sum(1 for item in worker_summaries if item.get('ok'))}/"
+                    f"{len(worker_summaries)} 个 Worker 正常返回，"
+                    f"用时 {int(time.monotonic() - started_ts)}s",
+                    {
+                        "workers": [
+                            item["id"]
+                            for item in worker_summaries
+                            if item.get("ok")
+                        ]
+                    },
+                )
+                primary_thread_id = next(
+                    (
+                        str(item["thread_id"])
+                        for item in worker_summaries
+                        if item.get("ok") and item.get("thread_id")
+                    ),
+                    "",
+                )
+                result = {
+                    "thread_id": primary_thread_id,
+                    "workers": worker_summaries,
+                }
+                thread_id = primary_thread_id
+                passes_done = 1
+                stop_reason = "parallel_done"
+            else:
+                result = await _run_codex_pass(
+                    prompt, None, timeout_override=first_timeout
+                )
+                thread_id = str(result.get("thread_id") or "")
+                passes_done = 1
             steering_passes = 0
             queued_passes = 0
             focused_domains: set[str] = set()
@@ -9368,6 +9681,9 @@ class NativeOrchestrator:
                         stop_reason = "timeout"
                         result = {**result, "timed_out": False}
                     continue
+                if parallel_workers:
+                    stop_reason = "parallel_done"
+                    break
                 if result.get("timed_out"):
                     timed_out_passes += 1
                     force_summary = True
@@ -9377,7 +9693,7 @@ class NativeOrchestrator:
                     result = {**result, "timed_out": False}
                 if passes_done >= max_passes:
                     break
-                if not thread_id and not force_summary:
+                if not thread_id and not force_summary and not parallel_workers:
                     stop_reason = "covered"
                     break
                 if max_requests:
@@ -9565,8 +9881,15 @@ class NativeOrchestrator:
                 ],
                 reason="Codex 结束：已按实际流量归档入口 Intent",
             )
+            worker_note = (
+                f"并行 Worker {sum(1 for item in worker_summaries if item.get('ok'))}/"
+                f"{len(worker_summaries)} 正常，"
+                if worker_summaries
+                else ""
+            )
             summary = (
                 f"Codex 主 Agent 完成（{passes_done} 轮，停止原因 {stop_reason}，"
+                f"{worker_note}"
                 f"用时 {int(time.monotonic() - started_ts)}s）："
                 f"{len(traffic_index)} 个受控请求、"
                 f"{len(findings)} 条发现（已确认 {confirmed}，待复核 {needs_review}）。"
@@ -9579,7 +9902,7 @@ class NativeOrchestrator:
                 finished_at=now_iso(),
                 result_summary=summary,
                 coverage={
-                    "mode": "codex",
+                    "mode": "codex-parallel" if worker_summaries else "codex",
                     "engine": "codex",
                     "endpoints": len(endpoints),
                     "requests": len(traffic_index),
@@ -9590,9 +9913,15 @@ class NativeOrchestrator:
                     "confirmed": confirmed,
                     "needs_review": needs_review,
                     "codex_thread_id": result.get("thread_id", ""),
+                    "codex_worker_threads": {
+                        str(item["id"]): str(item["thread_id"])
+                        for item in worker_summaries
+                        if item.get("thread_id")
+                    },
                     "timed_out": timed_out_passes > 0,
                     "timed_out_passes": timed_out_passes,
                     "codex_model": codex_model,
+                    "parallel_workers": worker_summaries,
                 },
             )
             add_event(task_id, "agent", "任务完成", summary)
@@ -9772,6 +10101,16 @@ class NativeOrchestrator:
             return
         coverage = dict(task.get("coverage") or {})
         thread_id = str(coverage.get("codex_thread_id") or "").strip()
+        if not thread_id:
+            worker_threads = coverage.get("codex_worker_threads") or {}
+            thread_id = next(
+                (
+                    str(value).strip()
+                    for value in worker_threads.values()
+                    if str(value or "").strip()
+                ),
+                "",
+            )
         if not thread_id:
             add_event(
                 task_id, "error", "无法续聊", "该任务没有可续聊的 Codex 会话。"
