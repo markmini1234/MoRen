@@ -704,7 +704,12 @@ def render_ledger_markdown_report(
                 kb_queries = int(row["c"]) if row else 0
             if kb_skills == 0:
                 row = fetch_one(
-                    "SELECT COUNT(*) AS c FROM agent_capabilities WHERE enabled = 1",
+                    f"""
+                    SELECT COUNT(*) AS c FROM task_events
+                    WHERE task_id IN ({placeholders})
+                      AND (title LIKE '%能力%' OR title LIKE '%技能%' OR payload LIKE '%capabilities%')
+                    """,
+                    tuple(task_ids),
                 )
                 kb_skills = int(row["c"]) if row else 0
         except Exception:
