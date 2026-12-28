@@ -30,32 +30,32 @@ import type {
 
 type KnowledgeTab = "all" | KnowledgeKind | "sources" | "live";
 
-const kindTabs: Array<{ value: KnowledgeTab; label: string }> = [
-  { value: "all", label: "全部" },
-  { value: "cwe", label: "漏洞知识" },
-  { value: "fingerprint", label: "指纹" },
-  { value: "rule", label: "规则" },
-  { value: "validator", label: "验证器" },
-  { value: "playbook", label: "Playbook" },
-  { value: "sources", label: "情报源" },
-  { value: "live", label: "实时查询" },
+const kindTabs: Array<{ value: KnowledgeTab; zh: string; en: string }> = [
+  { value: "all", zh: "全部", en: "All" },
+  { value: "cwe", zh: "漏洞知识", en: "Vulnerabilities" },
+  { value: "fingerprint", zh: "指纹", en: "Fingerprints" },
+  { value: "rule", zh: "规则", en: "Rules" },
+  { value: "validator", zh: "验证器", en: "Validators" },
+  { value: "playbook", zh: "Playbook", en: "Playbooks" },
+  { value: "sources", zh: "情报源", en: "Feeds" },
+  { value: "live", zh: "实时查询", en: "Live Query" },
 ];
 
-const kindLabel: Record<string, string> = {
-  cwe: "漏洞知识",
-  vulnerability: "漏洞情报",
-  fingerprint: "指纹",
-  rule: "检测规则",
-  validator: "验证器",
-  playbook: "Playbook",
+const kindLabel: Record<string, { zh: string; en: string }> = {
+  cwe: { zh: "漏洞知识", en: "Vulnerability" },
+  vulnerability: { zh: "漏洞情报", en: "Advisory" },
+  fingerprint: { zh: "指纹", en: "Fingerprint" },
+  rule: { zh: "检测规则", en: "Rule" },
+  validator: { zh: "验证器", en: "Validator" },
+  playbook: { zh: "Playbook", en: "Playbook" },
 };
 
-const statusLabel: Record<string, string> = {
-  draft: "草案",
-  testing: "测试中",
-  approved: "已审核",
-  active: "已启用",
-  deprecated: "已停用",
+const statusLabel: Record<string, { zh: string; en: string }> = {
+  draft: { zh: "草案", en: "Draft" },
+  testing: { zh: "测试中", en: "Testing" },
+  approved: { zh: "已审核", en: "Approved" },
+  active: { zh: "已启用", en: "Active" },
+  deprecated: { zh: "已停用", en: "Deprecated" },
 };
 
 const decisionLabel: Record<string, string> = {
@@ -581,7 +581,7 @@ export function KnowledgePage() {
       </section>
 
       <section className="panel knowledge-panel">
-        <div className="knowledge-kind-tabs" role="tablist" aria-label="知识类型">
+        <div className="knowledge-kind-tabs" role="tablist" aria-label={t("知识类型", "Knowledge kind")}>
           {kindTabs.map((tab) => (
             <button
               key={tab.value}
@@ -590,7 +590,7 @@ export function KnowledgePage() {
               className={kind === tab.value ? "active" : ""}
               onClick={() => void selectKind(tab.value)}
             >
-              {tab.label}
+              {t(tab.zh, tab.en)}
               <em>
                 {tab.value === "all"
                   ? overview.items
@@ -923,7 +923,7 @@ export function KnowledgePage() {
             <input
               value={queryDraft}
               onChange={(event) => setQueryDraft(event.target.value)}
-              placeholder="搜索 CVE、CWE、产品、版本、规则或说明…"
+              placeholder={t("搜索 CVE、CWE、产品、版本、规则或说明…", "Search CVE, CWE, product, version, rule, or description…")}
             />
           </label>
           <label className="filter-field">
@@ -932,16 +932,16 @@ export function KnowledgePage() {
               value={status}
               onChange={(event) => void applyStatus(event.target.value)}
             >
-              <option value="all">全部状态</option>
+              <option value="all">{t("全部状态", "All Statuses")}</option>
               {Object.entries(statusLabel).map(([value, label]) => (
                 <option key={value} value={value}>
-                  {label}
+                  {t(label.zh, label.en)}
                 </option>
               ))}
             </select>
           </label>
           <button className="btn btn-ghost filter-submit" type="submit" disabled={loading}>
-            {loading ? "检索中…" : "检索"}
+            {loading ? t("检索中…", "Searching…") : t("检索", "Search")}
           </button>
           {total > 0 && (
             <button
@@ -950,7 +950,9 @@ export function KnowledgePage() {
               disabled={bulkBusy}
               onClick={() => void bulkApproveAndActivate()}
             >
-              {bulkBusy ? "批量处理中…" : `批量通过并启用 (${total})`}
+              {bulkBusy
+                ? t("批量处理中…", "Processing…")
+                : t(`批量通过并启用 (${total})`, `Approve & Activate All (${total})`)}
             </button>
           )}
         </form>
@@ -977,18 +979,18 @@ export function KnowledgePage() {
                 onClick={() => void openItem(item.id)}
               >
                 <div className="knowledge-item-head">
-                  <i>{kindLabel[item.kind] ?? item.kind}</i>
+                  <i>{kindLabel[item.kind] ? t(kindLabel[item.kind].zh, kindLabel[item.kind].en) : item.kind}</i>
                   <span className={`knowledge-status ${item.status}`}>
-                    {statusLabel[item.status] ?? item.status}
+                    {statusLabel[item.status] ? t(statusLabel[item.status].zh, statusLabel[item.status].en) : item.status}
                   </span>
                 </div>
                 <code>{item.external_id}</code>
                 <strong>{item.title}</strong>
                 <p>{item.summary}</p>
                 <footer>
-                  <span>{item.cwe || item.product || "通用知识"}</span>
+                  <span>{item.cwe || item.product || t("通用知识", "General")}</span>
                   <small>
-                    v{item.version} · {item.source_name || "手工录入"}
+                    v{item.version} · {item.source_name || t("手工录入", "Manual")}
                   </small>
                 </footer>
               </button>
@@ -997,15 +999,19 @@ export function KnowledgePage() {
         ) : (
           <div className="empty-state">
             <BookOpen size={34} />
-            <strong>{total === 0 ? "没有符合条件的知识条目" : "暂无知识条目"}</strong>
-            <p>调整类型、状态或搜索条件，也可以导入新的结构化知识 JSON。</p>
+            <strong>
+              {total === 0
+                ? t("没有符合条件的知识条目", "No matching knowledge items")
+                : t("暂无知识条目", "No knowledge items")}
+            </strong>
+            <p>{t("调整类型、状态或搜索条件，也可以导入新的结构化知识 JSON。", "Adjust filters or import structured knowledge JSON.")}</p>
           </div>
         )
         }
         {total > 0 && (
           <div className="pagination-bar">
             <span>
-              已加载 {items.length} / {total} 条
+              {t(`已加载 ${items.length} / ${total} 条`, `Loaded ${items.length} / ${total}`)}
             </span>
             {hasMore && (
               <button
@@ -1014,7 +1020,7 @@ export function KnowledgePage() {
                 onClick={() => void loadMore()}
                 disabled={loadingMore}
               >
-                {loadingMore ? "加载中…" : "加载更多"}
+                {loadingMore ? t("加载中…", "Loading…") : t("加载更多", "Load more")}
               </button>
             )}
           </div>
@@ -1038,7 +1044,7 @@ export function KnowledgePage() {
       {selectedId && detail && (
         <Modal
           title={detail.title}
-          eyebrow={`${kindLabel[detail.kind] ?? detail.kind} · ${detail.external_id}`}
+          eyebrow={`${kindLabel[detail.kind] ? t(kindLabel[detail.kind].zh, kindLabel[detail.kind].en) : detail.kind} · ${detail.external_id}`}
           onClose={() => {
             setSelectedId(null);
             setDetail(null);
@@ -1048,7 +1054,7 @@ export function KnowledgePage() {
           <div className="knowledge-detail">
             <div className="knowledge-detail-tags">
               <span className={`knowledge-status ${detail.status}`}>
-                {statusLabel[detail.status] ?? detail.status}
+                {statusLabel[detail.status] ? t(statusLabel[detail.status].zh, statusLabel[detail.status].en) : detail.status}
               </span>
               <span>版本 {detail.version}</span>
               <span>置信度 {Math.round(detail.confidence * 100)}%</span>
