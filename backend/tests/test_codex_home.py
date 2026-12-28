@@ -27,7 +27,7 @@ def test_sync_codex_home_renders_ap_skills_only(tmp_path, monkeypatch):
 
     assert home == tmp_path / "codex-home"
     skill_dirs = sorted(p.name for p in (home / "skills").iterdir() if p.is_dir())
-    assert len(skill_dirs) == 218
+    assert len(skill_dirs) == 171
     assert "design-mastercard" not in skill_dirs
 
     sample = (home / "skills" / "ai-agent-security" / "SKILL.md").read_text(
@@ -44,3 +44,26 @@ def test_sync_codex_home_renders_ap_skills_only(tmp_path, monkeypatch):
 
     env = codex_home.codex_home_env()
     assert env == {"HOME": str(home), "CODEX_HOME": str(home)}
+
+
+def test_sanitize_codex_config_strips_plugins_and_unrelated_mcp() -> None:
+    raw = """
+model = "test-model"
+openai_base_url = "http://127.0.0.1:3425/backend-api/codex"
+
+[mcp_servers.zhishiku]
+enabled = true
+url = "http://example/mcp"
+
+[plugins."stripe@openai-api-curated"]
+enabled = true
+
+[projects."/tmp/demo"]
+trust_level = "trusted"
+"""
+    cleaned = codex_home._sanitize_codex_config(raw)
+    assert 'model = "test-model"' in cleaned
+    assert 'openai_base_url = "http://127.0.0.1:3425/backend-api/codex"' in cleaned
+    assert '[projects."/tmp/demo"]' in cleaned
+    assert "mcp_servers.zhishiku" not in cleaned
+    assert "stripe@openai-api-curated" not in cleaned

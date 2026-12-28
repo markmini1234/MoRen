@@ -117,6 +117,29 @@ def _sync_skills(home: Path) -> None:
     )
 
 
+_STRIPPED_TOML_PREFIXES = (
+    "[plugins.",
+    "[mcp_servers.",
+    "[marketplaces.",
+    "[desktop",
+    "[tui",
+)
+
+
+def _sanitize_codex_config(text: str) -> str:
+    """隔离 AIPentest 专用 CODEX_HOME：剥离宿主用户的插件与无关 MCP 服务，
+    避免几十个无关工具挤爆工具列表、导致 aipentest MCP 工具被折叠进 tool_search。"""
+    kept: list[str] = []
+    skipping = False
+    for line in text.splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped.startswith("[") and not stripped.startswith("[["):
+            skipping = any(stripped.startswith(prefix) for prefix in _STRIPPED_TOML_PREFIXES)
+        if not skipping:
+            kept.append(line)
+    return "".join(kept)
+
+
 def _sync_user_files(home: Path) -> None:
     source_dir = Path.home() / ".codex"
     auth = source_dir / "auth.json"
@@ -135,6 +158,7 @@ def _sync_user_files(home: Path) -> None:
         text = config_source.read_text(encoding="utf-8", errors="replace")
         if catalog.is_file():
             text = text.replace(str(catalog), str(home / "magpie-desktop-models.json"))
+        text = _sanitize_codex_config(text)
         _write_if_changed(home / "config.toml", text)
 
 
