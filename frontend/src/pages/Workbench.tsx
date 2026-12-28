@@ -986,7 +986,7 @@ export function Workbench({
   const [validating, setValidating] = useState(false);
   const [selectedTarget, setSelectedTarget] = useState("");
   const [executionMode, setExecutionMode] = useState<"web" | "autonomous">("web");
-  const [engine, setEngine] = useState<"native" | "agent_loop" | "codex">("native");
+  const [engine, setEngine] = useState<"native" | "agent_loop" | "codex">("codex");
   const [useMcp, setUseMcp] = useState(true);
   const [useApiRecon, setUseApiRecon] = useState(true);
   const [useDomainRecon, setUseDomainRecon] = useState(true);
@@ -1363,9 +1363,9 @@ export function Workbench({
                     )
                   }
                 >
-                  <option value="native">{t("Native 流水线（快·稳·规则）", "Native Pipeline (Fast · Rules)")}</option>
-                  <option value="agent_loop">{t("Agent Loop（模型多轮探索）", "Agent Loop (Multi-Turn)")}</option>
                   <option value="codex">{t("Codex 主 Agent（最强推理·最慢）", "Codex Lead Agent (Deepest)")}</option>
+                  <option value="agent_loop">{t("Agent Loop（模型多轮探索）", "Agent Loop (Multi-Turn)")}</option>
+                  <option value="native">{t("Native 流水线（快·稳·规则）", "Native Pipeline (Fast · Rules)")}</option>
                 </select>
               </label>
               <label className="execution-mode-pill" title={t("执行架构", "Orchestration mode")}>
