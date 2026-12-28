@@ -210,6 +210,7 @@ async def run_codex_agent(
         "final_messages": [],
         "thread_id": "",
         "usage": {},
+        "error_detail": "",
     }
 
     async def _consume_stdout() -> None:
@@ -225,13 +226,23 @@ async def run_codex_agent(
                 event = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if event.get("type") == "thread.started":
+            ev_type = str(event.get("type") or "")
+            if ev_type == "thread.started":
                 state["thread_id"] = str(event.get("thread_id") or "")
-            if event.get("type") == "turn.completed":
+            if ev_type == "turn.completed":
                 state["usage"] = event.get("usage") or {}
+            if ev_type in {"error", "turn.failed", "task_complete"}:
+                err_obj = event.get("error")
+                msg = (
+                    str(err_obj.get("message") or "")
+                    if isinstance(err_obj, dict)
+                    else str(err_obj or event.get("message") or "")
+                ).strip()
+                if msg:
+                    state["error_detail"] = msg[:600]
             if on_event is not None:
                 on_event(event)
-            if event.get("type") != "item.completed":
+            if ev_type != "item.completed":
                 continue
             item = event.get("item") or {}
             if item.get("type") == "agent_message":
@@ -326,5 +337,6 @@ async def run_codex_agent(
         "steering": steering_messages,
         "exit_code": process.returncode,
         "binary": binary,
+        "error_detail": state["error_detail"],
         "stderr_tail": stderr[-1500:] if process.returncode else "",
     }

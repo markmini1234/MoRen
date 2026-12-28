@@ -9026,9 +9026,8 @@ class NativeOrchestrator:
                 " C) 对发现的严重/高危线索，优先用 verify_spec 做对照差分、写后回读或多步变量因果验证；"
                 "每验证出一条漏洞就【立即】调用 report_finding 登记（附 exchange_id 与 method），绝不攒到最后。\n"
                 "只报告被实际请求/工具证明的东西；不要访问 /createdb。"
-                "最终回复必须是 JSON："
-                '{"summary":"...","findings":[{"title":"","severity":"critical|high|medium|low",'
-                '"endpoint":"","evidence":""}]}（与输出 schema 一致）。'
+                "重要：不要先输出总结文本就结束，必须先实际调用 MCP 工具（如 get_state/probe/probe_batch/verify_spec/browser_verify/dependency_audit/report_finding）完成探测与验证；"
+                "所有漏洞都在验证后通过 report_finding 实时落库，全部完成后再给出简明总结。"
             )
 
             try:
@@ -9128,6 +9127,17 @@ class NativeOrchestrator:
                 )
 
             def _merge_codex_reply(reply: str) -> int:
+                # No-Evidence-No-Finding 守卫：任务无任何真实流量且无已完成非 Web 工具执行时，
+                # 绝不将模型纯文本回复中的 findings 写入数据库，彻底杜绝 0 流量幻觉入库。
+                traffic_rows_now, _ = list_traffic_page(task_id=task_id, limit=5, offset=0)
+                has_real_traffic = any(int(r.get("response_status") or 0) > 0 for r in traffic_rows_now)
+                has_non_web_exec = any(
+                    ex.get("status") == "COMPLETED"
+                    and ex.get("tool_id") in {"sandbox-exec", "browser-recon", "browser-verify", "dependency-audit"}
+                    for ex in list_tool_executions(task_id)
+                )
+                if not has_real_traffic and not has_non_web_exec:
+                    return 0
                 existing_rows = [
                     row
                     for row in list_findings(task_id=task_id, limit=500)
@@ -9233,7 +9243,7 @@ class NativeOrchestrator:
                     mcp_env={"AIPENTEST_TASK_ID": task_id},
                     python_bin=sys.executable,
                     on_event=on_event,
-                    output_schema=output_schema,
+                    output_schema=None,
                     resume_thread=resume_thread,
                     steering_provider=_pending_codex_steering,
                 )
@@ -9249,10 +9259,15 @@ class NativeOrchestrator:
                     and not str(pass_result.get("reply") or "").strip()
                     and not pass_result.get("steering")
                 ):
+                    err_text = (
+                        str(pass_result.get("error_detail") or "").strip()
+                        or str(pass_result.get("stderr_tail") or "").strip()
+                        or "无输出"
+                    )
                     raise RuntimeError(
                         "Codex 运行失败（exit "
                         f"{pass_result.get('exit_code')}）："
-                        f"{(pass_result.get('stderr_tail') or '').strip()[:300] or '无输出'}"
+                        f"{err_text[:300]}"
                     )
                 _merge_codex_reply(str(pass_result.get("reply") or ""))
                 return pass_result
@@ -9462,7 +9477,7 @@ class NativeOrchestrator:
                     )
                     + "· 对高危/严重线索，优先用 verify_spec 跑对照差分/写后回读/多步 extract 验证，"
                     "并将返回 exchange_id 传给 report_finding；暂时无法闭环的真实线索也请保留上报。\n"
-                    + "重要：每验证出一条漏洞就立即 report_finding；最终仍回复 JSON（summary+findings）。"
+                    + "重要：不要只回一句话就结束，请实际调用 MCP 工具推进探测与验证，每验证出一条漏洞就立即 report_finding。"
                 )
                 add_event(
                     task_id,
