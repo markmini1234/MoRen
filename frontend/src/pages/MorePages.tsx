@@ -139,7 +139,7 @@ function auditSummary(entry: AuditLog): string {
   return `${Object.keys(detail).length} 个字段`;
 }
 
-export function ApprovalsPage() {
+export function ApprovalsPage({ organizationId }: { organizationId?: string }) {
   const { t } = useI18n();
   const [approvals, setApprovals] = useState<Approval[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
@@ -147,9 +147,13 @@ export function ApprovalsPage() {
   const [error, setError] = useState("");
   const [decidingId, setDecidingId] = useState("");
 
+  const approvalsUrl = organizationId
+    ? `/api/approvals?organization_id=${encodeURIComponent(organizationId)}`
+    : "/api/approvals";
+
   useEffect(() => {
     Promise.all([
-      api<Approval[]>("/api/approvals"),
+      api<Approval[]>(approvalsUrl),
       api<AuditLog[]>("/api/audit-logs?limit=100"),
       api<AttackEdge[]>("/api/attack-edges?status=NEEDS_REVIEW"),
     ])
@@ -161,7 +165,7 @@ export function ApprovalsPage() {
       .catch((caught) => {
         setError(caught instanceof ApiError ? caught.message : "审批与审计记录加载失败");
       });
-  }, []);
+  }, [approvalsUrl]);
 
   async function decideApproval(
     id: string,
@@ -179,7 +183,7 @@ export function ApprovalsPage() {
         }),
       });
       const [approvalRows, auditRows] = await Promise.all([
-        api<Approval[]>("/api/approvals"),
+        api<Approval[]>(approvalsUrl),
         api<AuditLog[]>("/api/audit-logs?limit=100"),
       ]);
       setApprovals(approvalRows);

@@ -662,7 +662,7 @@ export default function App() {
       />
     );
   } else if (view === "approvals") {
-    content = <ApprovalsPage />;
+    content = <ApprovalsPage organizationId={selectedOrgId} />;
   } else if (view === "intel") {
     content = <KnowledgePage />;
   } else if (view === "organizations") {

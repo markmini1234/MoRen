@@ -1702,8 +1702,10 @@ async def change_finding_status(finding_id: str, payload: FindingUpdate) -> dict
 
 
 @app.get("/api/approvals")
-async def get_approvals() -> list[dict[str, Any]]:
-    return list_approvals()
+async def get_approvals(
+    organization_id: str | None = Query(default=None),
+) -> list[dict[str, Any]]:
+    return list_approvals(organization_id=organization_id)
 
 
 @app.get("/api/audit-logs")

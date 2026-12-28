@@ -342,6 +342,8 @@ def delete_organization(organization_id: str) -> dict[str, Any] | None:
                 "finding_attachments",
                 "agent_messages",
                 "agent_runs",
+                "approval_grants",
+                "approvals",
                 "attack_edges",
                 "attack_nodes",
                 "attack_subtasks",
@@ -965,7 +967,12 @@ def update_finding_status(finding_id: str, status: str) -> dict[str, Any] | None
     return get_finding(finding_id)
 
 
-def list_approvals() -> list[dict[str, Any]]:
+def list_approvals(organization_id: str | None = None) -> list[dict[str, Any]]:
+    if organization_id:
+        return fetch_all(
+            "SELECT * FROM approvals WHERE organization_id = ? ORDER BY created_at DESC",
+            (organization_id,),
+        )
     return fetch_all("SELECT * FROM approvals ORDER BY created_at DESC")
 
 
