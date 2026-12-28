@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -169,7 +170,7 @@ def _extract_token(data: Any) -> str:
 
 
 def _tool_defs() -> list[dict[str, Any]]:
-    return [
+    tools: list[dict[str, Any]] = [
         {
             "name": "probe",
             "description": (
@@ -473,16 +474,30 @@ def _tool_defs() -> list[dict[str, Any]]:
         },
         {
             "name": "verify_spec",
-            "description": "受控执行声明式最小影响验证规约（Baseline 对照组 + Probe 实验组 + 可选写后回读 + 客观机检断言）。所有请求均过范围/审批/预算门禁；全部断言通过时返回 verified=true 与可确认证据，未通过时返回具体反证供修正假设。",
+            "description": (
+                "受控执行声明式最小影响验证规约（Baseline 对照组 + Probe 实验组 + 可选写后回读 + 客观机检断言）。"
+                "支持在 baseline/probe 中使用 extract（如 {\"token\":\"json:authentication.token\"}）提取变量，"
+                "并在后续步骤的 path/query/headers/body 中通过 {{token}} 复用，用于多步因果验证。"
+                "所有请求均过范围/审批/预算门禁；未通过或仅状态码断言时返回具体反证，且绝不阻断发现落库。"
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "title": {"type": "string"},
                     "cwe": {"type": "string"},
                     "category": {"type": "string"},
-                    "baseline": {"type": "object", "description": "可选对照组请求 {method, path, query, headers, body, session}"},
-                    "probe": {"type": "object", "description": "必填实验请求 {method, path, query, headers, body, session}"},
-                    "follow_up_read": {"type": "object", "description": "可选写后回读请求"},
+                    "baseline": {
+                        "type": "object",
+                        "description": "可选对照组请求 {method, path, query, headers, body, session, extract}",
+                    },
+                    "probe": {
+                        "type": "object",
+                        "description": "必填实验请求 {method, path, query, headers, body, session, extract}",
+                    },
+                    "follow_up_read": {
+                        "type": "object",
+                        "description": "可选写后回读或第2步验真请求（支持 {{var}} 引用前序 extract 变量）",
+                    },
                     "assertions": {
                         "type": "array",
                         "description": "客观机检断言列表，op 支持 status_in / status_diff_from_baseline / json_field_equals / json_field_present / body_equals_baseline / body_diff_from_baseline / body_contains / header_contains / follow_up_changed",
@@ -494,10 +509,13 @@ def _tool_defs() -> list[dict[str, Any]]:
         },
         {
             "name": "get_state",
-            "description": "读取当前任务已记录的端点、发现、会话与沙箱运行摘要。",
+            "description": "读取当前任务已记录的端点、发现、会话、8 域覆盖账本（coverage_ledger）与链式深挖线索（follow_up_leads）。",
             "inputSchema": {"type": "object", "properties": {}},
         },
     ]
+    if not shutil.which("docker"):
+        tools = [item for item in tools if item.get("name") != "sandbox_exec"]
+    return tools
 
 
 _PATH_TOKEN = re.compile(r"/[^\s，,、和]+")
@@ -2038,6 +2056,12 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             if len(endpoints) >= 40:
                 break
         profile_sessions = _profile_sessions(task)
+        from ..target_contract import (
+            compute_domain_coverage_ledger,
+            derive_follow_up_leads,
+        )
+
+        all_executions = list_tool_executions(task_id)
         sandbox_runs = [
             {
                 "id": execution["id"],
@@ -2046,9 +2070,21 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 "duration_ms": execution["duration_ms"],
                 "output_path": execution["output_path"],
             }
-            for execution in list_tool_executions(task_id)
+            for execution in all_executions
             if execution["tool_id"] == "sandbox-exec"
         ][-10:]
+        target_contract = (task.get("coverage") or {}).get("target_contract") or {}
+        coverage_ledger = compute_domain_coverage_ledger(
+            contract=target_contract,
+            traffic_rows=traffic,
+            findings=findings,
+            tool_executions=all_executions,
+        )
+        follow_up_leads = derive_follow_up_leads(
+            traffic_rows=traffic,
+            findings=findings,
+            tool_executions=all_executions,
+        )
         session_list = [
             {
                 "session": session_id,
@@ -2069,7 +2105,9 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "sandbox_runs": sandbox_runs,
             "waf": (task.get("coverage") or {}).get("waf") or {},
             "honeypot": (task.get("coverage") or {}).get("honeypot") or {},
-            "target_contract": (task.get("coverage") or {}).get("target_contract") or {},
+            "target_contract": target_contract,
+            "coverage_ledger": coverage_ledger,
+            "follow_up_leads": follow_up_leads,
             "findings": [
                 {
                     "title": f.get("title"),

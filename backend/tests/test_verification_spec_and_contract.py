@@ -133,3 +133,123 @@ def test_self_audit_regressions() -> None:
     )
     assert verdict["status"] == "verified"
     assert verdict["validator"] == "verification-spec"
+
+
+def test_verification_spec_multi_step_extract_and_rigor_gate() -> None:
+    import asyncio
+    import httpx
+    from fastapi import FastAPI, Header
+    from app.verification_spec import VerificationSpec, execute_verification_spec
+
+    app = FastAPI()
+
+    @app.post("/api/login")
+    def login(body: dict):
+        if body.get("password") == "wrong":
+            return {"error": "invalid"}
+        return {"authentication": {"token": "tok_secret_99"}}
+
+    @app.get("/api/whoami")
+    def whoami(authorization: str = Header(default="")):
+        if authorization == "Bearer tok_secret_99":
+            return {"user": "admin", "role": "admin"}
+        return {"error": "unauthorized"}
+
+    async def _run():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test.local") as client:
+            # 1. 多步变量提取：probe 登录提取 token -> follow_up_read 持 {{token}} 验真身份
+            spec = VerificationSpec(
+                title="SQLi login bypass chain",
+                cwe="CWE-89",
+                probe={
+                    "method": "POST",
+                    "path": "/api/login",
+                    "body": {"email": "' OR 1=1--", "password": "x"},
+                    "extract": {"token": "json:authentication.token"},
+                },
+                follow_up_read={
+                    "method": "GET",
+                    "path": "/api/whoami",
+                    "headers": {"Authorization": "Bearer {{token}}"},
+                },
+                assertions=[
+                    {"op": "status_in", "target": "probe", "expected": [200]},
+                    {"op": "json_field_equals", "target": "follow_up", "field": "role", "expected": "admin"},
+                ],
+            )
+            res = await execute_verification_spec(
+                spec, target="http://test.local", scopes=["http://test.local"], client=client
+            )
+            assert res["verified"] is True
+            assert res["rigorous"] is True
+            assert "token" in res["extracted_keys"]
+
+            # 2. 弱规约（仅 status_in，无对照组/无内容断言）-> rigorous=False（不假确认）
+            weak = VerificationSpec(
+                title="Weak status only check",
+                probe={"method": "GET", "path": "/api/whoami"},
+                assertions=[{"op": "status_in", "target": "probe", "expected": [200]}],
+            )
+            weak_res = await execute_verification_spec(
+                weak, target="http://test.local", scopes=["http://test.local"], client=client
+            )
+            assert weak_res["verified"] is True
+            assert weak_res["rigorous"] is False
+            assert weak_res["rigor_tier"] == "weak_status_only"
+
+    asyncio.run(_run())
+
+
+def test_coverage_ledger_chain_leads_and_naming_dedupe() -> None:
+    from app.finding_naming import normalize_finding_titles
+    from app.target_contract import (
+        compute_domain_coverage_ledger,
+        derive_follow_up_leads,
+    )
+
+    traffic = [
+        {
+            "method": "GET",
+            "url": "http://localhost:3000/ftp",
+            "response_status": 200,
+            "response_preview": "Index of /ftp: package.json.bak coupons_2013.md.bak",
+        },
+        {
+            "method": "GET",
+            "url": "http://localhost:3000/rest/products/search?q='",
+            "response_status": 500,
+            "response_preview": "SequelizeDatabaseError: SQLITE_ERROR syntax error",
+        },
+    ]
+    findings = [
+        {
+            "title": "JWT 签名绕过 — 接受 alg=none 伪造令牌",
+            "endpoint": "/api/Users",
+            "severity": "CRITICAL",
+            "status": "NEEDS_REVIEW",
+            "evidence": {},
+        }
+    ]
+    ledger = compute_domain_coverage_ledger(
+        contract={"endpoints": [{"path": "/api/Users"}]},
+        traffic_rows=traffic,
+        findings=findings,
+        tool_executions=[],
+    )
+    assert ledger["total_domains"] == 8
+    assert "ai_modern_api" in ledger["untouched_domains"]
+    assert "business_logic" in ledger["untouched_domains"]
+
+    leads = derive_follow_up_leads(
+        traffic_rows=traffic, findings=findings, tool_executions=[]
+    )
+    lead_kinds = {item["kind"] for item in leads}
+    assert "exposed_file_fetch" in lead_kinds
+    assert "error_driven_injection" in lead_kinds
+    assert "verify_high_value_finding" in lead_kinds
+
+    # 双前缀去重检查
+    norm = normalize_finding_titles("JWT 签名绕过 — 接受 alg=none 未签名伪造令牌", endpoint="/api/Users")
+    assert norm["title_zh"] == "JWT 认证绕过 — 接受 alg=none 未签名伪造令牌"
+    assert norm["title_zh"].count("—") == 1

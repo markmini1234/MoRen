@@ -219,12 +219,17 @@ def _translate_cause_zh(cause: str, type_zh: str) -> str:
     if not text:
         return ""
     if _has_cjk(text):
-        # 如果已包含标准类型前缀，去掉重复前缀
+        # 如果已包含标准类型前缀或「同义类别 — 具体成因」双段结构，去掉重复前缀
         for sep in ("—", " - ", "：", ":"):
             if sep in text:
                 head, tail = text.split(sep, 1)
-                if head.strip() == type_zh:
-                    return tail.strip()
+                head_clean = head.strip()
+                tail_clean = tail.strip()
+                if head_clean == type_zh:
+                    return tail_clean[:36]
+                # 当原始标题已经自带短类别前缀（2~12字）且后面有清晰成因时，直接保留具体成因，避免双破折号重复
+                if 2 <= len(head_clean) <= 12 and len(tail_clean) >= 4:
+                    return tail_clean[:36]
         if text == type_zh:
             return ""
         return text[:36]

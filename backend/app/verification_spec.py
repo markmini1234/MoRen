@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Callable, Literal
 from urllib.parse import urlencode
 
@@ -44,6 +45,7 @@ class SpecRequest(BaseModel):
         "text/plain",
     ] | None = None
     session: str = Field(default="", max_length=120)
+    extract: dict[str, str] = Field(default_factory=dict)
 
     @field_validator("path")
     @classmethod
@@ -53,7 +55,9 @@ class SpecRequest(BaseModel):
             cleaned = f"/{cleaned}"
         if "://" in cleaned or "?" in cleaned or "#" in cleaned:
             raise ValueError("path 不能包含协议、查询串或片段，请将参数放入 query")
-        validate_safe_path(cleaned)
+        # 允许 {{var}} 模板占位符在执行阶段渲染后再做最终路径校验
+        probe_path = re.sub(r"\{\{[A-Za-z_][A-Za-z0-9_]*\}\}", "placeholder", cleaned)
+        validate_safe_path(probe_path)
         return cleaned
 
     def to_planned_probe(self, purpose: str) -> PlannedProbe:
@@ -132,6 +136,113 @@ def _build_url(target: str, req: SpecRequest) -> str:
     if req.query:
         url = f"{url}?{urlencode(req.query)}"
     return url
+
+
+_TEMPLATE_VAR_RE = re.compile(r"\{\{([A-Za-z_][A-Za-z0-9_]*)\}\}")
+
+
+def _render_string(text: str, variables: dict[str, str]) -> str:
+    if not variables or "{{" not in text:
+        return text
+    return _TEMPLATE_VAR_RE.sub(
+        lambda m: variables.get(m.group(1), m.group(0)),
+        text,
+    )
+
+
+def _render_value(value: Any, variables: dict[str, str]) -> Any:
+    if not variables:
+        return value
+    if isinstance(value, str):
+        return _render_string(value, variables)
+    if isinstance(value, dict):
+        return {
+            _render_string(str(k), variables): _render_value(v, variables)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_render_value(item, variables) for item in value]
+    return value
+
+
+def _extract_variables(resp: SpecResponse, rules: dict[str, str]) -> dict[str, str]:
+    extracted: dict[str, str] = {}
+    if not rules:
+        return extracted
+    parsed_json = _parse_json_safe(resp.body_text)
+    headers_lower = {k.lower(): v for k, v in resp.headers.items()}
+    for var_name, expr in rules.items():
+        name = str(var_name or "").strip()
+        spec_expr = str(expr or "").strip()
+        if not name or not spec_expr:
+            continue
+        val: Any = None
+        if spec_expr.startswith("header:"):
+            val = headers_lower.get(spec_expr[7:].strip().lower())
+        elif spec_expr.startswith("regex:"):
+            try:
+                m = re.search(spec_expr[6:], resp.body_text)
+            except re.error:
+                m = None
+            if m:
+                val = m.group(1) if m.groups() else m.group(0)
+        else:
+            jpath = spec_expr[5:].strip() if spec_expr.startswith("json:") else spec_expr
+            ok, found = _resolve_json_path(parsed_json, jpath)
+            if ok:
+                val = found
+        if val is not None and str(val).strip():
+            extracted[name] = str(val).strip()
+    return extracted
+
+
+def evaluate_spec_rigor(
+    spec: VerificationSpec,
+    *,
+    baseline_resp: SpecResponse | None,
+    probe_resp: SpecResponse,
+    follow_up_resp: SpecResponse | None,
+    extracted_vars: dict[str, str] | None = None,
+    used_extracted_vars: bool = False,
+) -> dict[str, Any]:
+    """评估验证规约是否达到可自动晋升 CONFIRMED 的严谨证据门槛（不影响发现保留）。"""
+    ops = {a.op for a in spec.assertions}
+    targets = {a.target for a in spec.assertions}
+    content_ops = {"json_field_equals", "json_field_present", "body_contains", "header_contains"}
+    diff_ops = {"status_diff_from_baseline", "body_diff_from_baseline", "body_equals_baseline"}
+
+    if follow_up_resp is not None and ("follow_up_changed" in ops or "follow_up" in targets):
+        return {
+            "rigorous": True,
+            "rigor_tier": "state_mutation",
+            "reason": "包含写后状态回读验证（baseline -> probe -> follow_up_read）",
+        }
+    if used_extracted_vars and extracted_vars:
+        return {
+            "rigorous": True,
+            "rigor_tier": "multi_step_chain",
+            "reason": f"包含多步变量传递因果验证（已提取并复用 {', '.join(sorted(extracted_vars))}）",
+        }
+    if baseline_resp is not None and (bool(ops & diff_ops) or "baseline" in targets):
+        return {
+            "rigorous": True,
+            "rigor_tier": "differential",
+            "reason": "包含对照组与实验组客观差分验证",
+        }
+    if bool(ops & content_ops) and probe_resp.status not in {0, 404, 410}:
+        return {
+            "rigorous": True,
+            "rigor_tier": "strong_content_evidence",
+            "reason": "包含明确响应内容/字段/响应头客观断言",
+        }
+    return {
+        "rigorous": False,
+        "rigor_tier": "weak_status_only",
+        "reason": (
+            "仅包含状态码断言，缺少对照组差分、写后回读、多步变量验证或响应内容特征断言；"
+            "发现仍可作为待复核保留，补强断言后方可自动确认。"
+        ),
+    }
 
 
 def evaluate_spec_assertions(
@@ -292,19 +403,49 @@ async def execute_verification_spec(
             spec_resp.exchange_id = record_fn(effective_req, spec_resp)
         return spec_resp, None
 
+    extracted_vars: dict[str, str] = {}
+    used_extracted_vars = False
+
+    def _materialize(req: SpecRequest) -> SpecRequest:
+        nonlocal used_extracted_vars
+        if not extracted_vars:
+            return req
+        raw_dump = json.dumps(req.model_dump(exclude={"extract"}), ensure_ascii=False)
+        if "{{" in raw_dump:
+            for key in extracted_vars:
+                if f"{{{{{key}}}}}" in raw_dump:
+                    used_extracted_vars = True
+                    break
+        rendered_path = _render_string(req.path, extracted_vars)
+        validate_safe_path(rendered_path)
+        return req.model_copy(
+            update={
+                "path": rendered_path,
+                "query": _render_value(req.query, extracted_vars),
+                "headers": _render_value(req.headers, extracted_vars),
+                "body": _render_value(req.body, extracted_vars),
+            }
+        )
+
     baseline_resp: SpecResponse | None = None
     if spec.baseline is not None:
         baseline_resp, blocked = await _send(spec.baseline, "baseline")
         if blocked is not None:
             return {"verified": False, "blocked": True, **blocked}
+        if baseline_resp is not None and spec.baseline.extract:
+            extracted_vars.update(_extract_variables(baseline_resp, spec.baseline.extract))
 
-    probe_resp, blocked = await _send(spec.probe, "probe")
+    probe_req = _materialize(spec.probe)
+    probe_resp, blocked = await _send(probe_req, "probe")
     if blocked is not None or probe_resp is None:
         return {"verified": False, "blocked": True, **(blocked or {"reason": "probe 执行失败"})}
+    if spec.probe.extract:
+        extracted_vars.update(_extract_variables(probe_resp, spec.probe.extract))
 
     follow_up_resp: SpecResponse | None = None
     if spec.follow_up_read is not None:
-        follow_up_resp, blocked = await _send(spec.follow_up_read, "follow_up")
+        follow_req = _materialize(spec.follow_up_read)
+        follow_up_resp, blocked = await _send(follow_req, "follow_up")
         if blocked is not None:
             return {"verified": False, "blocked": True, **blocked}
 
@@ -314,6 +455,18 @@ async def execute_verification_spec(
         probe_resp=probe_resp,
         follow_up_resp=follow_up_resp,
     )
+    rigor = evaluate_spec_rigor(
+        spec,
+        baseline_resp=baseline_resp,
+        probe_resp=probe_resp,
+        follow_up_resp=follow_up_resp,
+        extracted_vars=extracted_vars,
+        used_extracted_vars=used_extracted_vars,
+    )
+    evaluation["rigorous"] = rigor["rigorous"]
+    evaluation["rigor_tier"] = rigor["rigor_tier"]
+    evaluation["rigor_reason"] = rigor["reason"]
+    evaluation["extracted_keys"] = sorted(extracted_vars.keys())
     passed_summary = "；".join(item["detail"] for item in evaluation["passed_assertions"])
     evidence = {
         "evidence_kind": "web",
@@ -323,7 +476,7 @@ async def execute_verification_spec(
         "headers": probe_resp.headers,
         "traffic_exchange_id": probe_resp.exchange_id,
         "verification": (
-            f"声明式验证规约全部 {len(evaluation['passed_assertions'])} 项断言通过：{passed_summary}"
+            f"声明式验证规约全部 {len(evaluation['passed_assertions'])} 项断言通过（{rigor['rigor_tier']}）：{passed_summary}"
             if evaluation["passed"]
             else f"声明式验证规约未通过：{'；'.join(evaluation['counter_evidence'])}"
         ),
@@ -334,6 +487,10 @@ async def execute_verification_spec(
     }
     return {
         "verified": evaluation["passed"],
+        "rigorous": rigor["rigorous"],
+        "rigor_tier": rigor["rigor_tier"],
+        "rigor_reason": rigor["reason"],
+        "extracted_keys": sorted(extracted_vars.keys()),
         "blocked": False,
         "probe_status": probe_resp.status,
         "baseline_status": baseline_resp.status if baseline_resp else None,

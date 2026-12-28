@@ -1880,18 +1880,63 @@ async def _agent_verify_with_retests(
 
     evidence = finding.get("evidence") if isinstance(finding.get("evidence"), dict) else {}
     spec_results = evidence.get("assertion_results") if isinstance(evidence, dict) else None
+    raw_spec = evidence.get("verification_spec") if isinstance(evidence, dict) else None
     if (
-        isinstance(evidence.get("verification_spec"), dict)
+        isinstance(raw_spec, dict)
         and isinstance(spec_results, dict)
         and bool(spec_results.get("passed"))
         and matches
     ):
+        if spec_results.get("rigorous") is False:
+            return {
+                "status": "needs_review",
+                "validator": "verification-spec",
+                "cwe": str(raw_spec.get("cwe") or ""),
+                "reason": str(
+                    spec_results.get("rigor_reason")
+                    or "验证规约仅校验状态码，缺少对照差分或内容断言，保留为待复核"
+                ),
+            }
+        # 对幂等 GET/HEAD/OPTIONS 规约，由 Verifier 在条件具备时独立重放验真
+        probe_method = str((raw_spec.get("probe") or {}).get("method") or "GET").upper()
+        baseline_method = str((raw_spec.get("baseline") or {}).get("method") or "GET").upper()
+        is_idempotent = (
+            probe_method in {"GET", "HEAD", "OPTIONS"}
+            and baseline_method in {"GET", "HEAD", "OPTIONS"}
+            and raw_spec.get("follow_up_read") is None
+            and not (raw_spec.get("probe") or {}).get("session")
+            and not (raw_spec.get("baseline") or {}).get("session")
+        )
+        replay_note = ""
+        if is_idempotent and client is not None:
+            try:
+                from ..verification_spec import VerificationSpec, execute_verification_spec
+
+                spec_obj = VerificationSpec(**raw_spec)
+                replay_res = await execute_verification_spec(
+                    spec_obj,
+                    target=target,
+                    scopes=[target],
+                    client=client,
+                )
+                if replay_res.get("verified") and replay_res.get("rigorous", True):
+                    replay_note = "（已独立重放复核一致）"
+                elif not replay_res.get("blocked"):
+                    return {
+                        "status": "needs_review",
+                        "validator": "verification-spec-replay",
+                        "cwe": str(raw_spec.get("cwe") or ""),
+                        "reason": "独立重放未复现原断言结果，保留为待复核",
+                    }
+            except Exception:  # noqa: BLE001 - 重放环境受限时回退至原结构化断言
+                pass
         passed_count = len(spec_results.get("passed_assertions") or [])
+        tier = str(spec_results.get("rigor_tier") or "verified")
         return {
             "status": "verified",
             "validator": "verification-spec",
-            "cwe": str((evidence.get("verification_spec") or {}).get("cwe") or ""),
-            "reason": f"声明式验证规约全部 {passed_count} 项客观断言通过",
+            "cwe": str(raw_spec.get("cwe") or ""),
+            "reason": f"声明式验证规约全部 {passed_count} 项客观断言通过（{tier}）{replay_note}",
         }
 
     verdict = _agent_verify_finding({**finding, "_matches": matches})
@@ -8942,27 +8987,26 @@ class NativeOrchestrator:
                 "- report_finding(title,severity,endpoint,evidence,method?,exchange_id?)：登记一条待复核发现；"
                 "强烈建议把证明它的那次 probe/probe_batch 返回的 exchange_id 与 method 一起传入，避免证据张冠李戴。\n"
                 "- knowledge_query(product?,version?,cwe?,text?,domains?,limit?)："
-                "按缺口补查本地知识中枢，返回规则、Playbook、Payload 与验证器线索\n"
-                "- sandbox_exec(command,timeout_seconds?)：在当前任务的隔离 Docker 沙箱中执行"
-                "本地分析命令。沙箱无网络、只读根文件系统、/workspace 可写；源码任务的源码"
-                "快照只读挂载在 /source。适合解压、搜索、编译、反编译和本地 PoC 原型；"
-                "禁止把它当作宿主 Shell 或目标 HTTP 通道，所有目标请求仍必须调用 probe。\n"
-                "- get_state()：查看已记录的流量、端点、会话与发现\n"
-                "要求：多轮、系统性覆盖以下域，逐类都要真正发请求验证，不要浅尝辄止：\n"
-                " 1) 认证与会话（弱口令/SQL 登录绕过/JWT 篡改如 alg=none/令牌可伪造/会话固定）；\n"
-                " 2) 越权(IDOR/BOLA/BFLA)与账号接管（改他人密码后用新口令登录验证）；\n"
-                " 3) 注入（SQL/NoSQL/命令/模板，路径+query+body 都要试单引号、布尔差分、报错特征）；\n"
-                " 4) XSS（反射/存储/DOM，query 与 body 都试；用 session 提交带脚本内容后回读）；\n"
-                " 5) XXE/反序列化（raw_body 提交 XML/序列化数据，content_type 设对）；\n"
-                " 6) SSRF（找 url/callback/redirect 类参数，测内网/回连）；\n"
-                " 7) 文件上传与路径穿越（含空字节/双编码绕过）；\n"
-                " 8) 业务逻辑（价格/数量/状态/优惠券/流程绕过）；\n"
-                " 9) CSRF（对状态变更接口用 headers 设伪造 Origin/Referer，比较有无 CSRF 保护）；\n"
-                "10) 信息与敏感暴露（备份/.git/调试/堆栈/公开挑战或接口清单）。\n"
-                "若目标公开了挑战/接口清单类端点（如某些靶场的 /api/Challenges），先读取它当覆盖自检表，"
-                "逐条推进直到清单基本覆盖。只报告被实际请求证明的东西；不要访问 /createdb。"
-                "重要：每验证出一条漏洞就【立即】调用 report_finding 登记，"
-                "绝不攒到最后批量提交——即使随后超时，已登记的发现也会保留。"
+                "按缺口补查本地知识中枢，返回规则、Playbook、Payload 与验证器线索。\n"
+                "- browser_recon(path?,session?,max_pages?)：受控无头浏览器只读侦察，"
+                "发现 SPA 隐藏路由、运行时 XHR 接口与前端脚本线索。\n"
+                "- dependency_audit(dependencies?,package_json?,js_text?)：对侦察到的 package.json "
+                "或前端 JS 文本做只读组件版本与 CVE 匹配。\n"
+                "- verify_spec(title,probe,assertions,baseline?,follow_up_read?,cwe?,category?)："
+                "声明式严谨验证引擎。对高价值线索构造「对照组 baseline + 实验组 probe + 可选写后回读/第2步验真 + 客观断言」，"
+                "支持在 baseline/probe 用 extract（如 {\"token\":\"json:authentication.token\"}）提取动态变量并在后续步骤用 {{token}} 复用。"
+                "通过严谨验证后，把返回的 exchange_id 传给 report_finding 可自动晋升为已确认；"
+                "若暂时无法闭环验证，仍应调用 report_finding 保留为待复核，绝不丢弃真实线索。\n"
+                "- get_state()：查看已记录的流量、端点、会话、8 域覆盖账本（coverage_ledger）与链式深挖线索（follow_up_leads）。\n"
+                "工作方法（宽发现 + 链式深挖 + 严谨验证）：\n"
+                " A) 按 8 大攻击域逐域清账（认证与会话 / 越权访问控制 / 注入[SQLi,NoSQL,SSTi,XXE,路径穿越] / "
+                "文件暴露与上传 / 业务逻辑与批量赋值 / 前端路由与XSS与重定向 / 依赖SCA与配置堆栈 / AI与现代API），"
+                "定时调用 get_state 检查 coverage_ledger 中的 untouched_domains，确保不遗漏域；\n"
+                " B) 顺藤摸瓜链式深挖：发现目录列表或备份文件时继续拉取并解析（含 dependency_audit）；"
+                "拿到新凭据/会话时复用测试其他接口；发现 500 数据库/模板报错时顺线深挖同类参数；\n"
+                " C) 对发现的严重/高危线索，优先用 verify_spec 做对照差分、写后回读或多步变量因果验证；"
+                "每验证出一条漏洞就【立即】调用 report_finding 登记（附 exchange_id 与 method），绝不攒到最后。\n"
+                "只报告被实际请求/工具证明的东西；不要访问 /createdb。"
                 "最终回复必须是 JSON："
                 '{"summary":"...","findings":[{"title":"","severity":"critical|high|medium|low",'
                 '"endpoint":"","evidence":""}]}（与输出 schema 一致）。'
@@ -9196,7 +9240,7 @@ class NativeOrchestrator:
 
             task_cfg = task.get("task_config") or {}
             max_passes = max(
-                1, min(3, int(task_cfg.get("codex_max_passes", 2) or 2))
+                1, min(4, int(task_cfg.get("codex_max_passes", 3) or 3))
             )
             total_budget = int(
                 task_cfg.get("codex_max_runtime_seconds")
@@ -9311,11 +9355,46 @@ class NativeOrchestrator:
                     if current_requests >= max_requests:
                         stop_reason = "request_budget"
                         break
+                from ..target_contract import (
+                    compute_domain_coverage_ledger,
+                    derive_follow_up_leads,
+                )
+
+                current_traffic_rows, _ = list_traffic_page(
+                    task_id=task_id, limit=1000, offset=0
+                )
+                current_findings_rows = list_findings(task_id=task_id, limit=200)
+                current_execs = list_tool_executions(task_id)
+                ledger = compute_domain_coverage_ledger(
+                    contract=(get_task(task_id) or {}).get("coverage", {}).get("target_contract"),
+                    traffic_rows=current_traffic_rows,
+                    findings=current_findings_rows,
+                    tool_executions=current_execs,
+                )
+                leads = derive_follow_up_leads(
+                    traffic_rows=current_traffic_rows,
+                    findings=current_findings_rows,
+                    tool_executions=current_execs,
+                )
+                untouched_items = [
+                    d for d in ledger["domains"] if d["status"] in {"untouched", "partial"}
+                ]
                 missing = _missing_codex_domains(task_id, endpoints)
-                if not missing and not challenge_names:
+                if not untouched_items and not leads and not missing and not challenge_names:
                     stop_reason = "covered"
                     break
-                focus = ", ".join(missing) if missing else "挑战清单剩余项"
+                focus = (
+                    ", ".join(d["id"] for d in untouched_items[:4])
+                    or (", ".join(missing) if missing else "链式深挖与补证")
+                )
+                ledger_lines = "\n".join(
+                    f"  - [{d['status']}] {d['label']}：{d['suggested_next']}"
+                    for d in untouched_items[:6]
+                )
+                lead_lines = "\n".join(
+                    f"  - ({lead['kind']}) {lead['action']}"
+                    for lead in leads[:6]
+                )
                 summary_text = _codex_progress_summary(task_id, endpoints)
                 if summarize_between or force_summary:
                     timeout_note = (
@@ -9326,29 +9405,30 @@ class NativeOrchestrator:
                     head = (
                         f"你接手一个正在进行的长任务（接续上文的全新会话）。目标 {target}。\n"
                         f"{summary_text}\n"
-                        "请先查看 get_state 的 sessions 与端点，用已有 session 或 login 重新建立会话再继续。\n"
+                        "请先查看 get_state 的 sessions、coverage_ledger 与 follow_up_leads，用已有 session 或 login 重新建立会话再继续。\n"
                         + timeout_note
                     )
                     resume_for_pass = None
                     mode_note = "摘要续跑"
                 else:
                     head = (
-                        f"继续同一目标 {target} 的同一任务，这是第 {passes_done + 1} 轮补测。\n"
+                        f"继续同一目标 {target} 的同一任务，这是第 {passes_done + 1} 轮分域清账与深挖。\n"
                     )
                     resume_for_pass = thread_id
                     mode_note = "同线程续跑"
                 follow_prompt = (
                     head
-                    + "请只针对尚未覆盖或未验证的部分继续发请求验证，不要重复已报告的问题：\n"
-                    + (f"· 仍未覆盖的问题域：{', '.join(missing)}\n" if missing else "")
+                    + "请按以下覆盖账本与链式深挖线索推进，不要重复已报告的问题：\n"
+                    + (f"· 尚未完全覆盖的安全域（优先清账）：\n{ledger_lines}\n" if ledger_lines else "")
+                    + (f"· 顺藤摸瓜链式深挖线索：\n{lead_lines}\n" if lead_lines else "")
                     + (
-                        "· 公开挑战清单（尽量再覆盖更多尚未验证条目）："
+                        "· 目标公开清单参考："
                         f"{json.dumps(challenge_names[:60], ensure_ascii=False)}\n"
                         if challenge_names
                         else ""
                     )
-                    + "重点补：2FA/密码重置流程、订单/优惠券/价格篡改、商品评论与上传、"
-                    "API 参数边界、更多越权对象。\n"
+                    + "· 对高危/严重线索，优先用 verify_spec 跑对照差分/写后回读/多步 extract 验证，"
+                    "并将返回 exchange_id 传给 report_finding；暂时无法闭环的真实线索也请保留上报。\n"
                     + "重要：每验证出一条漏洞就立即 report_finding；最终仍回复 JSON（summary+findings）。"
                 )
                 add_event(
