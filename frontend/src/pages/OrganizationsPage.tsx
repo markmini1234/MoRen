@@ -23,6 +23,7 @@ interface OrganizationsPageProps {
   onSelect: (id: string) => void;
   onCreate: () => void;
   onEdit: (organization: Organization) => void;
+  onDelete: (id: string) => Promise<void>;
   onRegisterAuthProfile: (payload: {
     organization_id: string;
     name: string;
@@ -51,6 +52,7 @@ export function OrganizationsPage({
   onSelect,
   onCreate,
   onEdit,
+  onDelete,
   onRegisterAuthProfile,
   onDeleteAuthProfile,
   onCreateAccessCheck,
@@ -61,6 +63,9 @@ export function OrganizationsPage({
   const defaultTarget =
     selectedOrganization?.scopes.find((scope) => /^https?:\/\//.test(scope)) ?? "";
   const [profileOpen, setProfileOpen] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<Organization | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
   const [profileName, setProfileName] = useState("");
   const [profileRole, setProfileRole] = useState("");
   const [headerName, setHeaderName] = useState("Authorization");
@@ -191,9 +196,23 @@ export function OrganizationsPage({
                     <span className="eyebrow">{active ? "CURRENT UNIT" : "AUTHORIZED UNIT"}</span>
                     <h2>{organization.name}</h2>
                   </div>
-                  <button className="icon-btn" onClick={() => onEdit(organization)} aria-label="编辑单位">
-                    <Edit3 size={16} />
-                  </button>
+                  <div className="org-card-actions" style={{ display: "inline-flex", gap: 4 }}>
+                    <button className="icon-btn" onClick={() => onEdit(organization)} aria-label="编辑单位" title="编辑单位">
+                      <Edit3 size={16} />
+                    </button>
+                    <button
+                      className="icon-btn"
+                      disabled={organizations.length <= 1}
+                      onClick={() => {
+                        setDeleteError("");
+                        setDeleteTarget(organization);
+                      }}
+                      aria-label="移除单位"
+                      title={organizations.length <= 1 ? "至少保留一个授权单位" : "移除单位"}
+                    >
+                      <Trash2 size={16} />
+                    </button>
+                  </div>
                 </header>
 
                 <div className="org-auth">
@@ -552,6 +571,55 @@ export function OrganizationsPage({
               </button>
             </div>
           </form>
+        </Modal>
+      )}
+
+      {deleteTarget && (
+        <Modal
+          title={`移除授权单位 · ${deleteTarget.name}`}
+          onClose={() => {
+            if (!deleteBusy) setDeleteTarget(null);
+          }}
+        >
+          <div className="form-stack">
+            <p style={{ margin: 0, lineHeight: 1.6 }}>
+              此操作将永久删除授权单位 <strong>{deleteTarget.name}</strong>，以及该单位下的所有任务记录、漏洞发现、认证身份、源码快照与专用工作目录，且无法撤销。
+            </p>
+            {deleteError && <div className="form-error">{deleteError}</div>}
+            <div className="modal-actions">
+              <button
+                className="btn btn-ghost"
+                type="button"
+                disabled={deleteBusy}
+                onClick={() => setDeleteTarget(null)}
+              >
+                取消
+              </button>
+              <button
+                className="btn btn-gold"
+                type="button"
+                disabled={deleteBusy}
+                onClick={async () => {
+                  setDeleteBusy(true);
+                  setDeleteError("");
+                  try {
+                    await onDelete(deleteTarget.id);
+                    setDeleteTarget(null);
+                  } catch (caught) {
+                    setDeleteError(
+                      caught instanceof ApiError || caught instanceof Error
+                        ? caught.message
+                        : "移除授权单位失败",
+                    );
+                  } finally {
+                    setDeleteBusy(false);
+                  }
+                }}
+              >
+                {deleteBusy ? "正在移除…" : "确认移除"}
+              </button>
+            </div>
+          </div>
         </Modal>
       )}
     </>

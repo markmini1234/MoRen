@@ -159,6 +159,7 @@ from .store import (
     delete_auth_profile,
     delete_mcp_server,
     delete_model_profile,
+    delete_organization,
     delete_schedule,
     get_agent_run,
     get_approval,
@@ -357,6 +358,17 @@ async def edit_organization(
     if not updated:
         raise HTTPException(status_code=404, detail="授权单位不存在")
     return updated
+
+
+@app.delete("/api/organizations/{organization_id}")
+async def remove_organization(organization_id: str) -> dict[str, Any]:
+    try:
+        deleted = delete_organization(organization_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail="授权单位不存在")
+    return {"deleted": True, "id": organization_id}
 
 
 @app.get("/api/sources")

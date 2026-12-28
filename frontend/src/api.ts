@@ -138,6 +138,10 @@ export const endpoints = {
       method: "PUT",
       body: JSON.stringify(payload),
     }),
+  deleteOrganization: (id: string) =>
+    api<{ deleted: boolean; id: string }>(`/api/organizations/${id}`, {
+      method: "DELETE",
+    }),
   createTask: (payload: {
     organization_id: string;
     prompt: string;

@@ -467,6 +467,18 @@ export default function App() {
     return profile;
   }
 
+  async function deleteOrganization(id: string) {
+    await endpoints.deleteOrganization(id);
+    if (selectedOrgId === id) {
+      const remaining = (boot?.organizations ?? []).filter((org) => org.id !== id);
+      setSelectedOrgId(remaining[0]?.id ?? "");
+      setActiveTaskId(null);
+      setActiveTask(null);
+    }
+    await refreshDataSafely();
+    setToast({ message: "授权单位已移除" });
+  }
+
   async function deleteAuthProfile(id: string) {
     await endpoints.deleteAuthProfile(id);
     await refreshDataSafely();
@@ -659,6 +671,7 @@ export default function App() {
         onSelect={selectOrganization}
         onCreate={() => setOrgModal({ open: true, organization: null })}
         onEdit={(organization) => setOrgModal({ open: true, organization })}
+        onDelete={deleteOrganization}
         authProfiles={boot.auth_profiles.filter(
           (profile) => profile.organization_id === selectedOrgId,
         )}

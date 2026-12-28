@@ -141,3 +141,79 @@ def test_finding_dedupe_merges_fullwidth_parens_and_global_jwt_alg_none() -> Non
     )
     assert fp1 == fp2 == fp3
     assert dedupe_bucket("Admin Registration via POST /api/Users") == "massassign"
+
+
+def test_delete_organization_cascades_and_enforces_guardrails(tmp_path, monkeypatch) -> None:
+    from app.db import fetch_one, initialize_database
+    from app.store import (
+        create_organization,
+        create_task_record,
+        delete_organization,
+        get_organization,
+        update_task,
+        upsert_finding,
+    )
+
+    db_path = tmp_path / "org_del.db"
+    cfg = type(
+        "C",
+        (),
+        {
+            "db_path": db_path,
+            "data_dir": tmp_path,
+            "workspaces_dir": tmp_path / "ws",
+            "host": "127.0.0.1",
+            "port": 8000,
+        },
+    )()
+    monkeypatch.setattr("app.config.config", cfg, raising=False)
+    monkeypatch.setattr("app.db.config", cfg, raising=False)
+    monkeypatch.setattr("app.store.config", cfg, raising=False)
+    initialize_database(db_path)
+
+    project = fetch_one("SELECT * FROM projects ORDER BY created_at ASC LIMIT 1")
+    org_default = fetch_one("SELECT * FROM organizations ORDER BY created_at ASC LIMIT 1")
+    # 只有一个单位时拒绝删除
+    with pytest.raises(ValueError, match="至少需要保留一个授权单位"):
+        delete_organization(org_default["id"])
+
+    org2 = create_organization(
+        project["id"], "Temp Org", "AUTH-TEMP", ["http://127.0.0.1:9999"]
+    )
+    task = create_task_record(
+        project_id=project["id"],
+        organization_id=org2["id"],
+        prompt="test http://127.0.0.1:9999",
+        target="http://127.0.0.1:9999",
+        scope_snapshot=["http://127.0.0.1:9999"],
+        mode="web",
+    )
+    # 存在排队/运行中任务时拒绝删除
+    with pytest.raises(ValueError, match="运行中或排队中"):
+        delete_organization(org2["id"])
+
+    update_task(task["id"], status="COMPLETED", phase="completed")
+    upsert_finding(
+        task_id=task["id"],
+        project_id=project["id"],
+        organization_id=org2["id"],
+        title="Test Finding",
+        severity="LOW",
+        status="NEEDS_REVIEW",
+        category="info",
+        cwe="CWE-200",
+        cve="",
+        asset="http://127.0.0.1:9999",
+        endpoint="/",
+        evidence={"method": "GET", "url": "http://127.0.0.1:9999/"},
+        impact="none",
+        remediation="none",
+        source="Native Agent",
+        fingerprint="fp_temp_del",
+    )
+    deleted = delete_organization(org2["id"])
+    assert deleted is not None
+    assert deleted["id"] == org2["id"]
+    assert get_organization(org2["id"]) is None
+    assert fetch_one("SELECT * FROM tasks WHERE organization_id = ?", (org2["id"],)) is None
+    assert fetch_one("SELECT * FROM findings WHERE organization_id = ?", (org2["id"],)) is None

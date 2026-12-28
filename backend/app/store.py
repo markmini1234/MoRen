@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -293,6 +295,130 @@ def list_tasks_page(
         (*params, limit, offset),
     )
     return [_decode_task(row) for row in rows], total
+
+
+def delete_organization(organization_id: str) -> dict[str, Any] | None:
+    existing = get_organization(organization_id)
+    if not existing:
+        return None
+    total_row = fetch_one("SELECT COUNT(*) AS c FROM organizations")
+    if int(total_row["c"] if total_row else 0) <= 1:
+        raise ValueError("至少需要保留一个授权单位，无法移除最后一个单位")
+    running_row = fetch_one(
+        """
+        SELECT COUNT(*) AS c FROM tasks
+        WHERE organization_id = ? AND status IN ('QUEUED', 'RUNNING')
+        """,
+        (organization_id,),
+    )
+    if int(running_row["c"] if running_row else 0) > 0:
+        raise ValueError("该授权单位存在运行中或排队中的任务，请先停止任务后再移除")
+
+    with transaction() as connection:
+        existing_tables = {
+            str(row["name"])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        task_ids = [
+            str(row["id"])
+            for row in connection.execute(
+                "SELECT id FROM tasks WHERE organization_id = ?",
+                (organization_id,),
+            ).fetchall()
+        ]
+        if "finding_traffic_bindings" in existing_tables:
+            connection.execute(
+                """
+                DELETE FROM finding_traffic_bindings
+                WHERE finding_id IN (SELECT id FROM findings WHERE organization_id = ?)
+                """,
+                (organization_id,),
+            )
+        if task_ids:
+            placeholders = ",".join("?" for _ in task_ids)
+            task_child_tables = (
+                "finding_attachments",
+                "agent_messages",
+                "agent_runs",
+                "attack_edges",
+                "attack_nodes",
+                "attack_subtasks",
+                "blackboard_entries",
+                "coverage_entries",
+                "exploration_anchors",
+                "exploration_edges",
+                "exploration_nodes",
+                "operator_questions",
+                "runtime_intents",
+                "task_checkpoints",
+                "task_events",
+                "task_qa_messages",
+                "task_steering_messages",
+                "task_todos",
+                "task_worker_controls",
+                "tool_executions",
+                "tool_guard_decisions",
+            )
+            for table in task_child_tables:
+                if table in existing_tables:
+                    cols = {
+                        str(r["name"])
+                        for r in connection.execute(f"PRAGMA table_info({table})").fetchall()
+                    }
+                    if "task_id" in cols:
+                        connection.execute(
+                            f"DELETE FROM {table} WHERE task_id IN ({placeholders})",
+                            tuple(task_ids),
+                        )
+        org_child_tables = (
+            "finding_attachments",
+            "hypotheses",
+            "learning_records",
+            "fingerprint_observations",
+            "asset_observations",
+            "asset_edges",
+            "asset_nodes",
+            "approval_grants",
+            "approvals",
+            "findings",
+            "traffic_exchanges",
+            "schedules",
+            "tasks",
+            "auth_profiles",
+            "source_snapshots",
+        )
+        for table in org_child_tables:
+            if table in existing_tables:
+                connection.execute(
+                    f"DELETE FROM {table} WHERE organization_id = ?",
+                    (organization_id,),
+                )
+        connection.execute(
+            "DELETE FROM organizations WHERE id = ?",
+            (organization_id,),
+        )
+
+    workspace_raw = str(existing.get("workspace_path") or "").strip()
+    if workspace_raw:
+        try:
+            workspace_path = Path(workspace_raw).resolve()
+            workspaces_root = config.workspaces_dir.resolve()
+            if workspaces_root in workspace_path.parents and workspace_path.exists():
+                shutil.rmtree(workspace_path, ignore_errors=True)
+        except OSError:
+            pass
+
+    audit(
+        existing["project_id"],
+        "本地操作员",
+        "organization.deleted",
+        "organization",
+        organization_id,
+        {"name": existing["name"]},
+    )
+    return existing
 
 
 def list_tasks(
