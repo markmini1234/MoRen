@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { ChevronRight, Download, FileSearch, Filter, Search } from "lucide-react";
 import { endpoints } from "../api";
 import { PageHeader } from "../components/PageHeader";
-import { findingStatusLabel, formatDate, severityMeta } from "../labels";
+import { useI18n } from "../i18n";
+import { formatDate, getFindingStatusLabel, getSeverityMeta } from "../labels";
 import { InventoryContent } from "./MorePages";
 import type { Finding, FindingStatus, Overview, Severity, TaskDetail } from "../types";
 
@@ -25,10 +26,9 @@ export function FindingsPage({
   onOpenFinding,
   onSelectTask,
 }: FindingsPageProps) {
-  const [lang, setLang] = useState<"zh" | "en">(() => {
-    const saved = window.localStorage.getItem("aipentest_lang");
-    return saved === "en" ? "en" : "zh";
-  });
+  const { lang, setLang, t } = useI18n();
+  const severityMeta = getSeverityMeta(lang);
+  const findingStatusLabel = getFindingStatusLabel(lang);
   const [pagedFindings, setPagedFindings] = useState(findings);
   const [total, setTotal] = useState(overview.findings_total);
   const [severity, setSeverity] = useState<string>("ALL");
@@ -47,8 +47,6 @@ export function FindingsPage({
 
   function toggleLang(next: "zh" | "en") {
     setLang(next);
-    window.localStorage.setItem("aipentest_lang", next);
-    document.documentElement.lang = next === "en" ? "en" : "zh-CN";
   }
 
   function displayTitle(finding: Finding): string {
@@ -187,12 +185,15 @@ export function FindingsPage({
   return (
     <div className="page-shell animate-in">
       <PageHeader
-        eyebrow="成果台账"
-        title="成果与资产"
-        description="统一管理去重后的漏洞清单与资产指纹；每次任务的原始证据仍然完整保留。"
+        eyebrow={t("成果台账", "FINDINGS LEDGER")}
+        title={t("成果与资产", "Findings & Assets")}
+        description={t(
+          "统一管理去重后的漏洞清单与资产指纹；每次任务的原始证据仍然完整保留。",
+          "Manage deduplicated findings and asset fingerprints across tasks while preserving full raw evidence.",
+        )}
         actions={
           <div className="findings-header-actions">
-            <div className="lang-switch" role="group" aria-label="命名语言">
+            <div className="lang-switch" role="group" aria-label={t("系统与命名语言", "Language")}>
               <button
                 type="button"
                 className={lang === "zh" ? "active" : ""}
@@ -223,21 +224,21 @@ export function FindingsPage({
                 }`}
               >
                 <Download size={15} />
-                导出 Markdown 报告
+                {t("导出 Markdown 报告", "Export Markdown")}
               </a>
             ) : null}
           </div>
         }
       />
 
-      <div className="page-tabs" role="tablist" aria-label="成果视图">
+      <div className="page-tabs" role="tablist" aria-label={t("成果视图", "Findings view")}>
         <button
           role="tab"
           aria-selected={section === "findings"}
           className={section === "findings" ? "active" : ""}
           onClick={() => setSection("findings")}
         >
-          漏洞清单
+          {t("漏洞清单", "Findings")}
           <em>{overview.findings_total}</em>
         </button>
         <button
@@ -246,7 +247,7 @@ export function FindingsPage({
           className={section === "assets" ? "active" : ""}
           onClick={() => setSection("assets")}
         >
-          资产指纹
+          {t("资产指纹", "Asset Fingerprints")}
           <em>{overview.assets_total}</em>
         </button>
       </div>
@@ -255,32 +256,32 @@ export function FindingsPage({
         <>
       <section className="metric-grid">
         <article className="metric-card primary">
-          <span>结构化发现</span>
+          <span>{t("结构化发现", "Total Findings")}</span>
           <strong>{overview.findings_total}</strong>
-          <small>跨任务按漏洞指纹去重</small>
+          <small>{t("跨任务按漏洞指纹去重", "Deduplicated by fingerprint")}</small>
         </article>
         <article className="metric-card">
-          <span>已有证据确认</span>
+          <span>{t("已有证据确认", "Confirmed")}</span>
           <strong>{overview.status_counts.CONFIRMED}</strong>
-          <small>具备直接响应证据</small>
+          <small>{t("具备直接响应证据", "Verified with direct evidence")}</small>
         </article>
         <article className="metric-card">
-          <span>待人工复核</span>
+          <span>{t("待人工复核", "Needs Review")}</span>
           <strong>{overview.status_counts.NEEDS_REVIEW}</strong>
-          <small>配置风险与上下文候选</small>
+          <small>{t("配置风险与上下文候选", "Candidates awaiting review")}</small>
         </article>
         <article className="metric-card danger">
-          <span>高危 / 严重</span>
+          <span>{t("高危 / 严重", "High / Critical")}</span>
           <strong>{overview.severity_counts.CRITICAL + overview.severity_counts.HIGH}</strong>
-          <small>建议优先响应</small>
+          <small>{t("建议优先响应", "Prioritize remediation")}</small>
         </article>
       </section>
 
       <section className="panel ledger-panel">
         <div className="severity-overview">
           <div className="severity-title">
-            <span>风险分布</span>
-            <b>{overview.findings_total} 条</b>
+            <span>{t("风险分布", "Severity Distribution")}</span>
+            <b>{t(`${overview.findings_total} 条`, `${overview.findings_total} total`)}</b>
           </div>
           <div className="severity-ribbon">
             {severities.map((item) =>
@@ -309,13 +310,13 @@ export function FindingsPage({
             <input
               value={queryDraft}
               onChange={(event) => setQueryDraft(event.target.value)}
-              placeholder="搜索标题、端点或 CWE…"
+              placeholder={t("搜索标题、端点或 CWE…", "Search title, endpoint, or CWE…")}
             />
           </label>
           <label className="filter-field">
             <Filter size={14} />
             <select value={severity} onChange={(event) => setSeverity(event.target.value)}>
-              <option value="ALL">全部等级</option>
+              <option value="ALL">{t("全部等级", "All Severities")}</option>
               {severities.map((item) => (
                 <option key={item} value={item}>
                   {severityMeta[item].label}
@@ -325,7 +326,7 @@ export function FindingsPage({
           </label>
           <label className="filter-field">
             <select value={status} onChange={(event) => setStatus(event.target.value)}>
-              <option value="ALL">全部状态</option>
+              <option value="ALL">{t("全部状态", "All Statuses")}</option>
               {statuses.map((item) => (
                 <option key={item} value={item}>
                   {findingStatusLabel[item]}
@@ -334,7 +335,7 @@ export function FindingsPage({
             </select>
           </label>
           <button className="btn btn-ghost filter-submit" type="submit" disabled={loading}>
-            {loading ? "筛选中…" : "筛选"}
+            {loading ? t("筛选中…", "Filtering…") : t("筛选", "Filter")}
           </button>
         </form>
 
@@ -343,11 +344,11 @@ export function FindingsPage({
         {pagedFindings.length > 0 ? (
           <div className="finding-table">
             <div className="finding-row finding-row-head">
-              <span>风险</span>
-              <span>发现</span>
-              <span>位置</span>
-              <span>来源任务与时间</span>
-              <span>状态</span>
+              <span>{t("风险", "Severity")}</span>
+              <span>{t("发现", "Finding")}</span>
+              <span>{t("位置", "Location")}</span>
+              <span>{t("来源任务与时间", "Source Task & Time")}</span>
+              <span>{t("状态", "Status")}</span>
               <span />
             </div>
             {pagedFindings.map((finding) => (
@@ -383,27 +384,27 @@ export function FindingsPage({
                       <button
                         type="button"
                         className="finding-task-link"
-                        title={`跳转至任务 ${finding.task_id}`}
+                        title={t(`跳转至任务 ${finding.task_id}`, `Open task ${finding.task_id}`)}
                         onClick={(event) => {
                           event.stopPropagation();
                           onSelectTask(finding.task_id);
                         }}
                       >
-                        {finding.task_name || `任务 #${finding.task_id.slice(-6)}`}
+                        {finding.task_name || t(`任务 #${finding.task_id.slice(-6)}`, `Task #${finding.task_id.slice(-6)}`)}
                       </button>
                     ) : (
                       <span className="finding-task-name">
-                        {finding.task_name || `任务 #${finding.task_id.slice(-6)}`}
+                        {finding.task_name || t(`任务 #${finding.task_id.slice(-6)}`, `Task #${finding.task_id.slice(-6)}`)}
                       </span>
                     )}
                     {(finding.occurrence_count ?? 1) > 1 && (
-                      <em className="finding-occ-badge" title={`在 ${finding.occurrence_count} 次任务中均命中`}>
+                      <em className="finding-occ-badge" title={t(`在 ${finding.occurrence_count} 次任务中均命中`, `Observed in ${finding.occurrence_count} tasks`)}>
                         ×{finding.occurrence_count}
                       </em>
                     )}
                   </span>
-                  <small title={finding.first_seen_at ? `首次发现：${formatDate(finding.first_seen_at)}` : undefined}>
-                    {formatDate(finding.created_at)}
+                  <small title={finding.first_seen_at ? t(`首次发现：${formatDate(finding.first_seen_at, lang)}`, `First seen: ${formatDate(finding.first_seen_at, lang)}`) : undefined}>
+                    {formatDate(finding.created_at, lang)}
                   </small>
                 </span>
                 <span>
@@ -419,12 +420,17 @@ export function FindingsPage({
           <div className="empty-state">
             <FileSearch size={34} />
             <strong>
-              {overview.findings_total > 0 ? "没有符合筛选条件的发现" : "还没有形成发现"}
+              {overview.findings_total > 0
+                ? t("没有符合筛选条件的发现", "No matching findings")
+                : t("还没有形成发现", "No findings yet")}
             </strong>
             <p>
               {overview.findings_total > 0
-                ? "调整风险等级、状态或搜索关键词。"
-                : "回到对话页启动一次授权任务，结果会自动归档到这里。"}
+                ? t("调整风险等级、状态或搜索关键词。", "Adjust severity, status, or search keywords.")
+                : t(
+                    "回到对话页启动一次授权任务，结果会自动归档到这里。",
+                    "Start an authorized task from Workspace and verified results will appear here.",
+                  )}
             </p>
           </div>
         )}
@@ -436,7 +442,7 @@ export function FindingsPage({
       {total > 0 && (
         <div className="pagination-bar">
           <span>
-            已加载 {pagedFindings.length} / {total} 条
+            {t(`已加载 ${pagedFindings.length} / ${total} 条`, `Loaded ${pagedFindings.length} / ${total}`)}
           </span>
           {hasMore && (
             <button
@@ -445,7 +451,7 @@ export function FindingsPage({
               disabled={loadingMore}
               onClick={() => void loadMore()}
             >
-              {loadingMore ? "加载中…" : "加载更多"}
+              {loadingMore ? t("加载中…", "Loading…") : t("加载更多", "Load more")}
             </button>
           )}
         </div>

@@ -6,6 +6,7 @@ import {
   Database,
   FileCode2,
   FileSearch,
+  Languages,
   ListTodo,
   MessageSquareText,
   Pencil,
@@ -14,22 +15,30 @@ import {
   TimerReset,
   Wrench,
 } from "lucide-react";
+import { useI18n } from "../i18n";
 import type { Organization, Overview, ViewId } from "../types";
 import { Logo } from "./Logo";
 
-const primaryNav: Array<{ id: ViewId; label: string; icon: typeof MessageSquareText }> = [
-  { id: "chat", label: "对话", icon: MessageSquareText },
-  { id: "tasks", label: "任务", icon: ListTodo },
-  { id: "sources", label: "源码审计", icon: FileCode2 },
-  { id: "findings", label: "成果与资产", icon: FileSearch },
-  { id: "organizations", label: "单位与授权", icon: CircleUserRound },
-  { id: "tools", label: "技能·工具", icon: Wrench },
-  { id: "approvals", label: "审批与审计", icon: ClipboardCheck },
+interface NavItemDef {
+  id: ViewId;
+  zh: string;
+  en: string;
+  icon: typeof MessageSquareText;
+}
+
+const primaryNav: NavItemDef[] = [
+  { id: "chat", zh: "对话", en: "Workspace", icon: MessageSquareText },
+  { id: "tasks", zh: "任务", en: "Tasks", icon: ListTodo },
+  { id: "sources", zh: "源码审计", en: "Source Audit", icon: FileCode2 },
+  { id: "findings", zh: "成果与资产", en: "Findings & Assets", icon: FileSearch },
+  { id: "organizations", zh: "单位与授权", en: "Organizations", icon: CircleUserRound },
+  { id: "tools", zh: "技能·工具", en: "Skills & Tools", icon: Wrench },
+  { id: "approvals", zh: "审批与审计", en: "Approvals & Audit", icon: ClipboardCheck },
 ];
 
-const resourceNav: Array<{ id: ViewId; label: string; icon: typeof Database }> = [
-  { id: "intel", label: "知识中枢", icon: Database },
-  { id: "automation", label: "自动化", icon: TimerReset },
+const resourceNav: NavItemDef[] = [
+  { id: "intel", zh: "知识中枢", en: "Knowledge Hub", icon: Database },
+  { id: "automation", zh: "自动化", en: "Automation", icon: TimerReset },
 ];
 
 interface SidebarProps {
@@ -57,6 +66,7 @@ export function Sidebar({
   onCreateOrg,
   onEditOrg,
 }: SidebarProps) {
+  const { lang, toggleLang, t } = useI18n();
   const selectedOrg = organizations.find((org) => org.id === selectedOrgId);
 
   function navigate(nextView: ViewId) {
@@ -66,13 +76,19 @@ export function Sidebar({
 
   return (
     <>
-      {mobileOpen && <button className="sidebar-scrim" onClick={onCloseMobile} aria-label="关闭导航" />}
+      {mobileOpen && (
+        <button
+          className="sidebar-scrim"
+          onClick={onCloseMobile}
+          aria-label={t("关闭导航", "Close navigation")}
+        />
+      )}
       <aside className={`sidebar ${mobileOpen ? "is-open" : ""}`}>
         <div className="brand">
           <Logo size={36} />
           <div>
-            <strong>墨刃</strong>
-            <span>AI 攻防协同平台</span>
+            <strong>{t("墨刃", "MoRen")}</strong>
+            <span>{t("AI 攻防协同平台", "AI Pentest Platform")}</span>
           </div>
         </div>
 
@@ -82,7 +98,7 @@ export function Sidebar({
               <CircleUserRound size={16} className="selector-icon" />
               <span className="selector-copy">
                 <small>
-                  授权单位
+                  {t("授权单位", "Organization")}
                   {selectedOrg && (
                     <button
                       className="inline-edit"
@@ -91,7 +107,7 @@ export function Sidebar({
                         event.preventDefault();
                         onEditOrg();
                       }}
-                      aria-label="编辑授权单位"
+                      aria-label={t("编辑授权单位", "Edit organization")}
                     >
                       <Pencil size={10} />
                     </button>
@@ -101,9 +117,11 @@ export function Sidebar({
                   id="org-select"
                   value={selectedOrgId}
                   onChange={(event) => onSelectOrg(event.target.value)}
-                  aria-label="选择授权单位"
+                  aria-label={t("选择授权单位", "Select organization")}
                 >
-                  {!selectedOrg && <option value="">请选择授权单位</option>}
+                  {!selectedOrg && (
+                    <option value="">{t("请选择授权单位", "Select organization")}</option>
+                  )}
                   {organizations.map((org) => (
                     <option key={org.id} value={org.id}>
                       {org.name}
@@ -113,14 +131,18 @@ export function Sidebar({
               </span>
               <ChevronDown size={14} />
             </label>
-            <button className="add-org-btn" onClick={onCreateOrg} aria-label="新建授权单位">
+            <button
+              className="add-org-btn"
+              onClick={onCreateOrg}
+              aria-label={t("新建授权单位", "New organization")}
+            >
               <Plus size={15} />
             </button>
           </div>
         </div>
 
-        <div className="nav-caption">工作台</div>
-        <nav className="nav-list" aria-label="主功能导航">
+        <div className="nav-caption">{t("工作台", "Workspace")}</div>
+        <nav className="nav-list" aria-label={t("主功能导航", "Primary navigation")}>
           {primaryNav.map((item) => {
             const Icon = item.icon;
             return (
@@ -130,7 +152,7 @@ export function Sidebar({
                 onClick={() => navigate(item.id)}
               >
                 <Icon size={16} />
-                <span>{item.label}</span>
+                <span>{t(item.zh, item.en)}</span>
                 {item.id === "findings" && overview.findings_total > 0 && (
                   <em>{overview.findings_total}</em>
                 )}
@@ -143,8 +165,8 @@ export function Sidebar({
         </nav>
 
         <div className="nav-divider" />
-        <div className="nav-caption">资源</div>
-        <nav className="nav-list compact" aria-label="资源导航">
+        <div className="nav-caption">{t("资源", "Resources")}</div>
+        <nav className="nav-list compact" aria-label={t("资源导航", "Resource navigation")}>
           {resourceNav.map((item) => {
             const Icon = item.icon;
             return (
@@ -154,7 +176,7 @@ export function Sidebar({
                 onClick={() => navigate(item.id)}
               >
                 <Icon size={16} />
-                <span>{item.label}</span>
+                <span>{t(item.zh, item.en)}</span>
               </button>
             );
           })}
@@ -165,17 +187,27 @@ export function Sidebar({
         <div className="sidebar-footer">
           <button onClick={() => navigate("settings")}>
             <Settings size={14} />
-            设置
+            {t("设置", "Settings")}
           </button>
           <button onClick={() => navigate("help")}>
             <BookOpen size={14} />
-            帮助
+            {t("帮助", "Help")}
           </button>
-          <small>v0.1.0</small>
+          <button
+            type="button"
+            onClick={toggleLang}
+            title={t("切换为英文界面", "Switch to Chinese")}
+            aria-label={t("切换系统语言", "Switch language")}
+          >
+            <Languages size={14} />
+            {lang === "zh" ? "EN" : "中文"}
+          </button>
         </div>
         <div className={`license-pill ${selectedOrg ? "authorized" : ""}`}>
           <i />
-          {selectedOrg ? `已授权 · ${selectedOrg.name}` : "未授权 · 请先配置单位"}
+          {selectedOrg
+            ? t(`已授权 · ${selectedOrg.name}`, `Authorized · ${selectedOrg.name}`)
+            : t("未授权 · 请先配置单位", "Unauthorized · Configure Org")}
         </div>
       </aside>
     </>

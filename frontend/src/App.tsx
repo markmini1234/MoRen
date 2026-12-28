@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { CircleAlert, Menu, RefreshCw, ShieldCheck, X } from "lucide-react";
 import { ApiError, endpoints } from "./api";
+import { useI18n } from "./i18n";
 import { FindingDrawer } from "./components/FindingDrawer";
 import { Logo } from "./components/Logo";
 import { OrgModal } from "./components/OrgModal";
@@ -57,6 +58,7 @@ function persistSelectedOrganization(bootstrap: BootstrapData): string {
 }
 
 export default function App() {
+  const { t } = useI18n();
   const [boot, setBoot] = useState<BootstrapData | null>(null);
   const [findings, setFindings] = useState<Finding[]>([]);
   const [fatalError, setFatalError] = useState("");
@@ -562,7 +564,7 @@ export default function App() {
       <div className="boot-screen">
         <Logo size={48} />
         <div className="boot-loader" />
-        <p>正在校验授权工作区并加载执行记录…</p>
+        <p>{t("正在校验授权工作区并加载执行记录…", "Verifying authorized workspace and loading records…")}</p>
       </div>
     );
   }
@@ -723,12 +725,12 @@ export default function App() {
       />
       <main className="main-stage">
         <header className="mobile-bar">
-          <button className="icon-btn" onClick={() => setMobileOpen(true)} aria-label="打开导航">
+          <button className="icon-btn" onClick={() => setMobileOpen(true)} aria-label={t("打开导航", "Open navigation")}>
             <Menu size={19} />
           </button>
           <div className="mobile-brand">
             <Logo size={26} />
-            <strong>墨刃 · AI 攻防协同平台</strong>
+            <strong>{t("墨刃 · AI 攻防协同平台", "MoRen · AI Pentest Platform")}</strong>
           </div>
           <span className={selectedOrganization ? "mobile-ok" : "mobile-warn"}>
             {selectedOrganization ? <ShieldCheck size={15} /> : <CircleAlert size={15} />}

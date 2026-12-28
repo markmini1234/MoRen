@@ -17,7 +17,14 @@ import {
 import { api, ApiError } from "../api";
 import { ApprovalActions } from "../components/ApprovalActions";
 import { PageHeader } from "../components/PageHeader";
-import { findingStatusLabel, formatDate, severityMeta } from "../labels";
+import { useI18n } from "../i18n";
+import {
+  findingStatusLabel,
+  formatDate,
+  getFindingStatusLabel,
+  getSeverityMeta,
+  severityMeta,
+} from "../labels";
 import type { Approval, ApprovalScope, Finding } from "../types";
 
 interface AuditLog {
@@ -133,6 +140,7 @@ function auditSummary(entry: AuditLog): string {
 }
 
 export function ApprovalsPage() {
+  const { t } = useI18n();
   const [approvals, setApprovals] = useState<Approval[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [attackEdges, setAttackEdges] = useState<AttackEdge[]>([]);
@@ -208,9 +216,12 @@ export function ApprovalsPage() {
   return (
     <div className="page-shell animate-in">
       <PageHeader
-        eyebrow="人工审批与审计"
-        title="审批与审计"
-        description="状态修改及 SQL 注入、XSS 等风险载荷先进入人工审批；审批绑定具体方法、路径、参数与请求体，变更后必须重新审批，拒绝后跳过该动作。"
+        eyebrow={t("人工审批与审计", "APPROVALS & AUDIT")}
+        title={t("审批与审计", "Approvals & Audit")}
+        description={t(
+          "状态修改及 SQL 注入、XSS 等风险载荷先进入人工审批；审批绑定具体方法、路径、参数与请求体，变更后必须重新审批，拒绝后跳过该动作。",
+          "State-changing requests and risky payloads require operator approval bound to exact method, path, query, and body.",
+        )}
       />
 
       {approvals.length > 0 ? (
@@ -254,8 +265,13 @@ export function ApprovalsPage() {
           <div className="approval-empty-icon">
             <FileLock2 size={32} />
           </div>
-          <h2>暂无审批记录</h2>
-          <p>安全读取自动执行；POST、PUT、PATCH、DELETE 以及携带 SQL 注入、XSS 等风险载荷的请求会先进入人工审批，批准后按原请求执行，拒绝后跳过。</p>
+          <h2>{t("暂无审批记录", "No approval records")}</h2>
+          <p>
+            {t(
+              "安全读取自动执行；POST、PUT、PATCH、DELETE 以及携带 SQL 注入、XSS 等风险载荷的请求会先进入人工审批，批准后按原请求执行，拒绝后跳过。",
+              "Safe read requests run automatically; state-changing or risky probes pause here for approval.",
+            )}
+          </p>
           {error && <span className="form-error">{error}</span>}
         </section>
       )}
@@ -466,6 +482,9 @@ export function InventoryContent({
 }: {
   findings: Finding[];
   }) {
+  const { lang, t } = useI18n();
+  const severityMeta = getSeverityMeta(lang);
+  const findingStatusLabel = getFindingStatusLabel(lang);
   const assets = useMemo(() => {
     const grouped = new Map<string, Finding[]>();
     for (const finding of findings) {
@@ -479,8 +498,8 @@ export function InventoryContent({
       {assets.length === 0 ? (
         <section className="panel empty-state tall">
           <Fingerprint size={36} />
-          <strong>尚未沉淀资产指纹</strong>
-          <p>运行任务后，侦察响应头、页面特征与发现位置会在这里按资产聚合。</p>
+          <strong>{t("尚未沉淀资产指纹", "No asset fingerprints yet")}</strong>
+          <p>{t("运行任务后，侦察响应头、页面特征与发现位置会在这里按资产聚合。", "Run a task to aggregate observed headers, signatures, and endpoints per asset.")}</p>
         </section>
       ) : (
         <div className="asset-stack">
@@ -496,12 +515,12 @@ export function InventoryContent({
                 </div>
                 <div className="asset-counts">
                   <b>{assetFindings.length}</b>
-                  <span>条发现</span>
+                  <span>{t("条发现", "findings")}</span>
                 </div>
               </header>
               <div className="asset-body">
                 <div>
-                  <h3>已定位端点</h3>
+                  <h3>{t("已定位端点", "Endpoints")}</h3>
                   <div className="endpoint-list">
                     {[...new Set(assetFindings.map((finding) => finding.endpoint))].map((endpoint) => (
                       <code key={endpoint}>{endpoint}</code>
@@ -509,14 +528,14 @@ export function InventoryContent({
                   </div>
                 </div>
                 <div>
-                  <h3>弱点分布</h3>
+                  <h3>{t("弱点分布", "Findings")}</h3>
                   <div className="weakness-list">
                     {assetFindings.map((finding) => (
                       <div key={finding.id}>
                         <span className={`severity-badge ${finding.severity.toLowerCase()}`}>
                           {severityMeta[finding.severity].label}
                         </span>
-                        <strong>{finding.title}</strong>
+                        <strong>{lang === "en" ? finding.title_en || finding.title : finding.title_zh || finding.title}</strong>
                         <em>{findingStatusLabel[finding.status]}</em>
                       </div>
                     ))}
@@ -532,37 +551,41 @@ export function InventoryContent({
 }
 
 export function HelpPage() {
+  const { t } = useI18n();
   const origin = window.location.origin;
   return (
     <div className="page-shell animate-in">
       <PageHeader
-        eyebrow="操作指南"
-        title="帮助文档"
-        description="从授权范围到证据报告，一页看清首版运行方式与边界。"
+        eyebrow={t("操作指南", "GUIDE")}
+        title={t("帮助文档", "Help & Documentation")}
+        description={t(
+          "从授权范围到证据报告，一页看清首版运行方式与边界。",
+          "Understand authorization scopes, execution flow, and evidence boundaries at a glance.",
+        )}
       />
       <div className="help-layout">
         <section className="panel help-main">
-          <h2>三步完成一次授权测试</h2>
+          <h2>{t("三步完成一次授权测试", "Three Steps to Run an Authorized Test")}</h2>
           <div className="help-steps">
             <article>
               <b>01</b>
               <div>
-                <h3>配置单位与授权范围</h3>
-                <p>在左侧新建或编辑单位，填写授权依据和允许访问的 URL、域名或 CIDR。</p>
+                <h3>{t("配置单位与授权范围", "Configure Organization & Scopes")}</h3>
+                <p>{t("在左侧新建或编辑单位，填写授权依据和允许访问的 URL、域名或 CIDR。", "Create or edit an organization in the sidebar with written authorization and allowed URLs, domains, or CIDRs.")}</p>
               </div>
             </article>
             <article>
               <b>02</b>
               <div>
-                <h3>用自然语言下达测试目标</h3>
-                <p>说明要验证的接口、参数、认证边界或业务规则，Planner 会生成可复核的结构化请求。</p>
+                <h3>{t("用自然语言下达测试目标", "Launch with Natural Language")}</h3>
+                <p>{t("说明要验证的接口、参数、认证边界或业务规则，Planner 会生成可复核的结构化请求。", "Describe target endpoints, auth boundaries, or business logic to verify with verifiable structured probes.")}</p>
               </div>
             </article>
             <article>
               <b>03</b>
               <div>
-                <h3>复核证据并导出报告</h3>
-                <p>确认项必须包含响应状态、脱敏证据与验证方法；待复核项由人工决定最终状态。</p>
+                <h3>{t("复核证据并导出报告", "Review Evidence & Export Report")}</h3>
+                <p>{t("确认项必须包含响应状态、脱敏证据与验证方法；待复核项由人工决定最终状态。", "Confirmed items require verified response evidence; items under review await operator triage.")}</p>
               </div>
             </article>
           </div>

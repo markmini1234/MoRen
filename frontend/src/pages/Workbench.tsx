@@ -26,6 +26,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { ApiError, endpoints } from "../api";
+import { useI18n } from "../i18n";
 import { findingStatusLabel, formatDate, severityMeta, taskStatusLabel } from "../labels";
 import type {
   ApprovalScope,
@@ -955,6 +956,7 @@ export function Workbench({
   onOpenFinding,
   onOpenSettings,
 }: WorkbenchProps) {
+  const { t } = useI18n();
   const [prompt, setPrompt] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
@@ -1159,7 +1161,8 @@ export function Workbench({
           <Logo size={42} />
           <div>
             <h1>
-              AI 渗透测试平台 <i>·</i> <span>让它有证据地思考</span>
+              {t("AI 渗透测试平台", "AI Pentest Platform")} <i>·</i>{" "}
+              <span>{t("让它有证据地思考", "Evidence-First Autonomous Testing")}</span>
             </h1>
             <p>NATIVE AGENT / EVIDENCE FIRST / AUTHORIZED ONLY</p>
           </div>
@@ -1171,29 +1174,32 @@ export function Workbench({
             {organization ? (
               <>
                 <strong>
-                  已授权 · {organization.name}
-                  <span>{organization.scopes.length} 个范围</span>
+                  {t(`已授权 · ${organization.name}`, `Authorized · ${organization.name}`)}
+                  <span>{t(`${organization.scopes.length} 个范围`, `${organization.scopes.length} scopes`)}</span>
                 </strong>
                 <p>
-                  授权依据：{organization.authorization_ref}。每次任务都会保存范围快照并重新校验。
+                  {t(
+                    `授权依据：${organization.authorization_ref}。每次任务都会保存范围快照并重新校验。`,
+                    `Authorization ref: ${organization.authorization_ref}. Scopes are snapshotted and re-verified on every run.`,
+                  )}
                 </p>
               </>
             ) : (
               <>
-                <strong>请先创建授权单位与专用工作目录</strong>
-                <p>测试指令必须绑定到明确的授权范围，平台不接受未授权目标。</p>
+                <strong>{t("请先创建授权单位与专用工作目录", "Create an authorized organization first")}</strong>
+                <p>{t("测试指令必须绑定到明确的授权范围，平台不接受未授权目标。", "Tasks must bind to an explicit authorized scope.")}</p>
               </>
             )}
           </div>
           <div className="scope-actions">
             <button className="btn btn-ghost" onClick={onOpenOrgModal}>
               <FolderLock size={14} />
-              {organization ? "配置工作目录" : "新建授权单位"}
+              {organization ? t("配置工作目录", "Configure Scope") : t("新建授权单位", "New Organization")}
             </button>
             {organization && (
               <button className="btn btn-ghost" onClick={validate} disabled={validating}>
                 <RefreshCw size={14} className={validating ? "spin" : ""} />
-                重新校验
+                {t("重新校验", "Re-verify")}
               </button>
             )}
           </div>
@@ -1204,15 +1210,15 @@ export function Workbench({
             {chatMessages.map((item, index) => (
               <div key={index} className={`general-chat-msg ${item.role}`}>
                 <span className="general-chat-role">
-                  {item.role === "user" ? "我" : "主控 Agent"}
+                  {item.role === "user" ? t("我", "You") : t("主控 Agent", "Lead Agent")}
                 </span>
                 <div className="general-chat-content">{item.content}</div>
               </div>
             ))}
             {chatBusy && (
               <div className="general-chat-msg assistant pending">
-                <span className="general-chat-role">主控 Agent</span>
-                <div className="general-chat-content">思考中…</div>
+                <span className="general-chat-role">{t("主控 Agent", "Lead Agent")}</span>
+                <div className="general-chat-content">{t("思考中…", "Thinking…")}</div>
               </div>
             )}
           </div>
@@ -1222,9 +1228,11 @@ export function Workbench({
           <div className="composer-topline">
             <span className="composer-label">
               <Bot size={14} />
-              主控 Agent 指令
+              {t("主控 Agent 指令", "Lead Agent Prompt")}
             </span>
-            <span className="composer-hint">状态修改与风险载荷 · 审批后执行</span>
+            <span className="composer-hint">
+              {t("状态修改与风险载荷 · 审批后执行", "State changes & risky probes · Approval gated")}
+            </span>
           </div>
           <textarea
             rows={5}

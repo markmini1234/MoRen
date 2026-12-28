@@ -21,6 +21,7 @@ import {
 import { endpoints } from "../api";
 import { Modal } from "../components/Modal";
 import { PageHeader } from "../components/PageHeader";
+import { useI18n } from "../i18n";
 import { formatDate } from "../labels";
 import type {
   AgentCapability,
@@ -89,6 +90,7 @@ const mcpAgentOptions: Array<{ key: string; label: string }> = [
 ];
 
 export function ToolsPage({ tools }: ToolsPageProps) {
+  const { t } = useI18n();
   const [tab, setTab] = useState<"runtime" | "skills" | "prompts" | "mcp">("runtime");
   const [catalog, setCatalog] = useState<McpCatalogItem[]>([]);
   const [servers, setServers] = useState<McpServer[]>([]);
@@ -333,19 +335,22 @@ export function ToolsPage({ tools }: ToolsPageProps) {
     <>
       <div className="page-shell animate-in">
         <PageHeader
-          eyebrow="能力与 MCP"
-          title="技能·工具"
-          description="统一管理原生运行能力、开源技能包、提示词包与 MCP 市场；模型和预算在底部“设置”管理。"
+          eyebrow={t("能力与 MCP", "CAPABILITIES & MCP")}
+          title={t("技能·工具", "Skills & Tools")}
+          description={t(
+            "统一管理原生运行能力、开源技能包、提示词包与 MCP 市场；模型和预算在底部“设置”管理。",
+            "Manage native runtime capabilities, skills, prompt packs, and MCP servers; configure models and budgets in Settings.",
+          )}
         />
 
-        <div className="page-tabs" role="tablist" aria-label="技能与工具视图">
+        <div className="page-tabs" role="tablist" aria-label={t("技能与工具视图", "Skills & Tools view")}>
           <button
             role="tab"
             aria-selected={tab === "runtime"}
             className={tab === "runtime" ? "active" : ""}
             onClick={() => setTab("runtime")}
           >
-            运行能力
+            {t("运行能力", "Runtime")}
             <em>{visibleTools.length}</em>
           </button>
           <button
@@ -354,8 +359,8 @@ export function ToolsPage({ tools }: ToolsPageProps) {
             className={tab === "mcp" ? "active" : ""}
             onClick={() => setTab("mcp")}
           >
-            MCP 市场
-            <em>{servers.length || "新"}</em>
+            {t("MCP 市场", "MCP Market")}
+            <em>{servers.length || t("新", "New")}</em>
           </button>
           <button
             role="tab"
@@ -363,7 +368,7 @@ export function ToolsPage({ tools }: ToolsPageProps) {
             className={tab === "skills" ? "active" : ""}
             onClick={() => setTab("skills")}
           >
-            技能管理
+            {t("技能管理", "Skills")}
             <em>{capabilityCatalog?.counts.skill.total ?? "…"}</em>
           </button>
           <button
@@ -372,7 +377,7 @@ export function ToolsPage({ tools }: ToolsPageProps) {
             className={tab === "prompts" ? "active" : ""}
             onClick={() => setTab("prompts")}
           >
-            提示词管理
+            {t("提示词管理", "Prompts")}
             <em>{capabilityCatalog?.counts.prompt.total ?? "…"}</em>
           </button>
         </div>
@@ -382,15 +387,18 @@ export function ToolsPage({ tools }: ToolsPageProps) {
             <section className="tool-summary">
               <div>
                 <span className="eyebrow">FIRST-PARTY RUNTIME</span>
-                <h2>原生核心与可选适配器</h2>
+                <h2>{t("原生核心与可选适配器", "Native Core & Optional Adapters")}</h2>
                 <p>
-                  这里只展示执行能力与健康状态；模型供应商、API Key 和预算不属于工具目录。
+                  {t(
+                    "这里只展示执行能力与健康状态；模型供应商、API Key 和预算不属于工具目录。",
+                    "Displays execution capabilities and health; model providers, API keys, and budgets live in Settings.",
+                  )}
                 </p>
               </div>
               <div className="tool-summary-stats">
                 <strong>{runtimeCount}</strong>
-                <span>项直接可用</span>
-                <small>共登记 {visibleTools.length} 项</small>
+                <span>{t("项直接可用", "ready")}</span>
+                <small>{t(`共登记 ${visibleTools.length} 项`, `${visibleTools.length} registered`)}</small>
               </div>
             </section>
 

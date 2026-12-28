@@ -10,7 +10,8 @@ import {
 } from "lucide-react";
 import { endpoints } from "../api";
 import { PageHeader } from "../components/PageHeader";
-import { formatDate, taskStatusLabel } from "../labels";
+import { useI18n } from "../i18n";
+import { formatDate, getTaskStatusLabel } from "../labels";
 import type { Overview, Task, TaskStatus } from "../types";
 
 interface TasksPageProps {
@@ -37,6 +38,8 @@ export function TasksPage({
   onOpenTask,
   onNewTask,
 }: TasksPageProps) {
+  const { lang, t } = useI18n();
+  const taskStatusLabel = getTaskStatusLabel(lang);
   const [pagedTasks, setPagedTasks] = useState(tasks);
   const [total, setTotal] = useState(overview.tasks_total);
   const [status, setStatus] = useState<string>("ALL");
@@ -145,32 +148,35 @@ export function TasksPage({
   return (
     <div className="page-shell animate-in">
       <PageHeader
-        eyebrow="任务中心"
-        title="任务"
-        description="集中查看执行状态、授权目标与失败现场；打开任务可回到实时轨迹、证据和报告。"
+        eyebrow={t("任务中心", "TASKS")}
+        title={t("任务", "Tasks")}
+        description={t(
+          "集中查看执行状态、授权目标与失败现场；打开任务可回到实时轨迹、证据和报告。",
+          "Track execution status, authorized targets, and failures; open a task to inspect live trace, evidence, and reports.",
+        )}
         actions={
           <button className="btn btn-gold" onClick={onNewTask}>
             <Plus size={15} />
-            新建任务
+            {t("新建任务", "New Task")}
           </button>
         }
       />
 
       <section className="task-metric-grid">
         <article>
-          <span>全部任务</span>
+          <span>{t("全部任务", "All Tasks")}</span>
           <strong>{overview.tasks_total}</strong>
         </article>
         <article className="running">
-          <span>执行中 / 排队 / 待审批</span>
+          <span>{t("执行中 / 排队 / 待审批", "Running / Queued / Approval")}</span>
           <strong>{counts.RUNNING + counts.QUEUED + counts.AWAITING_APPROVAL}</strong>
         </article>
         <article className="completed">
-          <span>已完成</span>
+          <span>{t("已完成", "Completed")}</span>
           <strong>{counts.COMPLETED}</strong>
         </article>
         <article className="failed">
-          <span>失败 / 已取消</span>
+          <span>{t("失败 / 已取消", "Failed / Cancelled")}</span>
           <strong>{counts.FAILED + counts.CANCELLED}</strong>
         </article>
       </section>
@@ -182,13 +188,13 @@ export function TasksPage({
             <input
               value={queryDraft}
               onChange={(event) => setQueryDraft(event.target.value)}
-              placeholder="搜索任务指令、目标或任务编号…"
+              placeholder={t("搜索任务指令、目标或任务编号…", "Search prompt, target, or task ID…")}
             />
           </label>
           <label className="filter-field">
             <ListTodo size={14} />
             <select value={status} onChange={(event) => setStatus(event.target.value)}>
-              <option value="ALL">全部状态</option>
+              <option value="ALL">{t("全部状态", "All Statuses")}</option>
               {statuses.map((item) => (
                 <option key={item} value={item}>
                   {taskStatusLabel[item]}
@@ -197,7 +203,7 @@ export function TasksPage({
             </select>
           </label>
           <button className="btn btn-ghost filter-submit" type="submit" disabled={loading}>
-            {loading ? "筛选中…" : "筛选"}
+            {loading ? t("筛选中…", "Filtering…") : t("筛选", "Filter")}
           </button>
         </form>
 
@@ -226,8 +232,8 @@ export function TasksPage({
                       <i className={`task-state ${task.status.toLowerCase()}`}>
                         {taskStatusLabel[task.status]}
                       </i>
-                      {task.mode === "source" && <i className="mode-tag">源码</i>}
-                      <i className="mode-tag">{task.finding_count ?? 0} 条发现</i>
+                      {task.mode === "source" && <i className="mode-tag">{t("源码", "Source")}</i>}
+                      <i className="mode-tag">{t(`${task.finding_count ?? 0} 条发现`, `${task.finding_count ?? 0} findings`)}</i>
                       <code>{task.id}</code>
                     </span>
                     <strong>{task.prompt}</strong>
@@ -241,7 +247,7 @@ export function TasksPage({
                     <i>
                       <em style={{ width: `${task.progress}%` }} />
                     </i>
-                    <small>{formatDate(task.created_at)}</small>
+                    <small>{formatDate(task.created_at, lang)}</small>
                   </span>
                 </button>
               );
@@ -251,19 +257,24 @@ export function TasksPage({
           <div className="empty-state">
             <ListTodo size={34} />
             <strong>
-              {overview.tasks_total > 0 ? "没有符合筛选条件的任务" : "还没有执行记录"}
+              {overview.tasks_total > 0
+                ? t("没有符合筛选条件的任务", "No matching tasks")
+                : t("还没有执行记录", "No task runs yet")}
             </strong>
             <p>
               {overview.tasks_total > 0
-                ? "调整状态筛选或搜索条件。"
-                : "从对话页创建一次授权任务，执行状态会持续显示在这里。"}
+                ? t("调整状态筛选或搜索条件。", "Adjust status filter or search query.")
+                : t(
+                    "从对话页创建一次授权任务，执行状态会持续显示在这里。",
+                    "Create an authorized task from Workspace to track its execution here.",
+                  )}
             </p>
           </div>
         )}
         {total > 0 && (
           <div className="pagination-bar">
             <span>
-              已加载 {pagedTasks.length} / {total} 条
+              {t(`已加载 ${pagedTasks.length} / ${total} 条`, `Loaded ${pagedTasks.length} / ${total}`)}
             </span>
             {hasMore && (
               <button
@@ -272,7 +283,7 @@ export function TasksPage({
                 disabled={loadingMore}
                 onClick={() => void loadMore()}
               >
-                {loadingMore ? "加载中…" : "加载更多"}
+                {loadingMore ? t("加载中…", "Loading…") : t("加载更多", "Load more")}
               </button>
             )}
           </div>

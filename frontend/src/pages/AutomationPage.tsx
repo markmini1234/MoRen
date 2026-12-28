@@ -10,6 +10,7 @@ import {
 import { endpoints } from "../api";
 import { Modal } from "../components/Modal";
 import { PageHeader } from "../components/PageHeader";
+import { useI18n } from "../i18n";
 import { formatDate } from "../labels";
 import type { ModelSettings, Organization, Schedule, SourceSnapshot, Task } from "../types";
 
@@ -26,6 +27,7 @@ export function AutomationPage({
   tasks,
   settings,
 }: AutomationPageProps) {
+  const { t } = useI18n();
   const [schedules, setSchedules] = useState<Schedule[]>([]);
   const [error, setError] = useState("");
   const [open, setOpen] = useState(false);
@@ -100,9 +102,12 @@ export function AutomationPage({
     <>
       <div className="page-shell animate-in">
         <PageHeader
-          eyebrow="持续评估"
-          title="自动化"
-          description="按固定间隔重新创建已授权任务；上一轮未完成时跳过，不并发叠加，也不会扩大单位授权范围。"
+          eyebrow={t("持续评估", "CONTINUOUS ASSESSMENT")}
+          title={t("自动化", "Automation")}
+          description={t(
+            "按固定间隔重新创建已授权任务；上一轮未完成时跳过，不并发叠加，也不会扩大单位授权范围。",
+            "Re-run authorized tasks on a fixed schedule; skips if the previous run is still active and never expands scope.",
+          )}
           actions={
             <button
               className="btn btn-gold"
@@ -116,30 +121,30 @@ export function AutomationPage({
               disabled={!organization}
             >
               <Plus size={15} />
-              新建计划
+              {t("新建计划", "New Schedule")}
             </button>
           }
         />
 
         <section className="task-metric-grid automation-metrics">
           <article>
-            <span>全部计划</span>
+            <span>{t("全部计划", "Total Schedules")}</span>
             <strong>{schedules.length}</strong>
           </article>
           <article className="completed">
-            <span>已启用</span>
+            <span>{t("已启用", "Enabled")}</span>
             <strong>{active}</strong>
           </article>
           <article className="running">
-            <span>每轮预算</span>
+            <span>{t("每轮预算", "Per-Run Budget")}</span>
             <strong>
               {settings.max_http_requests === 0
-                ? "不限"
+                ? t("不限", "Unlimited")
                 : settings.max_http_requests}
             </strong>
           </article>
           <article className="failed">
-            <span>最近失败</span>
+            <span>{t("最近失败", "Recent Errors")}</span>
             <strong>{failed}</strong>
           </article>
         </section>
@@ -150,8 +155,8 @@ export function AutomationPage({
           {schedules.length === 0 ? (
             <div className="empty-state">
               <TimerReset size={34} />
-              <strong>还没有自动化计划</strong>
-              <p>创建计划后，本地调度器每 15 秒检查一次到期任务。</p>
+              <strong>{t("还没有自动化计划", "No schedules yet")}</strong>
+              <p>{t("创建计划后，本地调度器每 15 秒检查一次到期任务。", "Once created, the local scheduler checks due tasks every 15 seconds.")}</p>
             </div>
           ) : (
             <div className="schedule-list">

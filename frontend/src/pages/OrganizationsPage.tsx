@@ -13,6 +13,7 @@ import {
 import { ApiError } from "../api";
 import { Modal } from "../components/Modal";
 import { PageHeader } from "../components/PageHeader";
+import { useI18n } from "../i18n";
 import { formatDate } from "../labels";
 import type { AuthProfile, Organization } from "../types";
 
@@ -57,6 +58,7 @@ export function OrganizationsPage({
   onDeleteAuthProfile,
   onCreateAccessCheck,
 }: OrganizationsPageProps) {
+  const { lang, t } = useI18n();
   const selectedOrganization = organizations.find(
     (organization) => organization.id === selectedOrgId,
   );
@@ -172,13 +174,16 @@ export function OrganizationsPage({
     <>
       <div className="page-shell animate-in">
         <PageHeader
-          eyebrow="范围与工作区"
-          title="单位与授权"
-          description="每个单位绑定授权依据、目标范围、独立工作目录和本地认证身份；L2 对比必须由操作员显式创建任务。"
+          eyebrow={t("范围与工作区", "SCOPES & WORKSPACE")}
+          title={t("单位与授权", "Organizations & Authorization")}
+          description={t(
+            "每个单位绑定授权依据、目标范围、独立工作目录和本地认证身份；L2 对比必须由操作员显式创建任务。",
+            "Each organization binds written authorization, target scopes, isolated workspaces, and local auth identities.",
+          )}
           actions={
             <button className="btn btn-gold" onClick={onCreate}>
               <Plus size={15} />
-              新建授权单位
+              {t("新建授权单位", "New Organization")}
             </button>
           }
         />
@@ -197,7 +202,12 @@ export function OrganizationsPage({
                     <h2>{organization.name}</h2>
                   </div>
                   <div className="org-card-actions" style={{ display: "inline-flex", gap: 4 }}>
-                    <button className="icon-btn" onClick={() => onEdit(organization)} aria-label="编辑单位" title="编辑单位">
+                    <button
+                      className="icon-btn"
+                      onClick={() => onEdit(organization)}
+                      aria-label={t("编辑单位", "Edit organization")}
+                      title={t("编辑单位", "Edit organization")}
+                    >
                       <Edit3 size={16} />
                     </button>
                     <button
@@ -207,8 +217,12 @@ export function OrganizationsPage({
                         setDeleteError("");
                         setDeleteTarget(organization);
                       }}
-                      aria-label="移除单位"
-                      title={organizations.length <= 1 ? "至少保留一个授权单位" : "移除单位"}
+                      aria-label={t("移除单位", "Remove organization")}
+                      title={
+                        organizations.length <= 1
+                          ? t("至少保留一个授权单位", "At least one organization must remain")
+                          : t("移除单位", "Remove organization")
+                      }
                     >
                       <Trash2 size={16} />
                     </button>
@@ -218,13 +232,13 @@ export function OrganizationsPage({
                 <div className="org-auth">
                   <ShieldCheck size={15} />
                   <div>
-                    <small>书面授权依据</small>
+                    <small>{t("书面授权依据", "Authorization Ref")}</small>
                     <strong>{organization.authorization_ref}</strong>
                   </div>
                 </div>
 
                 <div className="org-section">
-                  <span>授权目标范围</span>
+                  <span>{t("授权目标范围", "Authorized Scopes")}</span>
                   <div className="scope-tags">
                     {organization.scopes.map((scope) => (
                       <code key={scope}>{scope}</code>
@@ -233,7 +247,7 @@ export function OrganizationsPage({
                 </div>
 
                 <div className="org-section">
-                  <span>专用工作目录</span>
+                  <span>{t("专用工作目录", "Workspace Directory")}</span>
                   <div className="workspace-path">
                     <FolderLock size={14} />
                     <code>{organization.workspace_path}</code>
@@ -241,18 +255,18 @@ export function OrganizationsPage({
                 </div>
 
                 <footer>
-                  <small>更新于 {formatDate(organization.updated_at)}</small>
+                  <small>{t(`更新于 ${formatDate(organization.updated_at, lang)}`, `Updated ${formatDate(organization.updated_at, lang)}`)}</small>
                   {active ? (
                     <span className="active-unit-badge">
                       <Check size={13} />
-                      当前已启用
+                      {t("当前已启用", "Active")}
                     </span>
                   ) : (
                     <button
                       className="btn btn-small btn-gold"
                       onClick={() => onSelect(organization.id)}
                     >
-                      切换到此单位
+                      {t("切换到此单位", "Switch")}
                     </button>
                   )}
                 </footer>
@@ -265,7 +279,7 @@ export function OrganizationsPage({
           <header className="panel-head">
             <div>
               <span className="eyebrow">IDENTITIES & L2 COMPARISON</span>
-              <h2>认证身份与 L2 越权对比</h2>
+              <h2>{t("认证身份与 L2 越权对比", "Auth Identities & L2 Access Check")}</h2>
             </div>
             <div className="auth-actions">
               <button
@@ -274,7 +288,7 @@ export function OrganizationsPage({
                 disabled={!selectedOrganization}
               >
                 <Plus size={14} />
-                添加认证身份
+                {t("添加认证身份", "Add Identity")}
               </button>
               <button
                 className="btn btn-gold"
@@ -282,21 +296,24 @@ export function OrganizationsPage({
                 disabled={!selectedOrganization || authProfiles.length < 2}
               >
                 <GitCompareArrows size={14} />
-                新建越权对比
+                {t("新建越权对比", "New Access Check")}
               </button>
             </div>
           </header>
           {!selectedOrganization ? (
             <div className="source-empty">
               <KeyRound size={28} />
-              <p>请先选择授权单位，再为该单位添加高权限与低权限测试身份。</p>
+              <p>{t("请先选择授权单位，再为该单位添加高权限与低权限测试身份。", "Select an organization before adding test identities.")}</p>
             </div>
           ) : authProfiles.length === 0 ? (
             <div className="source-empty">
               <KeyRound size={28} />
-              <strong>当前单位还没有认证身份</strong>
+              <strong>{t("当前单位还没有认证身份", "No auth identities configured")}</strong>
               <p>
-                仅允许 Authorization、Cookie 和 X-* 认证头；密钥只保存在本机数据库，接口只返回掩码。
+                {t(
+                  "仅允许 Authorization、Cookie 和 X-* 认证头；密钥只保存在本机数据库，接口只返回掩码。",
+                  "Only Authorization, Cookie, and X-* headers are allowed; secrets stay in local SQLite and are masked in API responses.",
+                )}
               </p>
             </div>
           ) : (

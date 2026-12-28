@@ -11,6 +11,7 @@ import {
 import { ApiError } from "../api";
 import { Modal } from "../components/Modal";
 import { PageHeader } from "../components/PageHeader";
+import { useI18n } from "../i18n";
 import { formatDate } from "../labels";
 import type { Organization, SourceSnapshot, ToolInfo } from "../types";
 
@@ -46,6 +47,7 @@ export function SourcesPage({
   onRegisterSource,
   onCreateSourceTask,
 }: SourcesPageProps) {
+  const { t } = useI18n();
   const [registerOpen, setRegisterOpen] = useState(false);
   const [sourceName, setSourceName] = useState("");
   const [sourcePath, setSourcePath] = useState("");
@@ -101,9 +103,12 @@ export function SourcesPage({
     <>
       <div className="page-shell animate-in">
         <PageHeader
-          eyebrow="源码安全审计"
-          title="源码审计"
-          description="登记隔离源码快照，运行本地规则与可选 Semgrep，并将文件位置、脱敏证据和覆盖限制统一归档。"
+          eyebrow={t("源码安全审计", "SOURCE AUDIT")}
+          title={t("源码审计", "Source Audit")}
+          description={t(
+            "登记隔离源码快照，运行本地规则与可选 Semgrep，并将文件位置、脱敏证据和覆盖限制统一归档。",
+            "Register isolated source snapshots, run local rules and optional Semgrep, and archive file locations with redacted evidence.",
+          )}
           actions={
             <button
               className="btn btn-gold"
@@ -111,7 +116,7 @@ export function SourcesPage({
               disabled={!organization}
             >
               <Plus size={15} />
-              登记源码快照
+              {t("登记源码快照", "Register Snapshot")}
             </button>
           }
         />
@@ -119,16 +124,19 @@ export function SourcesPage({
         <section className="tool-summary">
           <div>
             <span className="eyebrow">READ-ONLY SOURCE PIPELINE</span>
-            <h2>源码只读快照，不执行仓库代码</h2>
+            <h2>{t("源码只读快照，不执行仓库代码", "Read-Only Source Snapshots, Never Executed")}</h2>
             <p>
-              Native Source Rules 始终运行；检测到 Semgrep 时额外加载平台内置本地规则。未安装或未执行的工具会明确写入覆盖限制。
+              {t(
+                "Native Source Rules 始终运行；检测到 Semgrep 时额外加载平台内置本地规则。未安装或未执行的工具会明确写入覆盖限制。",
+                "Native Source Rules always run; local Semgrep rules load automatically when Semgrep is available.",
+              )}
             </p>
           </div>
           <div className="tool-summary-stats">
             <strong>{sources.length}</strong>
-            <span>个源码快照</span>
+            <span>{t("个源码快照", "snapshots")}</span>
             <small>
-              {totalFiles} 文件 · {formatBytes(totalBytes)}
+              {t(`${totalFiles} 文件`, `${totalFiles} files`)} · {formatBytes(totalBytes)}
             </small>
           </div>
         </section>

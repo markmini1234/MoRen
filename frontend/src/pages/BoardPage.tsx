@@ -19,7 +19,8 @@ import {
 import { endpoints } from "../api";
 import { Modal } from "../components/Modal";
 import { PageHeader } from "../components/PageHeader";
-import { formatDate, taskStatusLabel } from "../labels";
+import { useI18n } from "../i18n";
+import { formatDate, getTaskStatusLabel } from "../labels";
 import type {
   AssetInventory,
   CoverageCellDetail,
@@ -133,6 +134,8 @@ export function BoardPage({
   onOpenTask,
   onOpenFinding,
 }: BoardPageProps) {
+  const { lang, t } = useI18n();
+  const taskStatusLabel = getTaskStatusLabel(lang);
   const [fingerprints, setFingerprints] = useState<FingerprintObservation[]>([]);
   const [knowledgeMatches, setKnowledgeMatches] = useState<TaskKnowledgeMatch[]>([]);
   const [hypotheses, setHypotheses] = useState<Hypothesis[]>([]);
@@ -385,14 +388,17 @@ export function BoardPage({
   return (
     <div className="page-shell animate-in">
       <PageHeader
-        eyebrow="攻击面关系图"
-        title="协作画板"
-        description="把目标、Agent 分工、执行阶段与证据节点放在同一张图上，快速看清任务走到了哪里。"
+        eyebrow={t("攻击面关系图", "ATTACK SURFACE GRAPH")}
+        title={t("协作画板", "Collaboration Board")}
+        description={t(
+          "把目标、Agent 分工、执行阶段与证据节点放在同一张图上，快速看清任务走到了哪里。",
+          "Visualize targets, agent roles, stages, and evidence nodes on a single board.",
+        )}
         actions={
           <div className="board-actions">
             <button className="btn btn-ghost" onClick={onOpenTask}>
               <ArrowLeft size={14} />
-              返回任务
+              {t("返回任务", "Back to Task")}
             </button>
             {tasks.length > 0 && (
               <label className="filter-field board-selector">
@@ -400,9 +406,9 @@ export function BoardPage({
                 <select
                   value={activeTask?.id ?? ""}
                   onChange={(event) => onSelectTask(event.target.value)}
-                  aria-label="选择画板任务"
+                  aria-label={t("选择画板任务", "Select task")}
                 >
-                  <option value="">选择一个任务</option>
+                  <option value="">{t("选择一个任务", "Select a task")}</option>
                   {tasks.map((task) => (
                     <option key={task.id} value={task.id}>
                       {taskStatusLabel[task.status]} · {task.target.replace(/^https?:\/\//, "")}
@@ -423,8 +429,8 @@ export function BoardPage({
             <i />
             <i />
           </div>
-          <h2>还没有选中的任务</h2>
-          <p>创建一次授权任务，或在下面打开最近任务，画板会根据 Agent 执行记录自动生成。</p>
+          <h2>{t("还没有选中的任务", "No task selected")}</h2>
+          <p>{t("创建一次授权任务，或在下面打开最近任务，画板会根据 Agent 执行记录自动生成。", "Create an authorized task or open a recent run below to render the board.")}</p>
           {tasks.length > 0 && (
             <div className="board-recent-list">
               {tasks.slice(0, 5).map((task) => (

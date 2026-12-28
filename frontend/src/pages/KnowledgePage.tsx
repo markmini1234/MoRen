@@ -14,6 +14,7 @@ import {
 import { ApiError, endpoints } from "../api";
 import { Modal } from "../components/Modal";
 import { PageHeader } from "../components/PageHeader";
+import { useI18n } from "../i18n";
 import { formatDate } from "../labels";
 import type {
   KnowledgeConnector,
@@ -134,6 +135,7 @@ const emptyOverview: KnowledgeOverview = {
 };
 
 export function KnowledgePage() {
+  const { t } = useI18n();
   const [overview, setOverview] = useState<KnowledgeOverview>(emptyOverview);
   const [items, setItems] = useState<KnowledgeItem[]>([]);
   const [total, setTotal] = useState(0);
@@ -540,38 +542,41 @@ export function KnowledgePage() {
     <div className="page-shell animate-in">
       <PageHeader
         eyebrow="KNOWLEDGE HUB"
-        title="知识中枢"
-        description="结构化保存漏洞知识、指纹、规则、验证器和 Playbook；CISA/NVD 官方结构化源通过自动质量门启用，其他外部导入进入草案后人工复核。"
+        title={t("知识中枢", "Knowledge Hub")}
+        description={t(
+          "结构化保存漏洞知识、指纹、规则、验证器和 Playbook；CISA/NVD 官方结构化源通过自动质量门启用，其他外部导入进入草案后人工复核。",
+          "Structured store for vulnerabilities, fingerprints, rules, verifiers, and playbooks with automated quality gates and review.",
+        )}
         actions={
           <button className="btn btn-gold" onClick={() => setImportOpen(true)}>
             <Plus size={15} />
-            导入知识
+            {t("导入知识", "Import Knowledge")}
           </button>
         }
       />
 
       <section className="knowledge-metric-grid">
         <article>
-          <span>知识条目</span>
+          <span>{t("知识条目", "Knowledge Items")}</span>
           <strong>{overview.items}</strong>
-          <small>{overview.by_status.active ?? 0} 条已启用</small>
+          <small>{t(`${overview.by_status.active ?? 0} 条已启用`, `${overview.by_status.active ?? 0} active`)}</small>
         </article>
         <article>
-          <span>来源 / 文档</span>
+          <span>{t("来源 / 文档", "Sources / Docs")}</span>
           <strong>
             {overview.sources} / {overview.documents}
           </strong>
-          <small>保留来源与内容哈希</small>
+          <small>{t("保留来源与内容哈希", "Source provenance & content hashes")}</small>
         </article>
         <article>
-          <span>知识关系</span>
+          <span>{t("知识关系", "Relations")}</span>
           <strong>{overview.relations}</strong>
-          <small>用于漏洞、规则与资产关联</small>
+          <small>{t("用于漏洞、规则与资产关联", "Links vulns, rules, and assets")}</small>
         </article>
         <article>
-          <span>审核记录</span>
+          <span>{t("审核记录", "Reviews")}</span>
           <strong>{overview.reviews}</strong>
-          <small>含自动质量门与人工审核</small>
+          <small>{t("含自动质量门与人工审核", "Auto gates & manual reviews")}</small>
         </article>
       </section>
 

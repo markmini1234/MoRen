@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   CircleAlert,
   KeyRound,
+  Languages,
   Pencil,
   Plus,
   Radio,
@@ -15,6 +16,7 @@ import {
 import { ApiError, endpoints } from "../api";
 import { Modal } from "../components/Modal";
 import { PageHeader } from "../components/PageHeader";
+import { useI18n, type AppLang } from "../i18n";
 import { formatDate } from "../labels";
 import {
   getThemeMode,
@@ -23,10 +25,25 @@ import {
 } from "../theme";
 import type { BackupInfo, ModelProfile, ModelSettings } from "../types";
 
-const themeOptions: Array<{ mode: ThemeMode; title: string; note: string }> = [
-  { mode: "light", title: "白昼模式", note: "米白底 · 黑线网格 · 亮橙焦点" },
-  { mode: "dark", title: "暗夜模式", note: "原深色界面 · 低光环境" },
-  { mode: "warm", title: "暖金白昼", note: "暖米白底 · 香槟金 · 与暗夜同构" },
+const themeOptions: Array<{ mode: ThemeMode; zh: string; en: string; noteZh: string; noteEn: string }> = [
+  { mode: "light", zh: "白昼模式", en: "Daylight", noteZh: "米白底 · 黑线网格 · 亮橙焦点", noteEn: "Warm paper · Swiss grid · Accent" },
+  { mode: "dark", zh: "暗夜模式", en: "Dark", noteZh: "原深色界面 · 低光环境", noteEn: "Deep obsidian · Low-light UI" },
+  { mode: "warm", zh: "暖金白昼", en: "Warm Gold", noteZh: "暖米白底 · 香槟金 · 与暗夜同构", noteEn: "Cream paper · Champagne gold" },
+];
+
+const langOptions: Array<{ code: AppLang; title: string; noteZh: string; noteEn: string }> = [
+  {
+    code: "zh",
+    title: "简体中文",
+    noteZh: "界面与漏洞清单统一采用中文规范命名",
+    noteEn: "Chinese UI & Chinese vulnerability naming standard",
+  },
+  {
+    code: "en",
+    title: "English",
+    noteZh: "界面与漏洞清单统一采用英文规范命名",
+    noteEn: "English UI & English vulnerability naming standard",
+  },
 ];
 
 interface SettingsPageProps {
@@ -47,6 +64,7 @@ interface SettingsPageProps {
 }
 
 export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps) {
+  const { lang, setLang, t } = useI18n();
   const [themeMode, setThemeModeState] = useState<ThemeMode>(() => getThemeMode());
   const [profiles, setProfiles] = useState<ModelProfile[]>([]);
   const [profileModal, setProfileModal] = useState<{
@@ -308,9 +326,12 @@ export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps)
   return (
     <div className="page-shell animate-in">
       <PageHeader
-        eyebrow="模型与运行"
-        title="模型与运行设置"
-        description="模型负责动态规划和报告摘要；证据确认、范围校验与工具边界始终由本地运行时掌控。"
+        eyebrow={t("模型与运行", "SETTINGS")}
+        title={t("模型与运行设置", "Settings & Runtime")}
+        description={t(
+          "模型负责动态规划和报告摘要；证据确认、范围校验与工具边界始终由本地运行时掌控。",
+          "Models assist with planning and summaries; evidence verification, scope checks, and tool guardrails are enforced locally.",
+        )}
       />
 
       <div className="settings-grid">
@@ -318,15 +339,63 @@ export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps)
         <section className="panel appearance-panel">
           <header className="panel-head">
             <div>
-              <span className="eyebrow">APPEARANCE</span>
-              <h2>外观主题</h2>
+              <span className="eyebrow">LANGUAGE</span>
+              <h2>{t("系统语言", "System Language")}</h2>
             </div>
             <span className="appearance-current">
-              当前：{themeOptions.find((option) => option.mode === themeMode)?.title}
+              {t("当前：", "Current: ")}
+              {lang === "en" ? "English" : "简体中文"}
             </span>
           </header>
           <p className="appearance-intro">
-            主题只改变界面观感，不影响任务执行、证据留存与报告内容。偏好仅保存在本机浏览器。
+            {t(
+              "切换全局界面语言；成果与资产中的漏洞命名规范将同步切换为中文或英文规范。",
+              "Switch global UI language; vulnerability naming in Findings & Assets automatically follows the selected language.",
+            )}
+          </p>
+          <div className="appearance-options">
+            {langOptions.map((option) => (
+              <button
+                key={option.code}
+                type="button"
+                className={`appearance-option ${lang === option.code ? "active" : ""}`}
+                aria-pressed={lang === option.code}
+                onClick={() => setLang(option.code)}
+              >
+                <span className="appearance-copy">
+                  <strong>
+                    <Languages size={14} style={{ verticalAlign: "-2px", marginRight: 6 }} />
+                    {option.title}
+                  </strong>
+                  <small>{t(option.noteZh, option.noteEn)}</small>
+                </span>
+                {lang === option.code && (
+                  <span className="appearance-check">{t("已选择", "Active")}</span>
+                )}
+              </button>
+            ))}
+          </div>
+        </section>
+
+        <section className="panel appearance-panel">
+          <header className="panel-head">
+            <div>
+              <span className="eyebrow">APPEARANCE</span>
+              <h2>{t("外观主题", "Appearance")}</h2>
+            </div>
+            <span className="appearance-current">
+              {t("当前：", "Current: ")}
+              {(() => {
+                const cur = themeOptions.find((option) => option.mode === themeMode);
+                return cur ? t(cur.zh, cur.en) : "";
+              })()}
+            </span>
+          </header>
+          <p className="appearance-intro">
+            {t(
+              "主题只改变界面观感，不影响任务执行、证据留存与报告内容。偏好仅保存在本机浏览器。",
+              "Themes only change visual styling and do not affect execution, evidence, or reports. Saved locally in your browser.",
+            )}
           </p>
           <div className="appearance-options">
             {themeOptions.map((option) => (
@@ -348,11 +417,11 @@ export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps)
                   <em />
                 </span>
                 <span className="appearance-copy">
-                  <strong>{option.title}</strong>
-                  <small>{option.note}</small>
+                  <strong>{t(option.zh, option.en)}</strong>
+                  <small>{t(option.noteZh, option.noteEn)}</small>
                 </span>
                 {themeMode === option.mode && (
-                  <span className="appearance-check">已选择</span>
+                  <span className="appearance-check">{t("已选择", "Active")}</span>
                 )}
               </button>
             ))}
@@ -362,7 +431,7 @@ export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps)
           <header className="panel-head">
             <div>
               <span className="eyebrow">MODEL PROFILES</span>
-              <h2>模型列表</h2>
+              <h2>{t("模型列表", "Model Profiles")}</h2>
             </div>
             <div className="model-profile-actions">
               <button
@@ -372,16 +441,19 @@ export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps)
                 onClick={() => void probeAllProfiles()}
               >
                 <Activity size={14} />
-                {profileBusy === "probe-all" ? "探测中…" : "探测全部并排序"}
+                {profileBusy === "probe-all" ? t("探测中…", "Probing…") : t("探测全部并排序", "Probe All")}
               </button>
               <button className="btn btn-gold btn-small" type="button" onClick={openCreateProfile}>
                 <Plus size={14} />
-                添加模型
+                {t("添加模型", "Add Model")}
               </button>
             </div>
           </header>
           <p className="model-profiles-intro">
-            可保存多个 OpenAI-compatible 模型。默认模型用于新任务；密钥仅保存在本机 SQLite，列表只返回掩码。
+            {t(
+              "可保存多个 OpenAI-compatible 模型。默认模型用于新任务；密钥仅保存在本机 SQLite，列表只返回掩码。",
+              "Store multiple OpenAI-compatible models. The default profile is used for new tasks; API keys are stored locally in SQLite and masked in responses.",
+            )}
           </p>
           {profileMessage && (
             <div className="form-success">
@@ -516,12 +588,12 @@ export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps)
           <header className="panel-head">
             <div>
               <span className="eyebrow">TASK BUDGET</span>
-              <h2>任务默认预算</h2>
+              <h2>{t("任务默认预算", "Default Task Budget")}</h2>
             </div>
           </header>
           <div className="budget-grid field-grid">
             <label className="field">
-              <span>最大 HTTP 请求数</span>
+              <span>{t("最大 HTTP 请求数", "Max HTTP Requests")}</span>
               <input
                 type="number"
                 min={0}
@@ -530,7 +602,7 @@ export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps)
               />
             </label>
             <label className="field">
-              <span>最大运行秒数</span>
+              <span>{t("最大运行秒数", "Max Runtime (s)")}</span>
               <input
                 type="number"
                 min={0}
@@ -539,7 +611,7 @@ export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps)
               />
             </label>
             <label className="field">
-              <span>最大模型调用次数</span>
+              <span>{t("最大模型调用次数", "Max Model Calls")}</span>
               <input
                 type="number"
                 min={0}
@@ -548,7 +620,7 @@ export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps)
               />
             </label>
             <label className="field">
-              <span>并行 Worker 数</span>
+              <span>{t("并行 Worker 数", "Parallel Workers")}</span>
               <input
                 type="number"
                 min={1}
@@ -562,7 +634,7 @@ export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps)
               />
             </label>
             <label className="field">
-              <span>Codex 单轮时长（秒）</span>
+              <span>{t("Codex 单轮时长（秒）", "Codex Pass Timeout (s)")}</span>
               <input
                 type="number"
                 min={60}
@@ -577,8 +649,10 @@ export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps)
             </label>
           </div>
           <small>
-            0 表示不限制；新建任务默认使用不限预算，只有显式填写正数时才作为上限。并行 Worker 数范围 1–4，默认 2；
-            Codex 单轮时长范围 60–21600 秒，默认 3600，超时后会自动转入下一轮补测而不是直接结束。
+            {t(
+              "0 表示不限制；新建任务默认使用不限预算，只有显式填写正数时才作为上限。并行 Worker 数范围 1–4，默认 2；Codex 单轮时长范围 60–21600 秒，默认 3600，超时后会自动转入下一轮补测而不是直接结束。",
+              "0 means unlimited. Parallel workers range 1–4 (default 2). Codex pass timeout ranges 60–21600s (default 3600s).",
+            )}
           </small>
           <label className="field" style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <input
@@ -586,7 +660,12 @@ export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps)
               checked={autoApprove}
               onChange={(event) => setAutoApprove(event.target.checked)}
             />
-            <span>会话内自动放行 L3 审批（关闭则写操作需人工批准；硬拒绝规则始终生效）</span>
+            <span>
+              {t(
+                "会话内自动放行 L3 审批（关闭则写操作需人工批准；硬拒绝规则始终生效）",
+                "Auto-approve L3 actions within session (hard deny rules always apply)",
+              )}
+            </span>
           </label>
           {budgetMessage && (
             <div className="form-success">
@@ -602,7 +681,7 @@ export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps)
           )}
           <div className="modal-actions settings-actions">
             <button className="btn btn-gold" type="submit" disabled={budgetSaving}>
-              {budgetSaving ? "正在保存…" : "保存预算设置"}
+              {budgetSaving ? t("正在保存…", "Saving…") : t("保存预算设置", "Save Budget")}
             </button>
           </div>
         </form>
@@ -614,52 +693,55 @@ export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps)
               <Bot size={22} />
             </div>
             <span className="eyebrow">NATIVE RUNTIME</span>
-            <h2>无需额外引擎即可运行</h2>
+            <h2>{t("无需额外引擎即可运行", "Zero External Engine Required")}</h2>
             <p>
-              Native Agent 负责授权复核、阶段编排、并行探针与证据落库，不依赖 Docker 或外部渗透平台。
+              {t(
+                "Native Agent 负责授权复核、阶段编排、并行探针与证据落库，不依赖 Docker 或外部渗透平台。",
+                "Native Agent handles scope checks, stage orchestration, parallel probing, and evidence persistence locally.",
+              )}
             </p>
             <ul>
               <li>
                 <Sparkles size={14} />
-                未配置模型：使用确定性基线规划
+                {t("未配置模型：使用确定性基线规划", "No model: deterministic baseline planning")}
               </li>
               <li>
                 <BrainCircuit size={14} />
-                配置模型：动态提出站内检查路径
+                {t("配置模型：动态提出站内检查路径", "With model: dynamic in-scope path planning")}
               </li>
               <li>
                 <CheckCircle2 size={14} />
-                模型不能确认漏洞或修改状态
+                {t("模型不能确认漏洞或修改状态", "Models cannot self-confirm findings or alter status")}
               </li>
             </ul>
           </section>
 
           <section className="panel footprint-card">
             <span className="eyebrow">LOCAL FOOTPRINT</span>
-            <h3>轻量运行边界</h3>
+            <h3>{t("轻量运行边界", "Local Footprint")}</h3>
             <div>
-              <span>存储</span>
-              <strong>SQLite · 单文件</strong>
+              <span>{t("存储", "Storage")}</span>
+              <strong>{t("SQLite · 单文件", "SQLite · Single File")}</strong>
             </div>
             <div>
-              <span>实时通信</span>
-              <strong>SSE · 单进程</strong>
+              <span>{t("实时通信", "Streaming")}</span>
+              <strong>{t("SSE · 单进程", "SSE · Single Process")}</strong>
             </div>
             <div>
-              <span>工具动作</span>
-              <strong>同源 HTTP · 并发 4</strong>
+              <span>{t("工具动作", "Probing")}</span>
+              <strong>{t("同源 HTTP · 并发 4", "In-Scope HTTP · 4x")}</strong>
             </div>
             <div>
-              <span>最近更新</span>
-              <strong>{formatDate(settings.updated_at)}</strong>
+              <span>{t("最近更新", "Updated")}</span>
+              <strong>{formatDate(settings.updated_at, lang)}</strong>
             </div>
           </section>
 
           <section className="panel footprint-card backup-card">
             <span className="eyebrow">DATABASE BACKUP</span>
-            <h3>数据库与备份</h3>
+            <h3>{t("数据库与备份", "Database & Backups")}</h3>
             <div>
-              <span>Schema 版本</span>
+              <span>{t("Schema 版本", "Schema Version")}</span>
               <strong>
                 v{schemaVersions.current} / v{schemaVersions.latest}
               </strong>
@@ -669,7 +751,7 @@ export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps)
               onClick={() => void createDatabaseBackup()}
               disabled={backupBusy !== ""}
             >
-              {backupBusy === "create" ? "正在备份…" : "立即创建备份"}
+              {backupBusy === "create" ? t("正在备份…", "Backing up…") : t("立即创建备份", "Create Backup")}
             </button>
             {backups.slice(0, 3).map((backup) => (
               <div key={backup.filename}>
@@ -679,7 +761,7 @@ export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps)
                   disabled={backupBusy !== ""}
                   onClick={() => void restoreDatabaseBackup(backup.filename)}
                 >
-                  {backupBusy === backup.filename ? "恢复中" : "恢复"}
+                  {backupBusy === backup.filename ? t("恢复中", "Restoring") : t("恢复", "Restore")}
                 </button>
               </div>
             ))}

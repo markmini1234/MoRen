@@ -10,7 +10,8 @@ import {
   X,
 } from "lucide-react";
 import { api, ApiError, endpoints } from "../api";
-import { findingStatusLabel, formatDate, severityMeta } from "../labels";
+import { useI18n } from "../i18n";
+import { formatDate, getFindingStatusLabel, getSeverityMeta } from "../labels";
 import type {
   Finding,
   FindingAttachment,
@@ -25,11 +26,11 @@ interface FindingDrawerProps {
   onUpdateStatus: (id: string, status: FindingStatus) => Promise<void>;
 }
 
-const actions: Array<{ status: FindingStatus; label: string; className: string }> = [
-  { status: "CONFIRMED", label: "确认风险", className: "btn-danger" },
-  { status: "NEEDS_REVIEW", label: "待人工复核", className: "btn-ghost" },
-  { status: "FALSE_POSITIVE", label: "标记误报", className: "btn-ghost" },
-  { status: "FIXED", label: "修复已复测", className: "btn-success" },
+const actions: Array<{ status: FindingStatus; zh: string; en: string; className: string }> = [
+  { status: "CONFIRMED", zh: "确认风险", en: "Confirm", className: "btn-danger" },
+  { status: "NEEDS_REVIEW", zh: "待人工复核", en: "Needs Review", className: "btn-ghost" },
+  { status: "FALSE_POSITIVE", zh: "标记误报", en: "False Positive", className: "btn-ghost" },
+  { status: "FIXED", zh: "修复已复测", en: "Verified Fixed", className: "btn-success" },
 ];
 
 const EVIDENCE_FIELDS: Array<[string, string]> = [
@@ -191,6 +192,9 @@ function StructuredEvidence({ evidence }: { evidence: Record<string, unknown> })
 export function FindingDrawer({ finding: initialFinding, onClose, onUpdateStatus }: FindingDrawerProps) {
   const [finding, setFinding] = useState(initialFinding);
   const [updating, setUpdating] = useState(false);
+  const { lang, t } = useI18n();
+  const severityMeta = getSeverityMeta(lang);
+  const findingStatusLabel = getFindingStatusLabel(lang);
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
   const [traffic, setTraffic] = useState<TrafficExchange[]>([]);
@@ -335,37 +339,37 @@ export function FindingDrawer({ finding: initialFinding, onClose, onUpdateStatus
                 {findingStatusLabel[finding.status]}
               </span>
             </div>
-            <h2>{finding.title}</h2>
+            <h2>{lang === "en" ? finding.title_en || finding.title : finding.title_zh || finding.title}</h2>
             <p>
-              {finding.cwe || "未映射 CWE"} · {finding.endpoint} · {formatDate(finding.created_at)}
+              {finding.cwe || t("未映射 CWE", "Unmapped CWE")} · {finding.endpoint} · {formatDate(finding.created_at, lang)}
             </p>
           </div>
-          <button className="icon-btn" onClick={onClose} aria-label="关闭">
+          <button className="icon-btn" onClick={onClose} aria-label={t("关闭", "Close")}>
             <X size={19} />
           </button>
         </header>
 
         <div className="drawer-scroll">
           <section className="detail-section">
-            <h3>影响分析</h3>
+            <h3>{t("影响分析", "Impact Analysis")}</h3>
             <p>{finding.impact}</p>
           </section>
           <section className="detail-section">
-            <h3>修复建议</h3>
+            <h3>{t("修复建议", "Remediation")}</h3>
             <p>{finding.remediation}</p>
           </section>
           {finding.reproduction?.steps?.length ? (
             <section className="detail-section">
-              <h3>复现步骤</h3>
+              <h3>{t("复现步骤", "Reproduction Steps")}</h3>
               {finding.reproduction.entry_point && (
                 <p>
-                  <strong>入口点：</strong>
+                  <strong>{t("入口点：", "Entry point: ")}</strong>
                   {finding.reproduction.entry_point}
                 </p>
               )}
               {finding.reproduction.prerequisites?.length ? (
                 <div className="reproduction-block">
-                  <strong>前置条件</strong>
+                  <strong>{t("前置条件", "Prerequisites")}</strong>
                   <ul>
                     {finding.reproduction.prerequisites.map((item) => (
                       <li key={item}>{item}</li>
@@ -377,19 +381,19 @@ export function FindingDrawer({ finding: initialFinding, onClose, onUpdateStatus
                 {finding.reproduction.steps.map((step, index) => (
                   <article key={`${index}-${step.exchange_id ?? "step"}`}>
                     <header>
-                      <b>步骤 {index + 1}</b>
+                      <b>{t(`步骤 ${index + 1}`, `Step ${index + 1}`)}</b>
                       {step.exchange_id && <code>{step.exchange_id}</code>}
                     </header>
                     {step.request && <pre>{step.request}</pre>}
                     {step.response && <pre>{step.response}</pre>}
-                    {step.expected && <p><strong>预期：</strong>{step.expected}</p>}
-                    {step.proves && <p><strong>证明：</strong>{step.proves}</p>}
+                    {step.expected && <p><strong>{t("预期：", "Expected: ")}</strong>{step.expected}</p>}
+                    {step.proves && <p><strong>{t("证明：", "Proves: ")}</strong>{step.proves}</p>}
                   </article>
                 ))}
               </div>
               {finding.reproduction.provenance && (
                 <p>
-                  <strong>来源链：</strong>
+                  <strong>{t("来源链：", "Provenance: ")}</strong>
                   {finding.reproduction.provenance}
                 </p>
               )}
@@ -397,23 +401,23 @@ export function FindingDrawer({ finding: initialFinding, onClose, onUpdateStatus
           ) : null}
           <section className="detail-section">
             <div className="section-heading-row">
-              <h3>可复核证据</h3>
+              <h3>{t("可复核证据", "Verifiable Evidence")}</h3>
               <button className="text-btn" onClick={copyEvidence}>
                 {copied ? <Check size={13} /> : <Copy size={13} />}
-                {copied ? "已复制" : "复制 JSON"}
+                {copied ? t("已复制", "Copied") : t("复制 JSON", "Copy JSON")}
               </button>
             </div>
             <div className="evidence-meta">
-              <span>来源 {finding.source}</span>
-              <span>资产 {finding.asset}</span>
-              <span>指纹 {finding.fingerprint.slice(0, 12)}</span>
+              <span>{t(`来源 ${finding.source}`, `Source ${finding.source}`)}</span>
+              <span>{t(`资产 ${finding.asset}`, `Asset ${finding.asset}`)}</span>
+              <span>{t(`指纹 ${finding.fingerprint.slice(0, 12)}`, `Fingerprint ${finding.fingerprint.slice(0, 12)}`)}</span>
             </div>
             <StructuredEvidence evidence={finding.evidence} />
           </section>
           {screenshotAllowed && (
             <section className="detail-section">
               <div className="section-heading-row">
-                <h3>截图证据</h3>
+                <h3>{t("截图证据", "Screenshots")}</h3>
                 <input
                   ref={fileInput}
                   type="file"
@@ -427,11 +431,14 @@ export function FindingDrawer({ finding: initialFinding, onClose, onUpdateStatus
                   onClick={() => fileInput.current?.click()}
                 >
                   <Camera size={13} />
-                  {uploading ? "上传中…" : "上传截图"}
+                  {uploading ? t("上传中…", "Uploading…") : t("上传截图", "Upload")}
                 </button>
               </div>
               <p className="screenshot-note">
-                仅高危/严重漏洞支持截图归档，截图会作为附件写入导出报告。
+                {t(
+                  "仅高危/严重漏洞支持截图归档，截图会作为附件写入导出报告。",
+                  "Available for High/Critical findings; attached to exported reports.",
+                )}
               </p>
               {attachments.length > 0 ? (
                 <div className="screenshot-grid">
@@ -446,24 +453,24 @@ export function FindingDrawer({ finding: initialFinding, onClose, onUpdateStatus
                         <span>{item.caption || item.filename}</span>
                         <button
                           className="text-btn"
-                          aria-label="删除截图"
+                          aria-label={t("删除截图", "Delete screenshot")}
                           onClick={() => removeScreenshot(item.id)}
                         >
                           <Trash2 size={12} />
-                          删除
+                          {t("删除", "Delete")}
                         </button>
                       </figcaption>
                     </figure>
                   ))}
                 </div>
               ) : (
-                <p className="screenshot-empty">尚未归档截图。</p>
+                <p className="screenshot-empty">{t("尚未归档截图。", "No screenshots attached.")}</p>
               )}
             </section>
           )}
           {traffic.length > 0 && (
             <section className="detail-section">
-              <h3>绑定流量证据</h3>
+              <h3>{t("绑定流量证据", "Bound HTTP Traffic")}</h3>
               <div className="traffic-binding-list">
                 {traffic.map((exchange) => (
                   <article key={exchange.binding_id ?? exchange.id}>
@@ -478,7 +485,7 @@ export function FindingDrawer({ finding: initialFinding, onClose, onUpdateStatus
                         onClick={() => setOpenExchange(exchange.id)}
                       >
                         <Search size={12} />
-                        查看流量包
+                        {t("查看流量包", "Inspect")}
                       </button>
                     </header>
                     <code>{exchange.url}</code>
@@ -496,7 +503,7 @@ export function FindingDrawer({ finding: initialFinding, onClose, onUpdateStatus
         <footer className="drawer-footer">
           <div>
             <FileWarning size={14} />
-            <span>人工状态变更会写入审计日志</span>
+            <span>{t("人工状态变更会写入审计日志", "Manual status changes are recorded in the audit log")}</span>
           </div>
           <div className="drawer-actions">
             {actions.map((action) => (
@@ -506,7 +513,7 @@ export function FindingDrawer({ finding: initialFinding, onClose, onUpdateStatus
                 disabled={updating || action.status === finding.status}
                 onClick={() => changeStatus(action.status)}
               >
-                {action.label}
+                {t(action.zh, action.en)}
               </button>
             ))}
           </div>
