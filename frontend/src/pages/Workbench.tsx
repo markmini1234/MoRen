@@ -27,7 +27,13 @@ import {
 } from "lucide-react";
 import { ApiError, endpoints } from "../api";
 import { useI18n } from "../i18n";
-import { findingStatusLabel, formatDate, severityMeta, taskStatusLabel } from "../labels";
+import {
+  findingStatusLabel,
+  formatDate,
+  getTaskStatusLabel,
+  severityMeta,
+  taskStatusLabel,
+} from "../labels";
 import type {
   ApprovalScope,
   AuthProfile,
@@ -111,6 +117,8 @@ function TaskSessionRail({
   onSelectTask: (id: string) => void;
   onNewTask: () => void;
 }) {
+  const { lang, t } = useI18n();
+  const statusLabels = getTaskStatusLabel(lang);
   const [query, setQuery] = useState("");
   const activeRootId = activeTask ? conversationRootId(activeTask) : null;
   const groups = useMemo(() => {
@@ -150,11 +158,11 @@ function TaskSessionRail({
     : groups;
 
   return (
-    <aside className="conversation-session-rail" aria-label="会话列表">
+    <aside className="conversation-session-rail" aria-label={t("会话列表", "Sessions")}>
       <header className="session-rail-head">
         <div>
           <span className="eyebrow">CONVERSATIONS</span>
-          <h2>会话</h2>
+          <h2>{t("会话", "Sessions")}</h2>
         </div>
         <button
           className="btn btn-gold btn-small"
@@ -162,7 +170,7 @@ function TaskSessionRail({
           onClick={onNewTask}
         >
           <Plus size={13} />
-          新会话
+          {t("新会话", "New")}
         </button>
       </header>
 
@@ -171,8 +179,8 @@ function TaskSessionRail({
         <input
           value={query}
           onChange={(event) => setQuery(event.target.value)}
-          placeholder="搜索目标或指令"
-          aria-label="搜索会话"
+          placeholder={t("搜索目标或指令", "Search target or prompt")}
+          aria-label={t("搜索会话", "Search sessions")}
         />
       </label>
 
@@ -198,8 +206,9 @@ function TaskSessionRail({
                   {group.latestTask.target}
                 </small>
                 <em>
-                  {taskStatusLabel[group.latestTask.status]} · {group.rounds} 轮 ·{" "}
-                  {formatDate(group.latestTask.created_at)}
+                  {statusLabels[group.latestTask.status]} ·{" "}
+                  {t(`${group.rounds} 轮`, `${group.rounds} ${group.rounds > 1 ? "passes" : "pass"}`)} ·{" "}
+                  {formatDate(group.latestTask.created_at, lang)}
                 </em>
               </span>
               <ChevronRight size={14} />
@@ -209,10 +218,17 @@ function TaskSessionRail({
         {visibleGroups.length === 0 && (
           <div className="conversation-session-empty">
             <Bot size={22} />
-            <strong>{groups.length === 0 ? "还没有会话" : "没有匹配的会话"}</strong>
+            <strong>
+              {groups.length === 0
+                ? t("还没有会话", "No sessions yet")
+                : t("没有匹配的会话", "No matching sessions")}
+            </strong>
             <p>
               {groups.length === 0
-                ? "创建任务后，会在这里按授权目标持续保存每一轮深挖。"
+                ? t(
+                    "创建任务后，会在这里按授权目标持续保存每一轮深挖。",
+                    "Sessions and multi-pass runs per authorized target will appear here.",
+                  )
                 : "换一个目标或指令关键词再试。"}
             </p>
           </div>
@@ -228,16 +244,22 @@ function TaskSessionRail({
 
 const quickPrompts = [
   {
-    label: "本地靶场演示",
-    text: "审计目标入口的敏感文件暴露、调试接口与 Web 配置风险，优先寻找可复核的直接证据。",
+    zhLabel: "本地靶场演示",
+    enLabel: "Local Lab Demo",
+    zhText: "审计目标入口的敏感文件暴露、调试接口与 Web 配置风险，优先寻找可复核的直接证据。",
+    enText: "Audit the target for sensitive file exposure, debug endpoints, and web misconfigurations with verifiable direct evidence.",
   },
   {
-    label: "敏感文件暴露",
-    text: "重点检查环境配置、备份归档、仓库元数据等敏感文件是否可被未授权读取。",
+    zhLabel: "敏感文件暴露",
+    enLabel: "Sensitive Exposure",
+    zhText: "重点检查环境配置、备份归档、仓库元数据等敏感文件是否可被未授权读取。",
+    enText: "Check whether environment configs, backup archives, or repository metadata are exposed without authentication.",
   },
   {
-    label: "Web 配置风险",
-    text: "检查安全响应头、Cookie 保护属性、服务指纹和公开接口文档。",
+    zhLabel: "Web 配置风险",
+    enLabel: "Web Hardening",
+    zhText: "检查安全响应头、Cookie 保护属性、服务指纹和公开接口文档。",
+    enText: "Audit security response headers, cookie flags, service fingerprints, and public API docs.",
   },
 ];
 
@@ -956,7 +978,8 @@ export function Workbench({
   onOpenFinding,
   onOpenSettings,
 }: WorkbenchProps) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
+  const statusLabels = getTaskStatusLabel(lang);
   const [prompt, setPrompt] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
@@ -1247,23 +1270,33 @@ export function Workbench({
             disabled={chatBusy || submitting}
             placeholder={
               canRunTask
-                ? "描述测试重点，例如：检查敏感文件暴露与调试接口，并验证是否存在直接证据…"
-                : "向主控 Agent 提问，例如：解释这段代码 / 帮我写个正则 / 总结这段日志…"
+                ? t(
+                    "描述测试重点，例如：检查敏感文件暴露与调试接口，并验证是否存在直接证据…",
+                    "Describe your test scope, e.g. audit sensitive file exposure, auth boundaries, and verify direct evidence…",
+                  )
+                : t(
+                    "向主控 Agent 提问，例如：解释这段代码 / 帮我写个正则 / 总结这段日志…",
+                    "Ask the Lead Agent a question, e.g. explain this code or summarize this log…",
+                  )
             }
           />
           <div className="composer-bottom">
             <div className="composer-tools">
-              <button className="square-btn" onClick={onOpenOrgModal} aria-label="配置授权范围">
+              <button
+                className="square-btn"
+                onClick={onOpenOrgModal}
+                aria-label={t("配置授权范围", "Configure authorized scope")}
+              >
                 <Plus size={18} />
               </button>
               {canRunTask && targets.length > 0 && (
                 <label className="target-pill">
                   <Target size={13} />
-                  <span>目标</span>
+                  <span>{t("目标", "Target")}</span>
                   <select
                     value={selectedTarget}
                     onChange={(event) => setSelectedTarget(event.target.value)}
-                    aria-label="默认目标入口"
+                    aria-label={t("默认目标入口", "Default target")}
                   >
                     {targets.map((target) => (
                       <option key={target} value={target}>
@@ -1276,10 +1309,13 @@ export function Workbench({
               {canRunTask && authProfiles.length > 0 && (
                 <label
                   className="target-pill"
-                  title="绑定认证身份；服务端会把对应 Authorization/Cookie 注入请求，不会把密钥发送给模型。可多选以进行身份差分。"
+                  title={t(
+                    "绑定认证身份；服务端会把对应 Authorization/Cookie 注入请求，不会把密钥发送给模型。可多选以进行身份差分。",
+                    "Bind auth identities; Authorization/Cookie headers are injected server-side without exposing secrets to the model.",
+                  )}
                 >
                   <ShieldCheck size={13} />
-                  <span>身份</span>
+                  <span>{t("身份", "Identity")}</span>
                   <select
                     multiple
                     size={Math.min(2, authProfiles.length)}
@@ -1291,7 +1327,7 @@ export function Workbench({
                         ),
                       )
                     }
-                    aria-label="绑定认证身份"
+                    aria-label={t("绑定认证身份", "Bind auth identity")}
                   >
                     {authProfiles.map((profile) => (
                       <option key={profile.id} value={profile.id}>
@@ -1304,18 +1340,19 @@ export function Workbench({
               <button
                 className={`model-pill ${settings.model_configured ? "connected" : ""}`}
                 onClick={onOpenSettings}
-                title="模型设置"
+                title={t("模型设置", "Model settings")}
               >
                 <Sparkles size={13} />
-                {settings.model_configured ? settings.model_name : "Native 基线"}
+                {settings.model_configured ? settings.model_name : t("Native 基线", "Native Baseline")}
               </button>
               {canRunTask && (
                 <>
               <label
                 className="execution-mode-pill"
-                title={
-                  "执行引擎：\n· Native 流水线＝固定阶段+规则探针，最快最稳\n· Agent Loop＝模型多轮自主决定请求，速度中等\n· Codex 主 Agent＝内置 Codex 当大脑，推理最强但最慢"
-                }
+                title={t(
+                  "执行引擎：\n· Native 流水线＝固定阶段+规则探针，最快最稳\n· Agent Loop＝模型多轮自主决定请求，速度中等\n· Codex 主 Agent＝内置 Codex 当大脑，推理最强但最慢",
+                  "Execution Engine:\n· Native Pipeline = deterministic stages & rules (fastest)\n· Agent Loop = multi-turn model exploration\n· Codex Lead Agent = strongest reasoning via controlled MCP",
+                )}
               >
                 <Bot size={13} />
                 <select
@@ -1326,12 +1363,12 @@ export function Workbench({
                     )
                   }
                 >
-                  <option value="native">Native 流水线（快·稳·规则）</option>
-                  <option value="agent_loop">Agent Loop（模型多轮探索）</option>
-                  <option value="codex">Codex 主 Agent（最强推理·最慢）</option>
+                  <option value="native">{t("Native 流水线（快·稳·规则）", "Native Pipeline (Fast · Rules)")}</option>
+                  <option value="agent_loop">{t("Agent Loop（模型多轮探索）", "Agent Loop (Multi-Turn)")}</option>
+                  <option value="codex">{t("Codex 主 Agent（最强推理·最慢）", "Codex Lead Agent (Deepest)")}</option>
                 </select>
               </label>
-              <label className="execution-mode-pill" title="执行架构">
+              <label className="execution-mode-pill" title={t("执行架构", "Orchestration mode")}>
                 <Bot size={13} />
                 <select
                   value={executionMode}
@@ -1339,8 +1376,8 @@ export function Workbench({
                     setExecutionMode(event.target.value as "web" | "autonomous")
                   }
                 >
-                  <option value="web">主控 Agent</option>
-                  <option value="autonomous">自主协作（受控）</option>
+                  <option value="web">{t("主控 Agent", "Lead Agent")}</option>
+                  <option value="autonomous">{t("自主协作（受控）", "Autonomous Team")}</option>
                 </select>
               </label>
               <label
@@ -1349,8 +1386,14 @@ export function Workbench({
                 }`}
                 title={
                   mcpEligible
-                    ? "最多 4 次，同一 MCP 最多 2 次；只调用声明 readOnlyHint=true 或命中受信任只读清单的工具，可在多个 MCP 间交叉补充。远程 HTTP 服务行为不由本机沙箱控制，仅接入可信服务。"
-                    : "需要配置模型，并将最大模型调用次数设为至少 2 次"
+                    ? t(
+                        "最多 4 次，同一 MCP 最多 2 次；只调用声明 readOnlyHint=true 或命中受信任只读清单的工具，可在多个 MCP 间交叉补充。远程 HTTP 服务行为不由本机沙箱控制，仅接入可信服务。",
+                        "Read-only MCP tool calls (max 4 per run, max 2 per server).",
+                      )
+                    : t(
+                        "需要配置模型，并将最大模型调用次数设为至少 2 次",
+                        "Requires a configured model with max model calls >= 2",
+                      )
                 }
               >
                 <input
@@ -1358,49 +1401,58 @@ export function Workbench({
                   checked={useMcp && mcpEligible}
                   disabled={!mcpEligible}
                   onChange={(event) => setUseMcp(event.target.checked)}
-                  aria-label="允许 Agent 调用 MCP 只读工具"
+                  aria-label={t("允许 Agent 调用 MCP 只读工具", "Allow read-only MCP tools")}
                 />
                 <Wrench size={12} />
-                <span>MCP 只读</span>
+                <span>{t("MCP 只读", "MCP Read-Only")}</span>
               </label>
               <label
                 className={`mcp-optin-pill ${useApiRecon ? "active" : ""}`}
-                title="采集同源 HTML/JavaScript，静态提取 API 与前端路由；不绕过登录，不执行浏览器运行时枚举。"
+                title={t(
+                  "采集同源 HTML/JavaScript，静态提取 API 与前端路由；不绕过登录，不执行浏览器运行时枚举。",
+                  "Collect same-origin HTML/JS to extract APIs and frontend routes.",
+                )}
               >
                 <input
                   type="checkbox"
                   checked={useApiRecon}
                   onChange={(event) => setUseApiRecon(event.target.checked)}
-                  aria-label="启用 API Recon 静态脚本采集"
+                  aria-label={t("启用 API Recon 静态脚本采集", "Enable API Recon")}
                 />
                 <SearchCode size={12} />
                 <span>API Recon</span>
               </label>
               <label
                 className={`mcp-optin-pill ${useDomainRecon ? "active" : ""}`}
-                title="通过证书透明日志和 DNS-over-HTTPS 发现授权范围内域名与地址；仅执行只读查询。"
+                title={t(
+                  "通过证书透明日志和 DNS-over-HTTPS 发现授权范围内域名与地址；仅执行只读查询。",
+                  "Passive read-only CT log and DoH discovery within authorized scope.",
+                )}
               >
                 <input
                   type="checkbox"
                   checked={useDomainRecon}
                   onChange={(event) => setUseDomainRecon(event.target.checked)}
-                  aria-label="启用域名与 DNS 侦察"
+                  aria-label={t("启用域名与 DNS 侦察", "Enable Domain Recon")}
                 />
                 <Globe2 size={12} />
-                <span>域名侦察</span>
+                <span>{t("域名侦察", "Domain Recon")}</span>
               </label>
               <label
                 className={`mcp-optin-pill ${usePathRecon ? "active" : ""}`}
-                title="用固定小词表执行受控同源 GET 探测，先排除软 404，再按预算记录 2xx/3xx/401/403 入口。"
+                title={t(
+                  "用固定小词表执行受控同源 GET 探测，先排除软 404，再按预算记录 2xx/3xx/401/403 入口。",
+                  "Controlled same-origin GET path discovery with soft-404 filtering.",
+                )}
               >
                 <input
                   type="checkbox"
                   checked={usePathRecon}
                   onChange={(event) => setUsePathRecon(event.target.checked)}
-                  aria-label="启用主动路径发现"
+                  aria-label={t("启用主动路径发现", "Enable Active Paths")}
                 />
                 <Radar size={12} />
-                <span>主动路径</span>
+                <span>{t("主动路径", "Active Paths")}</span>
               </label>
                 </>
               )}
@@ -1413,7 +1465,7 @@ export function Workbench({
                   ? prompt.trim().length < 8 || submitting
                   : prompt.trim().length < 1 || chatBusy
               }
-              aria-label={canRunTask ? "启动任务" : "发送对话"}
+              aria-label={canRunTask ? t("启动任务", "Start task") : t("发送对话", "Send message")}
             >
               {(canRunTask ? submitting : chatBusy) ? (
                 <LoaderCircle size={19} className="spin" />
@@ -1437,24 +1489,30 @@ export function Workbench({
         )}
 
         <div className="quick-row">
-          <span>快速指令</span>
+          <span>{t("快速指令", "Quick Prompts")}</span>
           {quickPrompts.map((item) => (
-            <button key={item.label} onClick={() => setPrompt(item.text)}>
-              {item.label}
+            <button
+              key={item.zhLabel}
+              onClick={() => setPrompt(t(item.zhText, item.enText))}
+            >
+              {t(item.zhLabel, item.enLabel)}
             </button>
           ))}
         </div>
 
         <p className="safety-line">
           <ShieldCheck size={13} />
-          模型不能直接访问 Shell；工具参数在边界校验，失败会保留现场并明确标记，不会自动当作成功。
+          {t(
+            "模型不能直接访问 Shell；工具参数在边界校验，失败会保留现场并明确标记，不会自动当作成功。",
+            "Models cannot access the host shell; all tool calls are scope-checked and audited with explicit failure markers.",
+          )}
         </p>
 
         {tasks.length > 0 && (
           <div className="recent-strip">
             <div className="recent-title">
               <Clock3 size={14} />
-              最近任务
+              {t("最近任务", "Recent Tasks")}
             </div>
             {tasks.slice(0, 3).map((task) => (
               <button key={task.id} className="recent-task" onClick={() => onSelectTask(task.id)}>
@@ -1462,7 +1520,7 @@ export function Workbench({
                 <span>
                   <strong>{task.prompt}</strong>
                   <small>
-                    {taskStatusLabel[task.status]} · {formatDate(task.created_at)}
+                    {statusLabels[task.status]} · {formatDate(task.created_at, lang)}
                   </small>
                 </span>
                 <ChevronRight size={15} />
