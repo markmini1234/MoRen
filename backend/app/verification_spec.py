@@ -288,7 +288,8 @@ async def execute_verification_spec(
             body_text=resp.text[:200_000],
         )
         if record_fn is not None:
-            spec_resp.exchange_id = record_fn(req, spec_resp)
+            effective_req = req.model_copy(update={"headers": headers})
+            spec_resp.exchange_id = record_fn(effective_req, spec_resp)
         return spec_resp, None
 
     baseline_resp: SpecResponse | None = None

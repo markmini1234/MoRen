@@ -6,6 +6,7 @@ Env: AIPENTEST_TASK_ID
 
 from __future__ import annotations
 
+import asyncio
 import concurrent.futures
 import hashlib
 import json
@@ -80,6 +81,7 @@ def _task() -> dict[str, Any]:
 # 复用，避免模型手抄超长 JWT 导致字符损坏。进程随单次 Codex 任务存活。
 _SESSIONS: dict[str, dict[str, Any]] = {}
 _SESSION_SEQ = [0]
+_VERIFIED_SPECS: dict[str, dict[str, Any]] = {}
 
 DEFAULT_BROWSER_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -1710,6 +1712,18 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 "traffic_exchange_id": exchange_id,
                 "engine": "codex",
             }
+            spec_evidence = _VERIFIED_SPECS.get(exchange_id)
+            if isinstance(spec_evidence, dict):
+                for key in (
+                    "verification_spec",
+                    "assertion_results",
+                    "baseline_exchange_id",
+                    "follow_up_exchange_id",
+                ):
+                    if spec_evidence.get(key):
+                        evidence[key] = spec_evidence[key]
+                if spec_evidence.get("verification") and not evidence["verification"]:
+                    evidence["verification"] = str(spec_evidence["verification"])
         else:
             evidence = {
                 "evidence_kind": "tool",
@@ -1747,16 +1761,30 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             fingerprint=fingerprint,
         )
         if exchange_id:
-            bind_finding_traffic(
-                saved["id"],
-                [
+            bindings = [
+                {
+                    "exchange_id": exchange_id,
+                    "role": "verification",
+                    "note": "Codex report_finding 证据绑定",
+                }
+            ]
+            if evidence.get("baseline_exchange_id"):
+                bindings.append(
                     {
-                        "exchange_id": exchange_id,
-                        "role": "verification",
-                        "note": "Codex report_finding 证据绑定",
+                        "exchange_id": str(evidence["baseline_exchange_id"]),
+                        "role": "baseline",
+                        "note": "verify_spec 对照组流量",
                     }
-                ],
-            )
+                )
+            if evidence.get("follow_up_exchange_id"):
+                bindings.append(
+                    {
+                        "exchange_id": str(evidence["follow_up_exchange_id"]),
+                        "role": "follow_up",
+                        "note": "verify_spec 写后回读流量",
+                    }
+                )
+            bind_finding_traffic(saved["id"], bindings)
         return {
             "saved": True,
             "finding_id": saved["id"],
@@ -1982,7 +2010,10 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     record_fn=_record_spec,
                 )
 
-        return asyncio.run(_run_spec())
+        spec_res = asyncio.run(_run_spec())
+        if spec_res.get("verified") and spec_res.get("exchange_id") and isinstance(spec_res.get("evidence"), dict):
+            _VERIFIED_SPECS[str(spec_res["exchange_id"])] = spec_res["evidence"]
+        return spec_res
     if name == "get_state":
         traffic = _codex_traffic(task_id)
         findings = [

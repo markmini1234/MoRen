@@ -203,6 +203,7 @@ async def run_codex_agent(
         cwd=str(workdir),
         env={**os.environ, **codex_home_env()},
         start_new_session=True,
+        limit=4 * 1024 * 1024,
     )
     state: dict[str, Any] = {
         "steps": [],

@@ -87,3 +87,49 @@ def test_web_benchmark_measures_clear_before_after_improvement() -> None:
 def test_capability_feedback_weights_returns_dict() -> None:
     weights = capability_feedback_weights()
     assert isinstance(weights, dict)
+
+
+def test_self_audit_regressions() -> None:
+    import asyncio
+    from app.agent import codex_mcp_server
+    from app.agent.codex_home import _sanitize_codex_config
+    from app.agent.orchestrator import _agent_verify_with_retests
+
+    # 1. codex_mcp_server 必须导入 asyncio（browser_recon / verify_spec 依赖）
+    assert hasattr(codex_mcp_server, "asyncio")
+
+    # 2. _sanitize_codex_config 剥离宿主 agents/hooks/memories/plugins/mcp_servers
+    raw_toml = (
+        'model = "test"\n'
+        '[agents.explorer]\nconfig_file = "/tmp/x.toml"\n'
+        '[hooks.state."ecc"]\ntrusted_hash = "abc"\n'
+        '[memories]\ngenerate_memories = true\n'
+        '[model_providers.magpie]\nname = "jie"\n'
+    )
+    sanitized = _sanitize_codex_config(raw_toml)
+    assert "[agents.explorer]" not in sanitized
+    assert "[hooks.state" not in sanitized
+    assert "[memories]" not in sanitized
+    assert "[model_providers.magpie]" in sanitized
+
+    # 3. _agent_verify_with_retests 认可 verify_spec 通过的断言
+    finding = {
+        "id": "f1",
+        "title": "BOLA",
+        "endpoint": "/api/items/2",
+        "evidence": {
+            "verification_spec": {"title": "BOLA", "cwe": "CWE-639"},
+            "assertion_results": {"passed": True, "passed_assertions": [{"op": "status_in"}]},
+        },
+    }
+    verdict = asyncio.run(
+        _agent_verify_with_retests(
+            None,
+            finding=finding,
+            matches=[{"exchange_id": "ex1", "method": "GET", "url": "http://t/api/items/2", "status": 200}],
+            identities={},
+            target="http://t",
+        )
+    )
+    assert verdict["status"] == "verified"
+    assert verdict["validator"] == "verification-spec"

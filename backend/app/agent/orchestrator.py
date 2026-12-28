@@ -1876,7 +1876,23 @@ async def _agent_verify_with_retests(
     identities: dict[str, dict[str, str]],
     target: str,
 ) -> dict[str, Any]:
-    """静态正文证据之后，按同一条复测链继续：双身份、写回显、反射、HTTP 差分、OOB。"""
+    """静态正文证据之后，按同一条复测链继续：声明式规约、双身份、写回显、反射、HTTP 差分、OOB。"""
+
+    evidence = finding.get("evidence") if isinstance(finding.get("evidence"), dict) else {}
+    spec_results = evidence.get("assertion_results") if isinstance(evidence, dict) else None
+    if (
+        isinstance(evidence.get("verification_spec"), dict)
+        and isinstance(spec_results, dict)
+        and bool(spec_results.get("passed"))
+        and matches
+    ):
+        passed_count = len(spec_results.get("passed_assertions") or [])
+        return {
+            "status": "verified",
+            "validator": "verification-spec",
+            "cwe": str((evidence.get("verification_spec") or {}).get("cwe") or ""),
+            "reason": f"声明式验证规约全部 {passed_count} 项客观断言通过",
+        }
 
     verdict = _agent_verify_finding({**finding, "_matches": matches})
     if verdict.get("status") != "verified" and matches:
@@ -8269,7 +8285,7 @@ class NativeOrchestrator:
                     + "\n第一步做什么？只回一个 JSON。",
                 },
             ]
-            domain_probes = _build_domain_probes(
+            domain_probes = build_domain_probes(
                 api_operations,
                 domains={
                     "auth", "access_control", "injection", "ssrf",

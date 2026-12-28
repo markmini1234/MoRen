@@ -123,6 +123,9 @@ _STRIPPED_TOML_PREFIXES = (
     "[marketplaces.",
     "[desktop",
     "[tui",
+    "[agents",
+    "[hooks.",
+    "[memories",
 )
 
 
@@ -142,24 +145,31 @@ def _sanitize_codex_config(text: str) -> str:
 
 def _sync_user_files(home: Path) -> None:
     source_dir = Path.home() / ".codex"
-    auth = source_dir / "auth.json"
-    if auth.is_file():
-        target = home / "auth.json"
-        if not target.is_file() or target.read_bytes() != auth.read_bytes():
-            shutil.copy2(auth, target)
-        target.chmod(0o600)
-    catalog = source_dir / "magpie-desktop-models.json"
-    if catalog.is_file():
-        target_catalog = home / "magpie-desktop-models.json"
-        if not target_catalog.is_file() or target_catalog.read_bytes() != catalog.read_bytes():
-            shutil.copy2(catalog, target_catalog)
-    config_source = source_dir / "config.toml"
-    if config_source.is_file():
-        text = config_source.read_text(encoding="utf-8", errors="replace")
+    try:
+        auth = source_dir / "auth.json"
+        if auth.is_file():
+            target = home / "auth.json"
+            if not target.is_file() or target.read_bytes() != auth.read_bytes():
+                shutil.copy2(auth, target)
+            target.chmod(0o600)
+        catalog = source_dir / "magpie-desktop-models.json"
         if catalog.is_file():
-            text = text.replace(str(catalog), str(home / "magpie-desktop-models.json"))
-        text = _sanitize_codex_config(text)
-        _write_if_changed(home / "config.toml", text)
+            target_catalog = home / "magpie-desktop-models.json"
+            if not target_catalog.is_file() or target_catalog.read_bytes() != catalog.read_bytes():
+                shutil.copy2(catalog, target_catalog)
+        config_source = source_dir / "config.toml"
+        if config_source.is_file():
+            text = config_source.read_text(encoding="utf-8", errors="replace")
+            if catalog.is_file():
+                text = text.replace(str(catalog), str(home / "magpie-desktop-models.json"))
+            text = _sanitize_codex_config(text)
+            _write_if_changed(home / "config.toml", text)
+    except OSError:
+        # 受限沙箱或无宿主 ~/.codex 时跳过同步，保持现有隔离目录可用
+        pass
+    stale_plugins = home / "plugins"
+    if stale_plugins.is_dir():
+        shutil.rmtree(stale_plugins, ignore_errors=True)
 
 
 def sync_codex_home() -> Path:
