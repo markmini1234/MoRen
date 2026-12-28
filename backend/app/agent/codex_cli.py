@@ -146,15 +146,13 @@ async def run_codex_agent(
         "-c",
         "features.shell_tool=false",
         "-c",
-        "mcp_servers.node_repl.enabled=false",
+        'mcp_servers.node_repl={enabled=false, command="/bin/true"}',
         "-c",
-        "mcp_servers.blender.enabled=false",
+        'mcp_servers.blender={enabled=false, command="/bin/true"}',
         "-c",
         'mcp_servers.cua_repl={enabled=false, command="/bin/true"}',
         "-c",
         'mcp_servers."chrome-devtools"={enabled=false, command="/bin/true"}',
-        "-c",
-        'plugins."codex-app-tools@openai-bundled".enabled=false',
     ]
     if resume_thread:
         args = [
