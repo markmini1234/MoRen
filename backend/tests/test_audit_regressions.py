@@ -217,3 +217,118 @@ def test_delete_organization_cascades_and_enforces_guardrails(tmp_path, monkeypa
     assert get_organization(org2["id"]) is None
     assert fetch_one("SELECT * FROM tasks WHERE organization_id = ?", (org2["id"],)) is None
     assert fetch_one("SELECT * FROM findings WHERE organization_id = ?", (org2["id"],)) is None
+
+
+def test_codex_report_finding_rejects_zero_evidence_and_matches_dirty_paths(tmp_path, monkeypatch) -> None:
+    from app.agent.codex_mcp_server import _exec_tool
+    from app.db import fetch_one, initialize_database
+    from app.store import create_organization, create_task_record, record_tool_execution
+    from app.traffic_store import record_traffic_exchange
+
+    db_path = tmp_path / "codex_gate.db"
+    cfg = type(
+        "C",
+        (),
+        {
+            "db_path": db_path,
+            "data_dir": tmp_path,
+            "workspaces_dir": tmp_path / "ws",
+            "host": "127.0.0.1",
+            "port": 8000,
+        },
+    )()
+    monkeypatch.setattr("app.config.config", cfg, raising=False)
+    monkeypatch.setattr("app.db.config", cfg, raising=False)
+    monkeypatch.setattr("app.store.config", cfg, raising=False)
+    monkeypatch.setattr("app.traffic_store.config", cfg, raising=False)
+    initialize_database(db_path)
+
+    project = fetch_one("SELECT * FROM projects ORDER BY created_at ASC LIMIT 1")
+    org = create_organization(
+        project["id"], "Gate Org", "AUTH-G", ["http://localhost:3000"]
+    )
+    t_empty = create_task_record(
+        project_id=project["id"],
+        organization_id=org["id"],
+        prompt="test http://localhost:3000",
+        target="http://localhost:3000",
+        scope_snapshot=["http://localhost:3000"],
+        mode="codex",
+    )
+    monkeypatch.setenv("AIPENTEST_TASK_ID", t_empty["id"])
+
+    # 1) 0 流量且无非 Web 工具执行 → 直接拒收
+    rejected = _exec_tool(
+        "report_finding",
+        {
+            "title": "Forged JWT with alg=none accepted",
+            "endpoint": "/rest/user/whoami",
+            "severity": "critical",
+            "evidence": "编造的 200 响应",
+        },
+    )
+    assert rejected.get("rejected") is True
+    assert fetch_one("SELECT * FROM findings WHERE task_id = ?", (t_empty["id"],)) is None
+
+    # 2) 记录真实流量后，即使 endpoint 带全角括号与 ?query 也能精确匹配并入库
+    record_traffic_exchange(
+        task_id=t_empty["id"],
+        organization_id=org["id"],
+        tool_id="recon",
+        method="GET",
+        url="http://localhost:3000/rest/products/search?q=apple",
+        response_status=200,
+        response_headers={"content-type": "application/json"},
+        response_body=b'{"status":"success"}',
+        response_truncated=False,
+        duration_ms=10,
+        content_type="application/json",
+    )
+    accepted_web = _exec_tool(
+        "report_finding",
+        {
+            "title": "SQL 注入",
+            "endpoint": "GET /rest/products/search?q=1（测试备注）",
+            "severity": "high",
+            "evidence": "真实返回 200",
+        },
+    )
+    assert accepted_web.get("rejected") is not True
+    saved_web = fetch_one("SELECT * FROM findings WHERE task_id = ?", (t_empty["id"],))
+    assert saved_web is not None
+
+    # 3) 非 Web 工具（dependency-audit）执行后，无 HTTP 流量也允许以 evidence_kind='tool' 上报（不误杀）
+    t_sca = create_task_record(
+        project_id=project["id"],
+        organization_id=org["id"],
+        prompt="sca http://localhost:3000",
+        target="http://localhost:3000",
+        scope_snapshot=["http://localhost:3000"],
+        mode="codex",
+    )
+    monkeypatch.setenv("AIPENTEST_TASK_ID", t_sca["id"])
+    record_tool_execution(
+        task_id=t_sca["id"],
+        tool_id="dependency-audit",
+        tool_name="Dependency Audit (SCA)",
+        action_level=1,
+        status="COMPLETED",
+        exit_code=0,
+        output_path="",
+        finding_count=1,
+        duration_ms=5,
+        coverage={},
+    )
+    accepted_sca = _exec_tool(
+        "report_finding",
+        {
+            "title": "前端依赖存在已知漏洞",
+            "endpoint": "package.json",
+            "severity": "medium",
+            "evidence": "dependency_audit 命中 CVE",
+        },
+    )
+    assert accepted_sca.get("rejected") is not True
+    saved_sca = fetch_one("SELECT * FROM findings WHERE task_id = ?", (t_sca["id"],))
+    assert saved_sca is not None
+    assert '"evidence_kind": "tool"' in saved_sca["evidence"]

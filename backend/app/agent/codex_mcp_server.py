@@ -513,7 +513,7 @@ def _task_traffic(task_id: str, tool_id: str | None = "codex") -> list[dict[str,
 
 
 def _codex_traffic(task_id: str) -> list[dict[str, Any]]:
-    return _task_traffic(task_id, "codex")
+    return _task_traffic(task_id, None)
 
 
 def _source_snapshot_for_task(task: dict[str, Any]) -> Path | None:
@@ -1578,18 +1578,21 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         }
     if name == "report_finding":
         raw_endpoint = str(args.get("endpoint") or "")
+        # 先剥离全角/半角括号备注与 HTTP 方法前缀，避免 "/api/Users（Authorization: alg=none）" 匹配失败
+        cleaned_endpoint = re.sub(r"[（(][^）)]*[）)]", "", raw_endpoint).strip()
         endpoint = re.sub(
             r"^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+",
             "",
-            raw_endpoint.strip(),
+            cleaned_endpoint,
             flags=re.IGNORECASE,
-        )
+        ).strip()
         if "://" in endpoint:
             match_path = urlsplit(endpoint).path or "/"
         else:
             token_match = _PATH_TOKEN.search(endpoint)
             match_path = token_match.group(0) if token_match else endpoint
-        match_path = match_path.rstrip("。.;；")
+        match_path = match_path.split("?", 1)[0].split("#", 1)[0].rstrip("。.;；")
+        # 查询当前任务全部真实流量（含 codex / recon / api-recon / http-probe），不漏掉同任务侦察流量
         traffic_rows = _codex_traffic(task_id)
         traffic_by_id = {str(row.get("id")): row for row in traffic_rows}
         exchange_arg = str(args.get("exchange_id") or "").strip()
@@ -1603,13 +1606,15 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         method_arg = str(args.get("method") or "").upper()
         raw_method_match = re.match(
             r"^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+",
-            raw_endpoint.strip(),
+            cleaned_endpoint,
             flags=re.IGNORECASE,
         )
         if not method_arg and raw_method_match:
             method_arg = raw_method_match.group(1).upper()
         if matched is None and match_path:
             for row in reversed(traffic_rows):
+                if int(row.get("response_status") or 0) <= 0:
+                    continue
                 path = urlsplit(str(row.get("url") or "")).path or "/"
                 if not _template_matches_path(match_path, path):
                     continue
@@ -1619,22 +1624,53 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 break
         if matched is None and match_path and method_arg:
             for row in reversed(traffic_rows):
+                if int(row.get("response_status") or 0) <= 0:
+                    continue
                 path = urlsplit(str(row.get("url") or "")).path or "/"
                 if _template_matches_path(match_path, path):
                     matched = row
                     break
-        exchange_id = str(matched.get("id") or "") if matched else ""
-        matched_headers = matched.get("response_headers") if matched else None
-        evidence = {
-            "evidence_kind": "web",
-            "method": matched.get("method", "") if matched else "",
-            "url": matched.get("url", raw_endpoint) if matched else raw_endpoint,
-            "status": int(matched.get("response_status") or 0) if matched else 0,
-            "headers": dict(matched_headers) if isinstance(matched_headers, dict) else {},
-            "verification": str(args.get("evidence", "")),
-            "traffic_exchange_id": exchange_id,
-            "engine": "codex",
-        }
+        matched_status = int(matched.get("response_status") or 0) if matched else 0
+        non_web_tools = [
+            ex
+            for ex in list_tool_executions(task_id)
+            if ex.get("status") == "COMPLETED"
+            and ex.get("tool_id") in {"sandbox-exec", "browser-recon", "dependency-audit"}
+        ]
+        # No tool evidence, no finding：既无匹配到的真实 HTTP 流量（status>0），也无已完成的非 Web 工具执行，拒绝落库
+        if (matched is None or matched_status <= 0) and not non_web_tools:
+            return {
+                "rejected": True,
+                "blocked": True,
+                "reason": (
+                    "未在当前任务中找到对应端点的真实 HTTP 流量记录或非 Web 工具执行证据，"
+                    "禁止提交无实证支撑的发现；请先调用 probe/login/browser_recon/dependency_audit/sandbox_exec "
+                    "获取真实响应后再携带 exchange_id 上报。"
+                ),
+            }
+        exchange_id = str(matched.get("id") or "") if (matched and matched_status > 0) else ""
+        matched_headers = matched.get("response_headers") if (matched and matched_status > 0) else None
+        if matched and matched_status > 0:
+            evidence = {
+                "evidence_kind": "web",
+                "method": matched.get("method", ""),
+                "url": matched.get("url", raw_endpoint),
+                "status": matched_status,
+                "headers": dict(matched_headers) if isinstance(matched_headers, dict) else {},
+                "verification": str(args.get("evidence", "")),
+                "traffic_exchange_id": exchange_id,
+                "engine": "codex",
+            }
+        else:
+            evidence = {
+                "evidence_kind": "tool",
+                "endpoint": endpoint or raw_endpoint,
+                "url": raw_endpoint,
+                "verification": str(args.get("evidence", "")),
+                "tool_execution_id": str(non_web_tools[-1].get("id") or ""),
+                "tool_id": str(non_web_tools[-1].get("tool_id") or ""),
+                "engine": "codex",
+            }
         reproduction = args.get("reproduction")
         if not isinstance(reproduction, dict):
             reproduction = {}
@@ -1735,7 +1771,7 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             browser_headers.update(session.get("headers") or {})
         max_pages = max(1, min(int(args.get("max_pages") or 3), 5))
         try:
-            return asyncio.run(
+            res = asyncio.run(
                 run_browser_recon(
                     start_url,
                     scopes,
@@ -1743,6 +1779,20 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     max_pages=max_pages,
                 )
             )
+            if res.get("status") == "completed":
+                record_tool_execution(
+                    task_id=task_id,
+                    tool_id="browser-recon",
+                    tool_name="Playwright Browser Recon",
+                    action_level=1,
+                    status="COMPLETED",
+                    exit_code=0,
+                    output_path="",
+                    finding_count=len(res.get("findings") or []),
+                    duration_ms=0,
+                    coverage={"pages_visited": res.get("pages_visited", 0)},
+                )
+            return res
         except ValueError as exc:
             return {"blocked": True, "reason": str(exc)}
     if name == "dependency_audit":
@@ -1817,6 +1867,18 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                             "version_match": hit.get("version_match") or "",
                         }
                     )
+        record_tool_execution(
+            task_id=task_id,
+            tool_id="dependency-audit",
+            tool_name="Dependency Audit (SCA)",
+            action_level=1,
+            status="COMPLETED",
+            exit_code=0,
+            output_path="",
+            finding_count=len(matches),
+            duration_ms=0,
+            coverage={"dependencies_analyzed": len(deduped)},
+        )
         return {
             "dependencies_analyzed": len(deduped),
             "dependencies": deduped[:30],
