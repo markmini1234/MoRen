@@ -2029,8 +2029,12 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 )
 
         spec_res = asyncio.run(_run_spec())
-        if spec_res.get("verified") and spec_res.get("exchange_id") and isinstance(spec_res.get("evidence"), dict):
-            _VERIFIED_SPECS[str(spec_res["exchange_id"])] = spec_res["evidence"]
+        if spec_res.get("verified") and isinstance(spec_res.get("evidence"), dict):
+            ev = spec_res["evidence"]
+            if spec_res.get("exchange_id"):
+                _VERIFIED_SPECS[str(spec_res["exchange_id"])] = ev
+            if ev.get("follow_up_exchange_id"):
+                _VERIFIED_SPECS[str(ev["follow_up_exchange_id"])] = ev
         return spec_res
     if name == "get_state":
         traffic = _codex_traffic(task_id)
