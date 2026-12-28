@@ -705,6 +705,7 @@ def list_findings_page(
             LEFT JOIN tasks AS t ON t.id = ranked.task_id
             {where}
             ORDER BY
+              CASE ranked.status WHEN 'CONFIRMED' THEN 0 WHEN 'NEEDS_REVIEW' THEN 1 ELSE 2 END,
               CASE ranked.severity WHEN 'CRITICAL' THEN 0 WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2
                 WHEN 'LOW' THEN 3 ELSE 4 END,
               ranked.created_at DESC,
@@ -739,6 +740,7 @@ def list_findings_page(
             LEFT JOIN tasks AS t ON t.id = f.task_id
             {where}
             ORDER BY
+              CASE f.status WHEN 'CONFIRMED' THEN 0 WHEN 'NEEDS_REVIEW' THEN 1 ELSE 2 END,
               CASE f.severity WHEN 'CRITICAL' THEN 0 WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2
                 WHEN 'LOW' THEN 3 ELSE 4 END,
               f.created_at DESC,

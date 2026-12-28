@@ -332,3 +332,144 @@ def test_codex_report_finding_rejects_zero_evidence_and_matches_dirty_paths(tmp_
     saved_sca = fetch_one("SELECT * FROM findings WHERE task_id = ?", (t_sca["id"],))
     assert saved_sca is not None
     assert '"evidence_kind": "tool"' in saved_sca["evidence"]
+
+
+def test_codex_report_finding_rejects_410_and_status_mismatch_and_sorts_confirmed_first(tmp_path, monkeypatch) -> None:
+    from app.agent.codex_mcp_server import _exec_tool
+    from app.db import fetch_one, initialize_database
+    from app.store import (
+        create_organization,
+        create_task_record,
+        list_findings_page,
+        upsert_finding,
+    )
+    from app.traffic_store import record_traffic_exchange
+
+    db_path = tmp_path / "consistency.db"
+    cfg = type(
+        "C",
+        (),
+        {
+            "db_path": db_path,
+            "data_dir": tmp_path,
+            "workspaces_dir": tmp_path / "ws",
+            "host": "127.0.0.1",
+            "port": 8000,
+        },
+    )()
+    monkeypatch.setattr("app.config.config", cfg, raising=False)
+    monkeypatch.setattr("app.db.config", cfg, raising=False)
+    monkeypatch.setattr("app.store.config", cfg, raising=False)
+    monkeypatch.setattr("app.traffic_store.config", cfg, raising=False)
+    initialize_database(db_path)
+
+    project = fetch_one("SELECT * FROM projects ORDER BY created_at ASC LIMIT 1")
+    org = create_organization(project["id"], "Gate2", "AUTH-2", ["http://localhost:3000"])
+    task = create_task_record(
+        project_id=project["id"],
+        organization_id=org["id"],
+        prompt="test http://localhost:3000",
+        target="http://localhost:3000",
+        scope_snapshot=["http://localhost:3000"],
+        mode="codex",
+    )
+    monkeypatch.setenv("AIPENTEST_TASK_ID", task["id"])
+
+    # 1) 410 Gone 端点拒绝作为漏洞上报
+    tx410 = record_traffic_exchange(
+        task_id=task["id"],
+        organization_id=org["id"],
+        tool_id="codex",
+        method="POST",
+        url="http://localhost:3000/file-upload",
+        response_status=410,
+        response_headers={"content-type": "text/plain"},
+        response_body=b"Gone",
+        response_truncated=False,
+        duration_ms=5,
+        content_type="text/plain",
+    )
+    r410 = _exec_tool(
+        "report_finding",
+        {
+            "title": "XXE 文件泄露",
+            "endpoint": "/file-upload",
+            "exchange_id": tx410["id"],
+            "evidence": "返回 /etc/passwd",
+        },
+    )
+    assert r410.get("rejected") is True
+    assert "410" in r410.get("reason", "")
+
+    # 2) 真实返回 401，但描述声称返回 200 → 矛盾拒收
+    tx401 = record_traffic_exchange(
+        task_id=task["id"],
+        organization_id=org["id"],
+        tool_id="codex",
+        method="GET",
+        url="http://localhost:3000/api/Users",
+        response_status=401,
+        response_headers={"content-type": "application/json"},
+        response_body=b'{"error":"Unauthorized"}',
+        response_truncated=False,
+        duration_ms=5,
+        content_type="application/json",
+    )
+    r_mismatch = _exec_tool(
+        "report_finding",
+        {
+            "title": "未授权列出全部账号",
+            "endpoint": "/api/Users",
+            "exchange_id": tx401["id"],
+            "evidence": "GET /api/Users 返回 200 且列出全部用户",
+        },
+    )
+    assert r_mismatch.get("rejected") is True
+    assert "矛盾" in r_mismatch.get("reason", "")
+
+    # 3) list_findings_page 默认把 CONFIRMED 排在 NEEDS_REVIEW 之前（即使后者标 CRITICAL）
+    upsert_finding(
+        task_id=task["id"],
+        project_id=project["id"],
+        organization_id=org["id"],
+        title="Unconfirmed Critical",
+        severity="CRITICAL",
+        status="NEEDS_REVIEW",
+        category="codex",
+        cwe="",
+        cve="",
+        asset="http://localhost:3000",
+        endpoint="/a",
+        evidence={"status": 200},
+        impact="",
+        remediation="",
+        source="Codex Agent",
+        fingerprint="fp_unconf",
+    )
+    upsert_finding(
+        task_id=task["id"],
+        project_id=project["id"],
+        organization_id=org["id"],
+        title="Confirmed Medium",
+        severity="MEDIUM",
+        status="CONFIRMED",
+        category="codex",
+        cwe="",
+        cve="",
+        asset="http://localhost:3000",
+        endpoint="/b",
+        evidence={
+            "method": "GET",
+            "url": "http://localhost:3000/b",
+            "status": 200,
+            "headers": {"content-type": "application/json"},
+            "verification": "已独立复测确认",
+        },
+        impact="",
+        remediation="",
+        source="Codex Agent",
+        fingerprint="fp_conf",
+    )
+    items, _ = list_findings_page(organization_id=org["id"], deduplicate=True)
+    assert items[0]["status"] == "CONFIRMED"
+    assert items[1]["status"] == "NEEDS_REVIEW"

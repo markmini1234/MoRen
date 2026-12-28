@@ -1648,6 +1648,34 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     "获取真实响应后再携带 exchange_id 上报。"
                 ),
             }
+        # 响应一致性校验：防“发了 404/410 却硬报漏洞”以及“声称返回 200/201 但真实流量为 4xx/5xx”
+        if matched and matched_status > 0:
+            evidence_text = str(args.get("evidence") or "")
+            if matched_status in {404, 410}:
+                return {
+                    "rejected": True,
+                    "blocked": True,
+                    "reason": (
+                        f"匹配到的真实流量状态码为 HTTP {matched_status}（端点不存在或已下线），"
+                        "不能作为有效漏洞证据落库；请核实真实可访问路径或携带正确的 exchange_id。"
+                    ),
+                }
+            claims_2xx = bool(
+                re.search(
+                    r"(?:返回|status|http)\s*[:：]?\s*20[01]\b|\b200\s+ok\b|\b201\s+created\b",
+                    evidence_text,
+                    re.IGNORECASE,
+                )
+            )
+            if claims_2xx and matched_status >= 400:
+                return {
+                    "rejected": True,
+                    "blocked": True,
+                    "reason": (
+                        f"证据描述声称返回 200/201，但绑定的真实流量状态码为 HTTP {matched_status}，"
+                        "证据与真实响应矛盾，已拒收；请核对实际响应或传正确的 exchange_id。"
+                    ),
+                }
         exchange_id = str(matched.get("id") or "") if (matched and matched_status > 0) else ""
         matched_headers = matched.get("response_headers") if (matched and matched_status > 0) else None
         if matched and matched_status > 0:
