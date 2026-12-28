@@ -390,18 +390,87 @@ def _eval_goby(matcher: dict[str, Any], context: dict[str, Any]) -> bool:
     return any(values.values())
 
 
+_GENERIC_FP_NOISE_WORDS = frozenset(
+    {
+        "web",
+        "theme",
+        "themes",
+        "content",
+        "content=",
+        "html",
+        "body",
+        "head",
+        "title",
+        "index",
+        "login",
+        "admin",
+        "api",
+        "app",
+        "js",
+        "css",
+        "json",
+        "text/html",
+        "application/json",
+        "utf-8",
+        "ok",
+        "error",
+        "success",
+        "true",
+        "false",
+        "null",
+        "default",
+        "style",
+        "script",
+        "meta",
+        "link",
+        "href",
+        "src",
+        "form",
+        "input",
+        "button",
+        "icon",
+        "logo",
+        "home",
+        "page",
+        "site",
+        "server",
+        "http",
+        "https",
+    }
+)
+
+
+def _is_generic_noise_term(term: str) -> bool:
+    cleaned = str(term or "").strip().lower()
+    if not cleaned:
+        return True
+    if cleaned in _GENERIC_FP_NOISE_WORDS:
+        return True
+    # 纯 ASCII 且少于 4 字符的词（如 "web", "app", "js"）在正文匹配中极易误报
+    if cleaned.isascii() and len(cleaned) < 4:
+        return True
+    return False
+
+
 def _eval_dismap(matcher: dict[str, Any], context: dict[str, Any]) -> bool:
-    for entry in matcher.get("matchers") or []:
-        if not isinstance(entry, dict):
-            continue
+    entries = [
+        entry for entry in (matcher.get("matchers") or []) if isinstance(entry, dict)
+    ]
+    if not entries:
+        return False
+    mode = str(matcher.get("mode") or "or").strip().lower()
+    results: list[bool] = []
+    for entry in entries:
         text = _field_text(str(entry.get("field") or ""), context)
         value = str(entry.get("value") or "")
+        if not value or _is_generic_noise_term(value):
+            results.append(False)
+            continue
         if entry.get("type") == "regex":
-            if _regex_search(value, text):
-                return True
-        elif value.lower() in text.lower():
-            return True
-    return False
+            results.append(bool(_regex_search(value, text)))
+        else:
+            results.append(value.lower() in text.lower())
+    return all(results) if mode == "and" else any(results)
 
 
 def _eval_fofa(matcher: dict[str, Any], context: dict[str, Any]) -> bool:
@@ -434,6 +503,23 @@ def _eval_fofa(matcher: dict[str, Any], context: dict[str, Any]) -> bool:
     return any(results)
 
 
+def _filter_regex_noise_branches(pattern: str) -> str:
+    raw = str(pattern or "").strip()
+    if not raw:
+        return ""
+    if "|" not in raw:
+        return "" if _is_generic_noise_term(raw) else raw
+    # 仅过滤顶层字面量噪声分支（如 "h5s视频平台|web" -> "h5s视频平台"）
+    if "(" not in raw and "[" not in raw:
+        kept = [
+            branch.strip()
+            for branch in raw.split("|")
+            if branch.strip() and not _is_generic_noise_term(branch)
+        ]
+        return "|".join(kept)
+    return raw
+
+
 def _eval_fingers(matcher: dict[str, Any], context: dict[str, Any]) -> bool:
     for rule in matcher.get("rules") or []:
         regexps = rule.get("regexps") if isinstance(rule, dict) else None
@@ -441,10 +527,12 @@ def _eval_fingers(matcher: dict[str, Any], context: dict[str, Any]) -> bool:
             continue
         for field, patterns in regexps.items():
             text = _field_text(str(field), context)
-            if isinstance(patterns, list) and any(
-                _regex_search(str(pattern), text) for pattern in patterns
-            ):
-                return True
+            if not isinstance(patterns, list):
+                continue
+            for pattern in patterns:
+                cleaned = _filter_regex_noise_branches(str(pattern))
+                if cleaned and _regex_search(cleaned, text):
+                    return True
     return False
 
 
@@ -508,7 +596,14 @@ def _eval_nuclei_http(matcher: dict[str, Any], context: dict[str, Any]) -> bool:
 
 def _eval_ehole(matcher: dict[str, Any], context: dict[str, Any]) -> bool:
     text = _field_text(str(matcher.get("location") or "body"), context)
-    return _word_match(matcher.get("keywords"), text, "or")
+    keywords = [
+        str(kw)
+        for kw in (matcher.get("keywords") or [])
+        if not _is_generic_noise_term(str(kw))
+    ]
+    if not keywords:
+        return False
+    return _word_match(keywords, text, "or")
 
 
 def _eval_whatweb(matcher: dict[str, Any], context: dict[str, Any]) -> bool:

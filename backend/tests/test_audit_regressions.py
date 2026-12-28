@@ -84,3 +84,60 @@ def test_http_guard_inspects_headers_and_multipart_files(tmp_path, monkeypatch) 
     )
     assert not allowed
     assert result and result.get("blocked") is True
+
+
+def test_fingerprint_evaluators_block_sunlogin_douphp_h5s_noise() -> None:
+    from app.fingerprint_engine import _eval_dismap, _eval_ehole, _eval_fingers
+
+    juice_ctx = {
+        "body": "<html><head><title>OWASP Juice Shop</title></head><body class='mat-app-background theme-blue'>web shop</body></html>",
+        "header_text": "content-type: text/html; charset=utf-8",
+        "title": "OWASP Juice Shop",
+        "script_src": "",
+        "favicon_hashes": set(),
+    }
+    sunlogin_matcher = {
+        "matchers": [
+            {"field": "body", "type": "regex", "value": '("msg":"Verification failure")'},
+            {"field": "header", "type": "regex", "value": "(application/json|text/html)"},
+        ],
+        "mode": "and",
+    }
+    assert _eval_dismap(sunlogin_matcher, juice_ctx) is False
+
+    douphp_matcher = {
+        "keywords": ["Powered by DouPHP", "DouPHP", "theme"],
+        "location": "body",
+        "method": "keyword",
+    }
+    assert _eval_ehole(douphp_matcher, juice_ctx) is False
+    assert _eval_ehole(douphp_matcher, {**juice_ctx, "body": "Powered by DouPHP 1.6"}) is True
+
+    h5s_matcher = {
+        "rules": [{"regexps": {"body": ["h5s视频平台|web"]}}],
+        "type": "fingers",
+    }
+    assert _eval_fingers(h5s_matcher, juice_ctx) is False
+    assert _eval_fingers(h5s_matcher, {**juice_ctx, "body": "欢迎使用 h5s视频平台"}) is True
+
+
+def test_finding_dedupe_merges_fullwidth_parens_and_global_jwt_alg_none() -> None:
+    from app.finding_dedupe import canonical_finding_fingerprint, dedupe_bucket
+
+    fp1 = canonical_finding_fingerprint(
+        "http://localhost:3000",
+        "JWT alg=none 未签名令牌被接受导致管理员认证绕过",
+        "GET /api/Users",
+    )
+    fp2 = canonical_finding_fingerprint(
+        "http://localhost:3000",
+        "JWT alg=none 签名绕过",
+        "/api/Users（Authorization: alg=none）",
+    )
+    fp3 = canonical_finding_fingerprint(
+        "http://localhost:3000",
+        "Forged JWT with alg=none accepted",
+        "GET /rest/basket/1",
+    )
+    assert fp1 == fp2 == fp3
+    assert dedupe_bucket("Admin Registration via POST /api/Users") == "massassign"

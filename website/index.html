@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light" data-lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MoRen · AI Pentest Platform — Evidence-First Penetration Testing</title>
+  <meta name="description" content="Open-source, local-first AI penetration testing workbench. Single-process deployment with multi-role Agent DAGs, Evidence-First verification gates, and parameter-hash approvals." />
+  <link rel="stylesheet" href="assets/style.css?v=6" />
+</head>
+<body data-page-title="title.index">
+  <div class="site-frame">
+    <!-- Top Navigation -->
+    <header class="site-header">
+      <div class="header-inner">
+        <a href="index.html" class="brand" aria-label="MoRen Home">
+          <span class="brand-mark">
+            <svg width="32" height="32" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+              <path d="M16 3L27 7.4V15.4C27 22.1 22.3 27.6 16 29.5C9.7 27.6 5 22.1 5 15.4V7.4L16 3Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+              <path d="M10.5 19.5L13.3 12.2L16 17.6L18.7 12.2L21.5 19.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
+          <span class="brand-text">
+            <span class="brand-name" data-i18n="brand.name">MoRen</span>
+            <span class="brand-sub" data-i18n="brand.sub">AI Pentest Workbench</span>
+          </span>
+        </a>
+
+        <nav class="nav-links" aria-label="Main Navigation">
+          <a href="index.html" class="active" data-i18n="nav.home">Home</a>
+          <a href="capabilities.html" data-i18n="nav.capabilities">Capabilities</a>
+          <a href="trust.html" data-i18n="nav.trust">Trust &amp; Safety</a>
+          <a href="cases.html" data-i18n="nav.cases">Live Cases</a>
+          <a href="download.html" data-i18n="nav.download">Download</a>
+        </nav>
+
+        <div class="header-actions">
+          <div class="lang-switch" role="group" aria-label="Language">
+            <button type="button" data-set-lang="en" class="is-active">EN</button>
+            <button type="button" data-set-lang="zh">中</button>
+            <button type="button" data-set-lang="ja">日</button>
+          </div>
+          <div class="theme-toggle" role="group" aria-label="Theme">
+            <button type="button" data-set-theme="light" title="Warm Light" aria-label="Warm Light">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+            </button>
+            <button type="button" data-set-theme="dark" title="Obsidian Dark" aria-label="Obsidian Dark">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+            </button>
+          </div>
+          <button type="button" class="mobile-menu-btn" data-menu-toggle aria-label="Menu">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <!-- Hero Section -->
+      <section class="hero">
+        <div class="container">
+          <div class="hero-grid">
+            <div>
+              <div class="eyebrow">NATIVE AGENT · EVIDENCE FIRST</div>
+              <h1 class="hero-title" data-i18n-html="home.hero.title">Make AI Pentesting<br />Think With Evidence</h1>
+              <p class="hero-desc" data-i18n="home.hero.desc">
+                An open-source, local-first AI penetration testing workbench for authorized security exercises. Single-process deployment combining multi-role Agent DAGs, real security toolchains, and strict evidence gates for verifiable, auditable results.
+              </p>
+              <div class="hero-cta">
+                <a href="download.html" class="btn btn-primary">
+                  <span data-i18n="home.hero.cta1">Download &amp; Quick Start</span>
+                  <span aria-hidden="true">→</span>
+                </a>
+                <a href="cases.html" class="btn btn-outline">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg>
+                  <span data-i18n="home.hero.cta2">View Live Evidence</span>
+                </a>
+              </div>
+            </div>
+
+            <!-- Real Product Screenshot Showcase -->
+            <div class="workbench-showcase">
+              <div class="workbench-frame" id="hero-screen-trigger">
+                <img
+                  id="hero-screen-img"
+                  src="assets/screens/01-home-warm.png?v=3"
+                  alt="MoRen AI Pentest Workbench"
+                  loading="eager"
+                />
+                <span class="workbench-zoom-hint" data-i18n="home.screen.hint">Click to zoom · Syncs with light/dark theme</span>
+              </div>
+              <div class="screen-tabs" role="tablist" aria-label="Real UI Views">
+                <button type="button" class="screen-tab is-active" data-i18n="home.tab.chat" data-screen-light="assets/screens/01-home-warm.png?v=3" data-screen-dark="assets/screens/01-home.png?v=3" data-screen-alt="MoRen Workbench">Workbench</button>
+                <button type="button" class="screen-tab" data-i18n="home.tab.findings" data-screen-light="assets/screens/02-findings-warm.png?v=3" data-screen-dark="assets/screens/02-findings.png?v=3" data-screen-alt="MoRen Findings & Assets">Findings &amp; Assets</button>
+                <button type="button" class="screen-tab" data-i18n="home.tab.tasks" data-screen-light="assets/screens/03-tasks-warm.png?v=3" data-screen-dark="assets/screens/03-tasks.png?v=3" data-screen-alt="MoRen Tasks">Tasks</button>
+                <button type="button" class="screen-tab" data-i18n="home.tab.knowledge" data-screen-light="assets/screens/04-knowledge-warm.png?v=3" data-screen-dark="assets/screens/04-knowledge.png?v=3" data-screen-alt="MoRen Knowledge Hub">Knowledge Hub</button>
+                <button type="button" class="screen-tab" data-i18n="home.tab.approvals" data-screen-light="assets/screens/05-approvals-warm.png?v=3" data-screen-dark="assets/screens/05-approvals.png?v=3" data-screen-alt="MoRen Approvals & Audit">Approvals &amp; Audit</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Key Metrics Strip -->
+      <section aria-label="Core Architecture Metrics">
+        <div class="container">
+          <div class="metrics-strip">
+            <div class="metric-item">
+              <div class="metric-val" data-i18n-html="home.m1.val">1 + 7<span>Roles</span></div>
+              <div class="metric-label" data-i18n="home.m1.label">Orchestrator + 7 specialized Agents on a persisted DAG</div>
+            </div>
+            <div class="metric-item">
+              <div class="metric-val" data-i18n-html="home.m2.val">218<span>Skills</span></div>
+              <div class="metric-label" data-i18n="home.m2.label">Audited from 20 upstream projects + 16 prompt packs</div>
+            </div>
+            <div class="metric-item">
+              <div class="metric-val" data-i18n-html="home.m3.val">9<span>Domains</span></div>
+              <div class="metric-label" data-i18n="home.m3.label">Asset × Problem-Domain matrix — untested ≠ safe</div>
+            </div>
+            <div class="metric-item">
+              <div class="metric-val" data-i18n-html="home.m4.val">1<span>Process</span></div>
+              <div class="metric-label" data-i18n="home.m4.label">FastAPI + SQLite local startup · AGPL-3.0 open source</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 01 / 02 / 03 Editorial Pillars -->
+      <section class="pillars-section">
+        <div class="container">
+          <article class="pillar-row">
+            <div class="pillar-num">01.</div>
+            <div class="pillar-body">
+              <h2 data-i18n="home.p1.title">Hard Scope Verification &amp; Controlled Autonomy</h2>
+              <p data-i18n="home.p1.desc">
+                Every task freezes an authorization snapshot. All HTTP probes, API Recon, and browser navigation verify same-origin scope and path prefixes before execution—blocking off-scope URLs, path traversal, and spoofed Hosts, with automatic WAF fingerprinting and honeypot isolation.
+              </p>
+            </div>
+            <a href="trust.html" class="pillar-link" data-i18n="home.p1.link">Security Architecture →</a>
+          </article>
+
+          <article class="pillar-row">
+            <div class="pillar-num">02.</div>
+            <div class="pillar-body">
+              <h2 data-i18n="home.p2.title">Raw Evidence at Every Step, Independent Verification</h2>
+              <p data-i18n="home.p2.desc">
+                Captures real HTTP methods, URLs, status codes, timings, and response hashes. Every CONFIRMED finding must pass an independent Evidence Verifier and bind redacted baseline / proof / verification traffic—incomplete evidence automatically degrades to NEEDS_REVIEW.
+              </p>
+            </div>
+            <a href="cases.html" class="pillar-link" data-i18n="home.p2.link">Inspect Evidence Chain →</a>
+          </article>
+
+          <article class="pillar-row">
+            <div class="pillar-num">03.</div>
+            <div class="pillar-body">
+              <h2 data-i18n="home.p3.title">Parameter-Hash Approvals &amp; Real Toolchain Orchestration</h2>
+              <p data-i18n="home.p3.desc">
+                Safe reads run automatically; mutating requests and injection/XSS/SSRF payloads require human approval bound to a canonical parameter hash. Natively orchestrates Nuclei, Semgrep, Nmap, ZAP, CodeQL, and a networkless read-only Docker sandbox.
+              </p>
+            </div>
+            <a href="capabilities.html" class="pillar-link" data-i18n="home.p3.link">Explore Capabilities →</a>
+          </article>
+        </div>
+      </section>
+
+      <!-- Detail Pages Overview Grid -->
+      <section class="section-block">
+        <div class="container">
+          <div class="section-head">
+            <div>
+              <div class="eyebrow">PLATFORM OVERVIEW</div>
+              <h2 class="section-title" data-i18n="home.ov.title">An Open-Source Workbench Built for Real Engagements</h2>
+              <p class="section-sub" data-i18n="home.ov.sub">From recon and white-box source audit to evidence verification, knowledge evolution, and one-click retest—every stage has explicit engineering boundaries.</p>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <a href="capabilities.html" class="card card-link">
+              <div class="card-eyebrow" data-i18n="home.ov.c1.eyebrow">CAPABILITIES</div>
+              <h3 data-i18n="home.ov.c1.title">Multi-Role DAG + Full-Stack Black/White-Box Tooling</h3>
+              <p data-i18n="home.ov.c1.desc">7 specialized roles collaborating across same-origin recon, JS/OpenAPI parsing, Playwright SPA probing, OOB blind callback oracle, isolated source snapshots, 218 skills, and a Knowledge Hub.</p>
+              <span class="card-footer-link" data-i18n="home.ov.c1.link">View Capability Matrix →</span>
+            </a>
+
+            <a href="trust.html" class="card card-link">
+              <div class="card-eyebrow" data-i18n="home.ov.c2.eyebrow">TRUST &amp; CONTROL</div>
+              <h3 data-i18n="home.ov.c2.title">Evidence Gates, Hash Approvals &amp; Research Sandbox</h3>
+              <p data-i18n="home.ov.c2.desc">Three-tier allow / ask / deny gate, zero host Shell for the main model, ephemeral networkless read-only Docker sandbox_exec, WAF/honeypot isolation, and local API token hardening.</p>
+              <span class="card-footer-link" data-i18n="home.ov.c2.link">Read Security Principles →</span>
+            </a>
+
+            <a href="cases.html" class="card card-link">
+              <div class="card-eyebrow" data-i18n="home.ov.c3.eyebrow">VERIFIED OUTPUT</div>
+              <h3 data-i18n="home.ov.c3.title">Built-in Lab Evidence, Coverage Matrix &amp; SARIF Reports</h3>
+              <p data-i18n="home.ov.c3.desc">Inspect real /lab/demo findings (3 CONFIRMED with redacted raw traffic + 4 NEEDS_REVIEW), the 9-domain coverage matrix, L2 access checks, and Markdown / JSON / SARIF 2.1.0 exports.</p>
+              <span class="card-footer-link" data-i18n="home.ov.c3.link">View Live Cases →</span>
+            </a>
+
+            <a href="download.html" class="card card-link">
+              <div class="card-eyebrow" data-i18n="home.ov.c4.eyebrow">OPEN SOURCE</div>
+              <h3 data-i18n="home.ov.c4.title">AGPL-3.0 Open Source · Local Startup in 1 Minute</h3>
+              <p data-i18n="home.ov.c4.desc">No K8s or PostgreSQL required. Run ./start.sh with Python 3.11+, Node 22+, and uv. Works deterministically without an LLM or connects to any OpenAI-compatible model.</p>
+              <span class="card-footer-link" data-i18n="home.ov.c4.link">Get Source &amp; Install Commands →</span>
+            </a>
+          </div>
+        </div>
+      </section>
+
+      <!-- Quick Start Strip -->
+      <section class="section-block">
+        <div class="container">
+          <div class="section-head">
+            <div>
+              <div class="eyebrow">QUICK START</div>
+              <h2 class="section-title" data-i18n="home.qs.title">One Command to Launch Your Local AI Pentest Workbench</h2>
+              <p class="section-sub" data-i18n="home.qs.sub">All task logs, traffic evidence, source snapshots, and API keys stay in local SQLite, bound to 127.0.0.1 by default.</p>
+            </div>
+            <a href="download.html" class="btn btn-outline" data-i18n="home.qs.btn">Full Deployment Guide →</a>
+          </div>
+
+          <div class="code-block">
+            <div class="code-head">
+              <span data-i18n="home.qs.head">bash · Local Quick Start (macOS / Linux)</span>
+              <button type="button" class="copy-btn" data-copy-target="home-quickstart" data-i18n="copy.btn">Copy</button>
+            </div>
+            <pre id="home-quickstart"># 1. Clone repository (AGPL-3.0-only)
+git clone https://github.com/your-org/AIPentest.git &amp;&amp; cd AIPentest
+
+# 2. Install dependencies, build UI, and start local server (http://127.0.0.1:8000)
+./start.sh
+
+# 3. Optional: install pinned security toolchain (Nuclei / Semgrep / ZAP / Nmap)
+./scripts/install-toolchain.sh --all &amp;&amp; ./scripts/doctor.sh</pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- Bottom FAQ Two-Column Grid -->
+      <section class="faq-section">
+        <div class="container">
+          <div class="section-head" style="margin-bottom: 28px;">
+            <div>
+              <div class="eyebrow" data-i18n="home.faq.eyebrow">FAQ</div>
+              <h2 class="section-title" data-i18n="home.faq.title">Boundaries, False Positives &amp; Local Deployment</h2>
+            </div>
+          </div>
+
+          <div class="faq-grid">
+            <div class="faq-item">
+              <div class="faq-num">01</div>
+              <div>
+                <h3 data-i18n="home.faq.q1">Can the model access the host Shell directly?</h3>
+                <p data-i18n="home.faq.a1">No. Host Shell access is strictly disabled for the main model and orchestrator. Local PoC or analysis commands can only run via sandbox_exec inside an ephemeral, networkless, non-root, read-only Docker container.</p>
+              </div>
+            </div>
+
+            <div class="faq-item">
+              <div class="faq-num">02</div>
+              <div>
+                <h3 data-i18n="home.faq.q2">Can failed requests or missing tools be misreported as success?</h3>
+                <p data-i18n="home.faq.a2">Never. Missing tools are explicitly logged as coverage limits; model errors or invalid schemas transition the task to FAILED while preserving state. CONFIRMED requires independent Evidence Verifier validation.</p>
+              </div>
+            </div>
+
+            <div class="faq-item">
+              <div class="faq-num">03</div>
+              <div>
+                <h3 data-i18n="home.faq.q3">Can it run without an LLM or with a private local model?</h3>
+                <p data-i18n="home.faq.a3">Yes. Without a model it runs deterministic baseline probes and native rules. It also supports any OpenAI-compatible gateway or local loopback model, storing API keys locally in SQLite without returning plaintext.</p>
+              </div>
+            </div>
+
+            <div class="faq-item">
+              <div class="faq-num">04</div>
+              <div>
+                <h3 data-i18n="home.faq.q4">Could high-risk payloads harm production or scan out of scope?</h3>
+                <p data-i18n="home.faq.a4">Every request validates against the frozen authorization snapshot. All mutating requests and injection/XSS/SSRF payloads require human approval bound to a canonical parameter hash, and honeypots trigger automatic read-only isolation.</p>
+              </div>
+            </div>
+
+            <div class="faq-item">
+              <div class="faq-num">05</div>
+              <div>
+                <h3 data-i18n="home.faq.q5">What report formats and retest workflows are supported?</h3>
+                <p data-i18n="home.faq.a5">Exports Markdown, structured JSON, and SARIF 2.1.0. Completed tasks support one-click retesting with fingerprint diffing across persistent, fixed, new, and coverage-limited findings.</p>
+              </div>
+            </div>
+
+            <div class="faq-item">
+              <div class="faq-num">06</div>
+              <div>
+                <h3 data-i18n="home.faq.q6">What is the license? Is any data uploaded to the cloud?</h3>
+                <p data-i18n="home.faq.a6">Released under AGPL-3.0-only. Aside from external model APIs you configure or live intel queries you explicitly trigger (NVD/KEV/EPSS), all data and source snapshots remain strictly in your local data/ directory.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Footer -->
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <div>
+          <strong style="font-size: 14px;" data-i18n="footer.brand">MoRen · AI Penetration Testing Platform</strong>
+          <div class="footer-note" data-i18n="footer.note">Native Agent · Evidence First · AGPL-3.0-only · Authorized Testing Only</div>
+        </div>
+        <div class="footer-links">
+          <a href="capabilities.html" data-i18n="nav.capabilities">Capabilities</a>
+          <a href="trust.html" data-i18n="nav.trust">Trust &amp; Safety</a>
+          <a href="cases.html" data-i18n="nav.cases">Live Cases</a>
+          <a href="download.html" data-i18n="nav.download">Download</a>
+          <button type="button" data-open-demo data-i18n="footer.contact" style="background:none;border:none;padding:0;color:var(--gold);font-size:13px;font-weight:600;">Community / Contact</button>
+        </div>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Screenshot Lightbox -->
+  <div class="lightbox-backdrop" id="screen-lightbox" role="dialog" aria-modal="true" aria-label="Zoomed UI Preview">
+    <img id="lightbox-img" src="" alt="MoRen Workbench Zoomed" />
+  </div>
+
+  <!-- Contact / Community Modal -->
+  <div class="modal-backdrop" id="demo-modal" role="dialog" aria-modal="true" aria-labelledby="demo-modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h3 id="demo-modal-title" data-i18n="modal.title">Community &amp; Enterprise Contact</h3>
+          <p data-i18n="modal.sub">Leave your use case to receive release updates or discuss private deployment.</p>
+        </div>
+        <button type="button" class="modal-close" data-close-demo aria-label="Close">×</button>
+      </div>
+      <form id="demo-form">
+        <div class="form-field">
+          <label for="contact-name" data-i18n="modal.name">Name / Team</label>
+          <input id="contact-name" type="text" required data-i18n-placeholder="modal.name.ph" placeholder="e.g., Security Engineer / Red Team Lead" />
+        </div>
+        <div class="form-field">
+          <label for="contact-email" data-i18n="modal.email">Email</label>
+          <input id="contact-email" type="email" required placeholder="you@company.com" />
+        </div>
+        <div class="form-field">
+          <label for="contact-scene" data-i18n="modal.scene">Area of Interest</label>
+          <select id="contact-scene">
+            <option data-i18n="modal.opt1">Open-source local deployment &amp; community</option>
+            <option data-i18n="modal.opt2">Enterprise authorized exercises / intranet integration</option>
+            <option data-i18n="modal.opt3">White-box source audit &amp; CI/CD SARIF integration</option>
+            <option data-i18n="modal.opt4">Custom rules, MCP, or private LLM adaptation</option>
+          </select>
+        </div>
+        <button type="submit" class="btn btn-primary" style="width: 100%; margin-top: 6px;" data-i18n="modal.submit">Submit</button>
+      </form>
+      <div class="form-success" id="demo-success" data-i18n="modal.ok">
+        Thanks! Your interest has been recorded. You can also visit the Download page for immediate local setup commands.
+      </div>
+    </div>
+  </div>
+
+  <script src="assets/i18n.js?v=5"></script>
+  <script src="assets/main.js?v=5"></script>
+</body>
+</html>

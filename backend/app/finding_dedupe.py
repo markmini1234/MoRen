@@ -85,10 +85,17 @@ _DEDUPE_BUCKET_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("xxe", ("xxe", "xml external", "外部实体")),
     ("captcha", ("captcha", "验证码")),
     ("csrf", ("csrf", "跨站请求伪造", "cross-site request forgery", "anti-csrf")),
-    ("jwt", (
-        "jwt", "alg=none", "未签名", "口令哈希", "password hash", "hash leak",
-        "token leak", "未签名令牌",
+    ("jwt-alg-none", (
+        "alg=none", "alg: none", "未签名", "unsigned token", "unsigned jwt",
+        "forged jwt", "algorithm confusion", "签名绕过",
     )),
+    ("jwt-leak", (
+        "口令哈希", "password hash", "hash leak", "token leak",
+    )),
+    ("coupon", ("coupon", "优惠券", "折扣码")),
+    ("nft-web3", ("nft", "web3", "blockchain", "wallet depletion", "honey pot")),
+    ("deprecated-api", ("deprecated", "b2b/v2", "废弃接口")),
+    ("jwt", ("jwt",)),
     ("forgery", ("伪造", "forged", "impersonation", "冒充")),
     ("weakcred", (
         "弱口令", "默认口令", "默认密码", "弱密码", "weak password policy",
@@ -99,7 +106,7 @@ _DEDUPE_BUCKET_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("massassign", (
         "mass assignment", "mass-assignment", "批量赋值", "质量赋值", "特权字段",
         "role field", "privilege escalation", "提权", "admin=true", "admin privilege",
-        "角色字段可赋值", "角色可赋值", "角色字段被赋值",
+        "admin registration", "管理员注册", "角色字段可赋值", "角色可赋值", "角色字段被赋值",
     )),
     ("stack", (
         "stack trace", "verbose error", "堆栈", "绝对路径", "absolute path", "werkzeug",
@@ -153,6 +160,8 @@ def _normalize_path(endpoint: str) -> str:
     text = str(endpoint or "").strip()
     if not text:
         return ""
+    # 先剥离全角/半角括号备注（如 "/api/Users（Authorization: alg=none）" 或 "GET /api/Users (Bearer ...)"）
+    text = re.sub(r"[（(][^）)]*[）)]", "", text).strip()
     text = _METHOD_PREFIX.sub("", text)
     if "://" in text:
         path = urlsplit(text).path or "/"
@@ -258,9 +267,15 @@ def issue_bucket(title: str) -> str:
     return title_core(title)
 
 
+_GLOBAL_ASSET_BUCKETS = frozenset({"jwt-alg-none", "headers", "csrf"})
+
+
 def finding_signature(title: str, endpoint: str) -> tuple[str, str]:
+    bucket = dedupe_bucket(title)
+    if bucket in _GLOBAL_ASSET_BUCKETS:
+        return "*", bucket
     path = _normalize_path(endpoint)
-    return path, dedupe_bucket(title)
+    return path, bucket
 
 
 def canonical_finding_fingerprint(asset: str, title: str, endpoint: str) -> str:

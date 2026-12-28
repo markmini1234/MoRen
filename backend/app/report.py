@@ -660,6 +660,7 @@ def render_ledger_markdown_report(
     kb_fingerprints = 0
     kb_skills = 0
     kb_queries = 0
+    task_ids = [str(t.get("id") or "") for t in tasks if t.get("id")]
     for t in tasks:
         cov = t.get("coverage") or {}
         if isinstance(cov.get("hypotheses"), dict):
@@ -676,6 +677,38 @@ def render_ledger_markdown_report(
         for tool in cov.get("tools") or []:
             if isinstance(tool, dict):
                 kb_rules += len(tool.get("rule_registry") or [])
+
+    if kb_fingerprints == 0 and fingerprints:
+        kb_fingerprints = len(fingerprints)
+
+    if task_ids:
+        try:
+            from .db import fetch_one
+
+            placeholders = ",".join("?" for _ in task_ids)
+            if kb_rules == 0:
+                row = fetch_one(
+                    f"SELECT COUNT(*) AS c FROM tool_executions WHERE task_id IN ({placeholders})",
+                    tuple(task_ids),
+                )
+                kb_rules = int(row["c"]) if row else 0
+            if kb_queries == 0:
+                row = fetch_one(
+                    f"""
+                    SELECT COUNT(*) AS c FROM task_events
+                    WHERE task_id IN ({placeholders})
+                      AND (title LIKE '%知识%' OR detail LIKE '%knowledge_query%' OR payload LIKE '%knowledge_query%')
+                    """,
+                    tuple(task_ids),
+                )
+                kb_queries = int(row["c"]) if row else 0
+            if kb_skills == 0:
+                row = fetch_one(
+                    "SELECT COUNT(*) AS c FROM agent_capabilities WHERE enabled = 1",
+                )
+                kb_skills = int(row["c"]) if row else 0
+        except Exception:
+            pass
 
     L += ["", "## 6.3 知识库使用情况", "", "| 知识来源 | 使用数量 |", "|---|---:|",
           f"| CVE / 漏洞假设匹配 | {kb_hypotheses} |",
