@@ -1880,6 +1880,21 @@ async def _agent_verify_with_retests(
     """静态正文证据之后，按同一条复测链继续：声明式规约、双身份、写回显、反射、HTTP 差分、OOB。"""
 
     evidence = finding.get("evidence") if isinstance(finding.get("evidence"), dict) else {}
+    if (
+        evidence.get("evidence_kind") == "browser"
+        and bool(evidence.get("browser_verify_passed"))
+        and (
+            bool(evidence.get("dialog_observed"))
+            or bool(evidence.get("execution_observed"))
+            or bool(evidence.get("dom_matched"))
+        )
+    ):
+        return {
+            "status": "verified",
+            "validator": "browser-verify",
+            "cwe": "CWE-79" if (evidence.get("dialog_observed") or evidence.get("execution_observed")) else "",
+            "reason": str(evidence.get("verification") or "Playwright 受控浏览器运行时验证通过"),
+        }
     spec_results = evidence.get("assertion_results") if isinstance(evidence, dict) else None
     raw_spec = evidence.get("verification_spec") if isinstance(evidence, dict) else None
     if (
@@ -8991,8 +9006,11 @@ class NativeOrchestrator:
                 "按缺口补查本地知识中枢，返回规则、Playbook、Payload 与验证器线索。\n"
                 "- browser_recon(path?,session?,max_pages?)：受控无头浏览器只读侦察，"
                 "发现 SPA 隐藏路由、运行时 XHR 接口与前端脚本线索。\n"
+                "- browser_verify(path,session?,actions?,expect_dialog?,expect_console?,expect_dom_selector?,expect_dom_text?)："
+                "受控无头浏览器主动验证器，用于真实执行验证 DOM XSS / Reflected XSS / Stored XSS / CSP 拦截 / SPA 隐藏路由"
+                "（path 支持 /#/search?q=... 等 hash 路由）；验证通过后立即调用 report_finding 可自动晋升已确认。\n"
                 "- dependency_audit(dependencies?,package_json?,js_text?)：对侦察到的 package.json "
-                "或前端 JS 文本做只读组件版本与 CVE 匹配。\n"
+                "或前端 JS 文本做只读组件版本与 CVE 匹配；命中漏洞依赖后务必立即调用 report_finding 登记！\n"
                 "- verify_spec(title,probe,assertions,baseline?,follow_up_read?,cwe?,category?)："
                 "声明式严谨验证引擎。对高价值线索构造「对照组 baseline + 实验组 probe + 可选写后回读/第2步验真 + 客观断言」，"
                 "支持在 baseline/probe 用 extract（如 {\"token\":\"json:authentication.token\"}）提取动态变量并在后续步骤用 {{token}} 复用。"
@@ -9270,6 +9288,7 @@ class NativeOrchestrator:
             passes_done = 1
             steering_passes = 0
             queued_passes = 0
+            focused_domains: set[str] = set()
             while True:
                 elapsed = time.monotonic() - started_ts
                 remaining: int | None = None
@@ -9380,17 +9399,30 @@ class NativeOrchestrator:
                 untouched_items = [
                     d for d in ledger["domains"] if d["status"] in {"untouched", "partial"}
                 ]
+                # 轮间防重复聚焦同一域：优先挑选尚未聚焦过的域，按发现数最少排序
+                fresh_items = [d for d in untouched_items if d["id"] not in focused_domains]
+                ranked_items = sorted(
+                    fresh_items or untouched_items or ledger["domains"],
+                    key=lambda d: (
+                        0 if d["status"] == "untouched" else (1 if d["status"] == "partial" else 2),
+                        d["finding_count"],
+                        d["traffic_hits"],
+                    ),
+                )
+                target_items = ranked_items[:3]
+                for d in target_items:
+                    focused_domains.add(d["id"])
                 missing = _missing_codex_domains(task_id, endpoints)
                 if not untouched_items and not leads and not missing and not challenge_names:
                     stop_reason = "covered"
                     break
                 focus = (
-                    ", ".join(d["id"] for d in untouched_items[:4])
+                    ", ".join(d["id"] for d in target_items)
                     or (", ".join(missing) if missing else "链式深挖与补证")
                 )
                 ledger_lines = "\n".join(
-                    f"  - [{d['status']}] {d['label']}：{d['suggested_next']}"
-                    for d in untouched_items[:6]
+                    f"  - [{d['status']}] {d['label']}（当前发现 {d['finding_count']} 条）：{d['suggested_next']}"
+                    for d in target_items
                 )
                 lead_lines = "\n".join(
                     f"  - ({lead['kind']}) {lead['action']}"

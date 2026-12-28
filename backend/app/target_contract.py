@@ -285,20 +285,20 @@ def compute_domain_coverage_ledger(
         f_hits = sum(1 for b in finding_blobs if any(h in b for h in f_hints))
         c_hits = sum(1 for p in contract_paths if any(h in p for h in p_hints))
 
-        if did == "client_frontend" and "browser-recon" in tool_ids:
+        if did == "client_frontend" and ("browser-verify" in tool_ids or "browser-recon" in tool_ids):
             t_hits += 4
         if did == "dependency_config" and "dependency-audit" in tool_ids:
-            t_hits += 4
+            t_hits += 6
 
-        if did == "client_frontend" and "browser-recon" not in tool_ids and f_hits == 0:
+        if did == "client_frontend" and "browser-verify" not in tool_ids and f_hits == 0:
             status = "untouched" if t_hits == 0 else "partial"
             (untouched if status == "untouched" else partial).append(did)
         elif did == "dependency_config" and "dependency-audit" not in tool_ids and f_hits == 0:
             status = "untouched" if t_hits == 0 else "partial"
             (untouched if status == "untouched" else partial).append(did)
-        elif f_hits >= 1 or t_hits >= 4:
+        elif f_hits >= 2 or (f_hits >= 1 and t_hits >= 12) or t_hits >= 20:
             status = "covered"
-        elif t_hits >= 1:
+        elif t_hits >= 1 or f_hits >= 1:
             status = "partial"
             partial.append(did)
         else:

@@ -83,6 +83,7 @@ def _task() -> dict[str, Any]:
 _SESSIONS: dict[str, dict[str, Any]] = {}
 _SESSION_SEQ = [0]
 _VERIFIED_SPECS: dict[str, dict[str, Any]] = {}
+_VERIFIED_BROWSER: dict[str, dict[str, Any]] = {}
 
 DEFAULT_BROWSER_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -440,6 +441,49 @@ def _tool_defs() -> list[dict[str, Any]]:
                         "description": "最多访问同源 SPA 路由数（1-5，默认 3）",
                     },
                 },
+            },
+        },
+        {
+            "name": "browser_verify",
+            "description": (
+                "受控无头浏览器主动验证器（Playwright）：用于真实验证 DOM XSS、Reflected/Stored XSS、"
+                "CSP 拦截与 SPA 隐藏路由/前端交互。强制限制在授权范围内（拦截所有外站请求），"
+                "捕获真实弹窗（dialog）、JS 执行标记、CSP 违规与 DOM 特征；验证通过后紧接着调用 report_finding 可自动晋升已确认。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "站内路径（支持查询串与 SPA # hash 路由，如 /#/search?q=...）",
+                    },
+                    "session": {
+                        "type": "string",
+                        "description": "可选会话标识（auth:<id> 或 login 返回的 session）",
+                    },
+                    "actions": {
+                        "type": "array",
+                        "description": "可选轻交互步骤（最多 4 步）：[{type:'fill'|'click'|'press'|'wait', selector?, value?, ms?}]",
+                        "items": {"type": "object"},
+                    },
+                    "expect_dialog": {
+                        "type": "boolean",
+                        "description": "是否期望触发浏览器 alert/confirm/prompt 弹窗（验证 XSS 执行）",
+                    },
+                    "expect_console": {
+                        "type": "string",
+                        "description": "期望浏览器 console 日志中包含的子串",
+                    },
+                    "expect_dom_selector": {
+                        "type": "string",
+                        "description": "期望渲染后 DOM 中匹配的 CSS 选择器",
+                    },
+                    "expect_dom_text": {
+                        "type": "string",
+                        "description": "期望渲染后页面可见文本中包含的子串",
+                    },
+                },
+                "required": ["path"],
             },
         },
         {
@@ -1672,20 +1716,31 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     matched = row
                     break
         matched_status = int(matched.get("response_status") or 0) if matched else 0
+        browser_ev = _VERIFIED_BROWSER.get(match_path)
+        title_lower = str(args.get("title") or "").lower()
+        if browser_ev is None and any(k in title_lower for k in ("xss", "dom", "csp", "clickjack", "spa", "跨站", "路由")):
+            browser_ev = _VERIFIED_BROWSER.get("__latest__")
         non_web_tools = [
             ex
             for ex in list_tool_executions(task_id)
             if ex.get("status") == "COMPLETED"
-            and ex.get("tool_id") in {"sandbox-exec", "browser-recon", "dependency-audit"}
+            and ex.get("tool_id") in {"sandbox-exec", "browser-recon", "browser-verify", "dependency-audit"}
         ]
-        # No tool evidence, no finding：既无匹配到的真实 HTTP 流量（status>0），也无已完成的非 Web 工具执行，拒绝落库
-        if (matched is None or matched_status <= 0) and not non_web_tools:
+        is_non_web_finding = (
+            not endpoint.startswith("/")
+            or any(
+                k in title_lower
+                for k in ("cve", "dependency", "library", "package", "依赖", "供应链", "组件", "xss", "dom", "spa", "source", "源码", "clickjack")
+            )
+        )
+        # No tool evidence, no finding：HTTP 端点必须有真实流量或 browser_verify 证据；非 Web 类发现允许绑定工具执行
+        if (matched is None or matched_status <= 0) and browser_ev is None and not (non_web_tools and is_non_web_finding):
             return {
                 "rejected": True,
                 "blocked": True,
                 "reason": (
-                    "未在当前任务中找到对应端点的真实 HTTP 流量记录或非 Web 工具执行证据，"
-                    "禁止提交无实证支撑的发现；请先调用 probe/login/browser_recon/dependency_audit/sandbox_exec "
+                    "未在当前任务中找到对应端点的真实 HTTP 流量记录或浏览器验证证据，"
+                    "禁止提交无实证支撑的发现；请先调用 probe/verify_spec/browser_verify/dependency_audit "
                     "获取真实响应后再携带 exchange_id 上报。"
                 ),
             }
@@ -1719,7 +1774,14 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 }
         exchange_id = str(matched.get("id") or "") if (matched and matched_status > 0) else ""
         matched_headers = matched.get("response_headers") if (matched and matched_status > 0) else None
-        if matched and matched_status > 0:
+        if browser_ev is not None:
+            evidence = {
+                **browser_ev,
+                "verification": str(args.get("evidence") or browser_ev.get("verification") or ""),
+                "traffic_exchange_id": exchange_id,
+                "engine": "codex",
+            }
+        elif matched and matched_status > 0:
             evidence = {
                 "evidence_kind": "web",
                 "method": matched.get("method", ""),
@@ -1890,6 +1952,63 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             return res
         except ValueError as exc:
             return {"blocked": True, "reason": str(exc)}
+    if name == "browser_verify":
+        from .browser_probe import run_browser_verify
+
+        budget_block = _request_budget_exhausted(task)
+        if budget_block is not None:
+            return budget_block
+        verify_path = str(args.get("path") or "/").strip() or "/"
+        if not verify_path.startswith("/"):
+            verify_path = f"/{verify_path}"
+        browser_headers: dict[str, str] = {}
+        browser_cookies: dict[str, str] = {}
+        session_id = str(args.get("session") or "").strip()
+        if session_id:
+            session = _resolve_session(task, session_id)
+            if not session:
+                return {"error": f"未知 session={session_id}"}
+            browser_headers.update(session.get("headers") or {})
+            browser_cookies.update(session.get("cookies") or {})
+        try:
+            res = asyncio.run(
+                run_browser_verify(
+                    target,
+                    scopes,
+                    path=verify_path,
+                    headers=browser_headers or None,
+                    cookies=browser_cookies or None,
+                    actions=args.get("actions") if isinstance(args.get("actions"), list) else None,
+                    expect_dialog=bool(args.get("expect_dialog")),
+                    expect_console=str(args.get("expect_console") or ""),
+                    expect_dom_selector=str(args.get("expect_dom_selector") or ""),
+                    expect_dom_text=str(args.get("expect_dom_text") or ""),
+                )
+            )
+            if res.get("status") == "completed":
+                record_tool_execution(
+                    task_id=task_id,
+                    tool_id="browser-verify",
+                    tool_name="Playwright Browser Verify",
+                    action_level=2,
+                    status="COMPLETED",
+                    exit_code=0,
+                    output_path="",
+                    finding_count=1 if res.get("verified") else 0,
+                    duration_ms=0,
+                    coverage={
+                        "verified": bool(res.get("verified")),
+                        "dialog_observed": bool(res.get("dialog_observed")),
+                        "csp_violations": len(res.get("csp_violations") or []),
+                    },
+                )
+                if res.get("verified") and isinstance(res.get("evidence"), dict):
+                    norm_key = verify_path.split("?", 1)[0].split("#", 1)[0] or "/"
+                    _VERIFIED_BROWSER[norm_key] = res["evidence"]
+                    _VERIFIED_BROWSER["__latest__"] = res["evidence"]
+            return res
+        except ValueError as exc:
+            return {"blocked": True, "reason": str(exc)}
     if name == "dependency_audit":
         from .js_analysis import extract_js_libraries
         from ..fingerprint_engine import match_product_version
@@ -1979,6 +2098,11 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "dependencies": deduped[:30],
             "vulnerability_matches": matches[:50],
             "match_count": len(matches),
+            "hint": (
+                "已命中已知漏洞依赖，请立即对高危/明确版本命中的 CVE 调用 report_finding 登记入库。"
+                if matches
+                else ""
+            ),
         }
     if name == "verify_spec":
         from ..verification_spec import VerificationSpec, execute_verification_spec

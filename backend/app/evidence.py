@@ -8,6 +8,10 @@ REQUIRED_SOURCE_FIELDS = ("file", "line", "snippet", "verification")
 REQUIRED_BROWSER_FIELDS = ("url", "verification")
 BROWSER_OBSERVATION_FIELDS = (
     "dom_canary_reflected",
+    "dialog_observed",
+    "execution_observed",
+    "csp_violations",
+    "dom_matched",
     "console_errors",
     "headers",
     "routes",

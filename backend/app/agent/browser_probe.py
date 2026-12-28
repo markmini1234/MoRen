@@ -332,3 +332,289 @@ async def run_browser_recon(
         "blocked_requests": blocked_requests,
         "findings": [item.__dict__ for item in findings],
     }
+
+
+async def run_browser_verify(
+    target: str,
+    scopes: list[str],
+    *,
+    path: str = "/",
+    headers: dict[str, str] | None = None,
+    cookies: dict[str, str] | None = None,
+    actions: list[dict[str, Any]] | None = None,
+    expect_dialog: bool = False,
+    expect_console: str = "",
+    expect_dom_selector: str = "",
+    expect_dom_text: str = "",
+    timeout_ms: int = 12000,
+) -> dict[str, Any]:
+    """受控 Playwright 浏览器主动验证器：验证 DOM/Reflected/Stored XSS、CSP 拦截与 SPA 路由。
+
+    安全边界：
+    - 强制校验起始 URL 与全部子请求都在授权 scopes 内，任何外站请求直接在浏览器路由层中止；
+    - 每次验证独立 browser context，用完即销毁；
+    - 仅以真实浏览器运行时信号（dialog / DOM / console / CSP violation）作为客观证据。
+    """
+    if not browser_probe_available():
+        return {
+            "status": "unavailable",
+            "verified": False,
+            "reason": browser_probe_status()["detail"],
+        }
+
+    base = target.rstrip("/")
+    rel = str(path or "/").strip() or "/"
+    if not rel.startswith("/"):
+        rel = f"/{rel}"
+    full_url = f"{base}{rel}"
+    if not target_is_authorized(full_url, scopes):
+        raise ValueError("浏览器验证路径超出授权范围")
+    assert_safe_endpoint(full_url)
+
+    from playwright.async_api import async_playwright
+
+    dialog_messages: list[str] = []
+    console_messages: list[str] = []
+    console_errors: list[str] = []
+    blocked_requests = 0
+    captured_xhr: list[str] = []
+    document_status = 0
+    document_headers: dict[str, str] = {}
+    final_url = full_url
+    csp_violations: list[dict[str, str]] = []
+    execution_observed = False
+    dom_selector_matched = False
+    dom_text_matched = False
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"],
+        )
+        try:
+            context = await browser.new_context(
+                ignore_https_errors=True,
+                extra_http_headers=dict(headers or {}),
+            )
+            try:
+                if cookies:
+                    parsed = urlsplit(base)
+                    cookie_items = [
+                        {
+                            "name": str(k),
+                            "value": str(v),
+                            "url": f"{parsed.scheme}://{parsed.netloc}/",
+                        }
+                        for k, v in cookies.items()
+                        if str(k).strip()
+                    ]
+                    if cookie_items:
+                        await context.add_cookies(cookie_items)
+
+                await context.add_init_script(
+                    """
+                    window.__aipentest_exec = false;
+                    window.__aipentest_csp_violations = [];
+                    document.addEventListener('securitypolicyviolation', (e) => {
+                      window.__aipentest_csp_violations.push({
+                        directive: String(e.violatedDirective || ''),
+                        blockedURI: String(e.blockedURI || ''),
+                        effectiveDirective: String(e.effectiveDirective || '')
+                      });
+                    });
+                    """
+                )
+
+                async def _route_guard(route: Any) -> None:
+                    nonlocal blocked_requests
+                    req = route.request
+                    req_url = str(req.url)
+                    if req_url.startswith(("data:", "blob:", "about:", "javascript:")):
+                        await route.continue_()
+                        return
+                    if not target_is_authorized(req_url, scopes):
+                        blocked_requests += 1
+                        await route.abort("blockedbyclient")
+                        return
+                    try:
+                        assert_safe_endpoint(req_url)
+                    except ValueError:
+                        blocked_requests += 1
+                        await route.abort("blockedbyclient")
+                        return
+                    if req.resource_type in {"xhr", "fetch"} and len(captured_xhr) < 30:
+                        norm = _normalize_same_origin_path(base, req_url)
+                        if norm and norm not in captured_xhr:
+                            captured_xhr.append(norm)
+                    await route.continue_()
+
+                await context.route("**/*", _route_guard)
+                page = await context.new_page()
+
+                async def _on_dialog(dialog: Any) -> None:
+                    if len(dialog_messages) < 10:
+                        dialog_messages.append(f"{dialog.type}:{dialog.message}")
+                    try:
+                        await dialog.dismiss()
+                    except Exception:
+                        pass
+
+                page.on("dialog", _on_dialog)
+                page.on(
+                    "console",
+                    lambda msg: (
+                        console_messages.append(f"{msg.type}:{msg.text[:300]}")
+                        if len(console_messages) < 40
+                        else None,
+                        console_errors.append(str(msg.text)[:300])
+                        if msg.type == "error" and len(console_errors) < MAX_CONSOLE_ERRORS
+                        else None,
+                    ),
+                )
+
+                response = await page.goto(
+                    full_url, wait_until="networkidle", timeout=timeout_ms
+                )
+                if response is not None:
+                    document_status = int(response.status)
+                    document_headers = dict(await response.all_headers())
+
+                # 受控轻交互（最多 4 步：fill / click / press / wait）
+                for act in (actions or [])[:4]:
+                    if not isinstance(act, dict):
+                        continue
+                    kind = str(act.get("type") or "").lower()
+                    selector = str(act.get("selector") or "").strip()
+                    value = str(act.get("value") or "")
+                    try:
+                        if kind == "fill" and selector:
+                            await page.locator(selector).first.fill(value, timeout=4000)
+                        elif kind == "click" and selector:
+                            await page.locator(selector).first.click(timeout=4000)
+                        elif kind == "press" and selector:
+                            await page.locator(selector).first.press(value or "Enter", timeout=4000)
+                        elif kind == "wait":
+                            wait_ms = max(100, min(int(act.get("ms") or 600), 3000))
+                            await page.wait_for_timeout(wait_ms)
+                    except Exception:
+                        continue
+
+                await page.wait_for_timeout(500)
+                final_url = str(page.url or full_url)
+
+                try:
+                    execution_observed = bool(await page.evaluate("Boolean(window.__aipentest_exec)"))
+                except Exception:
+                    execution_observed = False
+                try:
+                    raw_csp = await page.evaluate("window.__aipentest_csp_violations || []")
+                    if isinstance(raw_csp, list):
+                        csp_violations = [
+                            {
+                                "directive": str(item.get("directive") or ""),
+                                "blockedURI": str(item.get("blockedURI") or ""),
+                            }
+                            for item in raw_csp[:10]
+                            if isinstance(item, dict)
+                        ]
+                except Exception:
+                    csp_violations = []
+
+                if expect_dom_selector.strip():
+                    try:
+                        cnt = await page.locator(expect_dom_selector.strip()).count()
+                        dom_selector_matched = cnt > 0
+                    except Exception:
+                        dom_selector_matched = False
+
+                if expect_dom_text.strip():
+                    try:
+                        body_text = (await page.inner_text("body"))[:100_000]
+                        dom_text_matched = expect_dom_text.strip() in body_text
+                    except Exception:
+                        dom_text_matched = False
+            finally:
+                await context.close()
+        finally:
+            await browser.close()
+
+    dialog_observed = len(dialog_messages) > 0
+    console_matched = bool(
+        expect_console.strip()
+        and any(expect_console.strip() in m for m in console_messages)
+    )
+
+    checks: list[tuple[str, bool, str]] = []
+    if expect_dialog:
+        checks.append(
+            ("dialog", dialog_observed, f"弹窗触发={'是' if dialog_observed else '否'} {dialog_messages[:3]}")
+        )
+    if expect_console.strip():
+        checks.append(
+            ("console", console_matched, f"Console 命中 {expect_console[:40]!r}={'是' if console_matched else '否'}")
+        )
+    if expect_dom_selector.strip():
+        checks.append(
+            ("dom_selector", dom_selector_matched, f"DOM 选择器 {expect_dom_selector[:50]!r} 命中={'是' if dom_selector_matched else '否'}")
+        )
+    if expect_dom_text.strip():
+        checks.append(
+            ("dom_text", dom_text_matched, f"页面文本命中 {expect_dom_text[:40]!r}={'是' if dom_text_matched else '否'}")
+        )
+
+    if checks:
+        verified = all(ok for _, ok, _ in checks)
+    else:
+        verified = dialog_observed or execution_observed
+
+    summary_parts = [detail for _, _, detail in checks]
+    if dialog_observed and not expect_dialog:
+        summary_parts.append(f"捕获真实浏览器弹窗：{dialog_messages[:3]}")
+    if execution_observed:
+        summary_parts.append("捕获真实浏览器 JS 执行标记")
+    if csp_violations and not verified:
+        summary_parts.append(f"载荷被浏览器 CSP 拦截：{csp_violations[:2]}")
+
+    verification_text = (
+        "；".join(summary_parts)
+        if summary_parts
+        else (
+            "浏览器验证通过"
+            if verified
+            else "浏览器加载完成，但未观测到预期弹窗/JS 执行/DOM 特征"
+        )
+    )
+
+    evidence = {
+        "evidence_kind": "browser",
+        "url": final_url,
+        "status": document_status,
+        "headers": document_headers,
+        "dialog_observed": dialog_observed,
+        "dialog_messages": dialog_messages[:5],
+        "execution_observed": execution_observed,
+        "csp_violations": csp_violations,
+        "dom_matched": dom_selector_matched or dom_text_matched,
+        "console_errors": console_errors[:10],
+        "endpoints": captured_xhr[:20],
+        "verification": verification_text,
+        "browser_verify_passed": verified,
+    }
+
+    return {
+        "status": "completed",
+        "verified": verified,
+        "final_url": final_url,
+        "document_status": document_status,
+        "dialog_observed": dialog_observed,
+        "dialog_messages": dialog_messages[:5],
+        "execution_observed": execution_observed,
+        "csp_violations": csp_violations,
+        "dom_selector_matched": dom_selector_matched,
+        "dom_text_matched": dom_text_matched,
+        "console_matched": console_matched,
+        "captured_xhr": captured_xhr[:20],
+        "blocked_requests": blocked_requests,
+        "verification": verification_text,
+        "evidence": evidence,
+    }

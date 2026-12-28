@@ -253,3 +253,61 @@ def test_coverage_ledger_chain_leads_and_naming_dedupe() -> None:
     norm = normalize_finding_titles("JWT 签名绕过 — 接受 alg=none 未签名伪造令牌", endpoint="/api/Users")
     assert norm["title_zh"] == "JWT 认证绕过 — 接受 alg=none 未签名伪造令牌"
     assert norm["title_zh"].count("—") == 1
+
+
+def test_browser_verify_promotion_and_null_byte_dedupe() -> None:
+    import asyncio
+    from app.agent.codex_mcp_server import _tool_defs
+    from app.agent.orchestrator import _agent_verify_with_retests
+    from app.evidence import validate_confirmation_evidence
+    from app.finding_dedupe import canonical_finding_fingerprint
+
+    # 1. MCP 工具列表必须包含 browser_verify
+    names = [item["name"] for item in _tool_defs()]
+    assert "browser_verify" in names
+
+    # 2. %2500.pdf 空字节后缀归一化为同一指纹
+    fp1 = canonical_finding_fingerprint(
+        "http://localhost:3000",
+        "文件扩展名白名单绕过 — 双重编码空字节读取备份文件",
+        "/ftp/coupons_2013.md.bak%2500.pdf",
+    )
+    fp2 = canonical_finding_fingerprint(
+        "http://localhost:3000",
+        "文件扩展名白名单绕过 — 双重编码空字节读取备份文件",
+        "/ftp/coupons_2013.md.bak",
+    )
+    assert fp1 == fp2
+
+    # 3. browser_verify 产出的证据满足 evidence.py 门禁并在 _agent_verify_with_retests 直接通过
+    browser_evidence = {
+        "evidence_kind": "browser",
+        "url": "http://localhost:3000/#/search?q=%3Ciframe%20src%3D%22javascript:alert(1)%22%3E",
+        "status": 200,
+        "headers": {"content-type": "text/html"},
+        "dialog_observed": True,
+        "dialog_messages": ["alert:1"],
+        "execution_observed": False,
+        "csp_violations": [],
+        "dom_matched": False,
+        "verification": "弹窗触发=是 ['alert:1']",
+        "browser_verify_passed": True,
+    }
+    validate_confirmation_evidence(browser_evidence)
+    verdict = asyncio.run(
+        _agent_verify_with_retests(
+            None,
+            finding={
+                "id": "f_xss",
+                "title": "DOM XSS",
+                "endpoint": "/#/search",
+                "evidence": browser_evidence,
+            },
+            matches=[],
+            identities={},
+            target="http://localhost:3000",
+        )
+    )
+    assert verdict["status"] == "verified"
+    assert verdict["validator"] == "browser-verify"
+    assert verdict["cwe"] == "CWE-79"

@@ -172,6 +172,8 @@ def _normalize_path(endpoint: str) -> str:
         head = re.match(r"^[^\s，,、和]+", text)
         path = head.group(0) if head else text
     path = path.split("?", 1)[0].split("#", 1)[0]
+    # 剥离空字节绕过后缀（如 /ftp/coupons_2013.md.bak%2500.pdf -> /ftp/coupons_2013.md.bak）
+    path = re.sub(r"(?:%2500|%00).*$", "", path, flags=re.IGNORECASE)
     path = _TRAILING_NOISE.sub("", path).strip()
     if not path.startswith("/"):
         # 主机:端口/协议 这类非 HTTP 路径（Nmap 端口发现）保持原样。
