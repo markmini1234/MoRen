@@ -2417,6 +2417,12 @@ def build_agent_capability_context(
         decoded["scope_source"] = row["scope_source"]
         capabilities.append(decoded)
     haystack = context_text.lower()
+    try:
+        from .learning_engine import capability_feedback_weights
+
+        feedback_weights = capability_feedback_weights()
+    except Exception:
+        feedback_weights = {}
     scored: list[tuple[int, int, dict[str, Any], list[str]]] = []
     for capability in capabilities:
         content = capability["content"]
@@ -2473,6 +2479,16 @@ def build_agent_capability_context(
         else:
             score += sum(4 for keyword in keywords if keyword.lower() in haystack)
         score += 1 if capability["category"] in {"治理", "验证", "可靠性"} else 0
+        if feedback_weights:
+            cap_text = f"{capability['id']} {capability['category']} {' '.join(keywords)}".lower()
+            fb_delta = sum(
+                w for cat_key, w in feedback_weights.items()
+                if cat_key and cat_key in cap_text
+            )
+            if fb_delta:
+                clamped = max(-6, min(10, fb_delta))
+                score += clamped
+                reasons.append(f"feedback:{clamped:+d}")
         scored.append((score, priority, capability, reasons))
     scored.sort(
         key=lambda item: (item[0], item[1], item[2]["name"]),

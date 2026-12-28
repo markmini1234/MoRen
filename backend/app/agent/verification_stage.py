@@ -100,12 +100,19 @@ def apply_evidence_verification(
             if isinstance(independent_replay, dict)
             else {}
         )
+        spec_required = isinstance(evidence.get("verification_spec"), dict)
+        spec_results = evidence.get("assertion_results")
+        spec_allowed = (
+            not spec_required
+            or (isinstance(spec_results, dict) and bool(spec_results.get("passed")))
+        )
         can_confirm = (
             submitted_gate
             and proposed_status == "CONFIRMED"
             and validation["allowed"]
             and semantic_validation["allowed"]
             and replay_allowed
+            and spec_allowed
         )
         target_status = "CONFIRMED" if can_confirm else "NEEDS_REVIEW"
         reason = ""

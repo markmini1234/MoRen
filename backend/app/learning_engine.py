@@ -311,3 +311,33 @@ def list_learning_records(
         (*params, limit),
     )
     return [_decode_learning_record(row) for row in rows]
+
+
+
+def capability_feedback_weights() -> dict[str, int]:
+    """根据历史 CONFIRMED / FALSE_POSITIVE 反馈计算分类加权（范围 [-6, +10]），供技能排序闭环使用。"""
+    try:
+        from .db import fetch_all
+
+        rows = fetch_all(
+            """
+            SELECT LOWER(category) AS cat, status, COUNT(*) AS c
+            FROM findings
+            WHERE status IN ('CONFIRMED', 'FALSE_POSITIVE')
+            GROUP BY LOWER(category), status
+            """
+        )
+    except Exception:
+        return {}
+    stats: dict[str, dict[str, int]] = {}
+    for row in rows:
+        cat = str(row.get("cat") or "").strip()
+        if not cat:
+            continue
+        bucket = stats.setdefault(cat, {"CONFIRMED": 0, "FALSE_POSITIVE": 0})
+        bucket[str(row["status"])] = int(row["c"] or 0)
+    weights: dict[str, int] = {}
+    for cat, counts in stats.items():
+        delta = counts["CONFIRMED"] * 2 - counts["FALSE_POSITIVE"] * 3
+        weights[cat] = max(-6, min(10, delta))
+    return weights

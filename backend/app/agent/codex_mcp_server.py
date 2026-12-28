@@ -470,6 +470,27 @@ def _tool_defs() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "verify_spec",
+            "description": "受控执行声明式最小影响验证规约（Baseline 对照组 + Probe 实验组 + 可选写后回读 + 客观机检断言）。所有请求均过范围/审批/预算门禁；全部断言通过时返回 verified=true 与可确认证据，未通过时返回具体反证供修正假设。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "cwe": {"type": "string"},
+                    "category": {"type": "string"},
+                    "baseline": {"type": "object", "description": "可选对照组请求 {method, path, query, headers, body, session}"},
+                    "probe": {"type": "object", "description": "必填实验请求 {method, path, query, headers, body, session}"},
+                    "follow_up_read": {"type": "object", "description": "可选写后回读请求"},
+                    "assertions": {
+                        "type": "array",
+                        "description": "客观机检断言列表，op 支持 status_in / status_diff_from_baseline / json_field_equals / json_field_present / body_equals_baseline / body_diff_from_baseline / body_contains / header_contains / follow_up_changed",
+                        "items": {"type": "object"},
+                    },
+                },
+                "required": ["title", "probe", "assertions"],
+            },
+        },
+        {
             "name": "get_state",
             "description": "读取当前任务已记录的端点、发现、会话与沙箱运行摘要。",
             "inputSchema": {"type": "object", "properties": {}},
@@ -1913,6 +1934,55 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "vulnerability_matches": matches[:50],
             "match_count": len(matches),
         }
+    if name == "verify_spec":
+        from ..verification_spec import VerificationSpec, execute_verification_spec
+
+        budget_block = _request_budget_exhausted(task)
+        if budget_block is not None:
+            return budget_block
+        try:
+            spec = VerificationSpec(**args)
+        except Exception as exc:
+            return {"verified": False, "blocked": True, "reason": f"验证规约校验失败：{exc}"}
+
+        def _guard_spec(planned: PlannedProbe, hdrs: dict[str, str]) -> tuple[bool, dict[str, Any] | None]:
+            return evaluate_http_probe_guard(task, planned, extra_headers=hdrs)
+
+        def _record_spec(req: Any, resp: Any) -> str:
+            ex = record_traffic_exchange(
+                task_id=task_id,
+                organization_id=task["organization_id"],
+                tool_id="codex",
+                method=resp.method,
+                url=resp.url,
+                request_headers=req.headers,
+                request_body=(
+                    json.dumps(req.body, ensure_ascii=False)
+                    if isinstance(req.body, dict)
+                    else str(req.body or "")
+                ),
+                response_status=resp.status,
+                response_headers=resp.headers,
+                response_body=resp.body_text.encode("utf-8", errors="replace"),
+                response_truncated=False,
+                duration_ms=0,
+                content_type=resp.headers.get("content-type", ""),
+            )
+            return str(ex["id"])
+
+        async def _run_spec() -> dict[str, Any]:
+            async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
+                return await execute_verification_spec(
+                    spec,
+                    target=target,
+                    scopes=scopes,
+                    client=client,
+                    session_resolver=lambda sid: _resolve_session(task, sid),
+                    guard_fn=_guard_spec,
+                    record_fn=_record_spec,
+                )
+
+        return asyncio.run(_run_spec())
     if name == "get_state":
         traffic = _codex_traffic(task_id)
         findings = [
@@ -1968,6 +2038,7 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "sandbox_runs": sandbox_runs,
             "waf": (task.get("coverage") or {}).get("waf") or {},
             "honeypot": (task.get("coverage") or {}).get("honeypot") or {},
+            "target_contract": (task.get("coverage") or {}).get("target_contract") or {},
             "findings": [
                 {
                     "title": f.get("title"),

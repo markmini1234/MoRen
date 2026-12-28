@@ -8,6 +8,7 @@ import httpx
 
 from .agent.browser_probe import browser_probe_available, run_browser_recon
 from .agent.scanner import run_recon
+from .target_contract import build_target_contract
 from .api_recon import run_static_api_recon
 from .domain_recon import discover_domain_surface
 from .fingerprint_engine import sync_task_fingerprints_state
@@ -382,6 +383,13 @@ async def run_recon_pipeline(
     except (httpx.HTTPError, RuntimeError, ValueError) as exc:
         limitations.append(f"主动路径发现失败：{exc}")
         coverage["path_recon"] = {"enabled": True, "status": "failed", "error": str(exc)}
+    coverage["target_contract"] = build_target_contract(
+        target=target,
+        api_operations=list(api_result.get("operations") or []),
+        discovered_paths=[*discovered_paths, *(api_result.get("endpoints") or [])],
+        browser_endpoints=list(browser_result.get("endpoints") or []),
+        auth_profiles=auth_profiles,
+    )
     waf_info, honeypot_info = assess_recon_protection(
         base.base,
         recon_pages,
