@@ -1,0 +1,33 @@
+name: "Usage Feedback / 使用体验与优点分享"
+description: "分享使用感受、觉得好用的亮点、实战效果或整体改进建议"
+title: "[Feedback]: "
+labels: ["feedback"]
+body:
+  - type: textarea
+    id: highlights
+    attributes:
+      label: "哪些功能对你最有帮助？ / What worked well?"
+      description: "欢迎告诉我们你最喜欢或最实用的设计，帮助我们保持优势。"
+    validations:
+      required: false
+
+  - type: textarea
+    id: improvements
+    attributes:
+      label: "哪些地方还可以做得更好？ / What could be improved?"
+      description: "从安装部署、界面易用性到报告质量，任何建议都欢迎。"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: rating
+    attributes:
+      label: "整体体验评分 / Overall Experience"
+      options:
+        - "5 - 非常满意"
+        - "4 - 比较满意"
+        - "3 - 一般，有明显改进空间"
+        - "2 - 体验欠佳"
+        - "1 - 无法正常使用"
+    validations:
+      required: false

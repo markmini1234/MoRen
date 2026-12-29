@@ -1,0 +1,47 @@
+name: "Bug Report / 问题反馈"
+description: "报告运行报错、界面异常或功能缺陷（支持粘贴本地脱敏诊断信息）"
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请确认**不要包含**真实目标 URL、内网 IP、API Key、Cookie 或敏感业务数据。
+        你可以在平台「帮助文档 → 脱敏诊断与社区反馈」一键生成脱敏环境信息并粘贴到下方。
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: "问题现象 / What happened?"
+      description: "简要描述你遇到的报错或异常行为。"
+      placeholder: "例如：点击任务列表某条记录后页面报错..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: "复现步骤 / Steps to reproduce"
+      placeholder: |
+        1. 选择授权单位 / 引擎...
+        2. 执行操作...
+        3. 观察到异常...
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: "脱敏诊断信息 / Redacted Diagnostics"
+      description: "在平台「帮助文档」页面点击「生成脱敏诊断信息」复制后粘贴至此。"
+      render: markdown
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: "脱敏日志或截图 / Scrubbed Logs or Screenshots"
+      description: "如有报错堆栈或界面截图，请先确认已脱敏后再粘贴。"
+    validations:
+      required: false

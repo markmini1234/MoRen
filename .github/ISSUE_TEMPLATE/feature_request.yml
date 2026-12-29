@@ -1,0 +1,34 @@
+name: "Feature Request / 功能建议"
+description: "提出新能力、协议支持、界面交互或工作流改进建议"
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: "使用场景与痛点 / Problem & Motivation"
+      description: "描述你在什么场景下遇到了什么不便，或希望平台新增什么能力。"
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: "期望方案 / Proposed Solution"
+      description: "你期望的交互方式、接口或行为。"
+    validations:
+      required: false
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: "所属模块 / Area"
+      options:
+        - "Agent 编排与验证能力"
+        - "技能与提示词管理"
+        - "成果与报告输出"
+        - "知识中枢与指纹"
+        - "前端 UI / 多语言 / 交互"
+        - "部署与文档"
+    validations:
+      required: true

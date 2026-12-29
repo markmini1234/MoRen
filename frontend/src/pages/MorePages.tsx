@@ -557,6 +557,40 @@ export function InventoryContent({
 export function HelpPage() {
   const { t } = useI18n();
   const origin = window.location.origin;
+  const [diagText, setDiagText] = useState("");
+  const [diagBusy, setDiagBusy] = useState(false);
+  const [diagCopied, setDiagCopied] = useState(false);
+  const [diagError, setDiagError] = useState("");
+
+  async function generateDiagnostics() {
+    setDiagBusy(true);
+    setDiagError("");
+    setDiagCopied(false);
+    try {
+      const data = await api<{ markdown: string }>("/api/system/diagnostics");
+      setDiagText(data.markdown);
+    } catch (caught) {
+      setDiagError(
+        caught instanceof Error
+          ? caught.message
+          : t("脱敏诊断信息生成失败", "Failed to generate diagnostics"),
+      );
+    } finally {
+      setDiagBusy(false);
+    }
+  }
+
+  async function copyDiagnostics() {
+    if (!diagText) return;
+    try {
+      await navigator.clipboard.writeText(diagText);
+      setDiagCopied(true);
+      window.setTimeout(() => setDiagCopied(false), 1800);
+    } catch {
+      setDiagError(t("复制失败，请手动全选复制。", "Copy failed; please copy manually."));
+    }
+  }
+
   return (
     <div className="page-shell animate-in">
       <PageHeader
@@ -641,7 +675,7 @@ export function HelpPage() {
           </section>
           <section className="panel footprint-card">
             <span className="eyebrow">INTERFACES</span>
-            <h3>本地开发入口</h3>
+            <h3>{t("本地开发入口", "Local Interfaces")}</h3>
             <div>
               <span>Web UI</span>
               <code>{origin}</code>
@@ -654,6 +688,57 @@ export function HelpPage() {
               <span>SSE</span>
               <code>/api/tasks/:id/events/stream</code>
             </div>
+          </section>
+
+          <section className="panel footprint-card">
+            <span className="eyebrow">DIAGNOSTICS & PRIVACY</span>
+            <h3>{t("脱敏诊断与社区反馈", "Redacted Diagnostics & Feedback")}</h3>
+            <p style={{ fontSize: 13, opacity: 0.82, lineHeight: 1.55, margin: "6px 0 10px" }}>
+              {t(
+                "本平台默认零遥测、零静默上报。点击下方按钮仅在本地生成脱敏环境信息（已剔除目标 URL、IP、密钥与本地路径），由你亲自检查后再决定是否粘贴到 GitHub Issue。",
+                "Zero telemetry and zero silent outbound reporting. Generate a local redacted summary (stripped of URLs, IPs, keys, and local paths) to inspect before pasting into a GitHub Issue.",
+              )}
+            </p>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
+              <button
+                className="btn btn-gold btn-small"
+                type="button"
+                disabled={diagBusy}
+                onClick={() => void generateDiagnostics()}
+              >
+                {diagBusy
+                  ? t("生成中…", "Generating…")
+                  : t("生成脱敏诊断信息", "Generate Diagnostics")}
+              </button>
+              {diagText && (
+                <button
+                  className="btn btn-ghost btn-small"
+                  type="button"
+                  onClick={() => void copyDiagnostics()}
+                >
+                  {diagCopied ? t("已复制", "Copied") : t("复制 Markdown", "Copy Markdown")}
+                </button>
+              )}
+            </div>
+            {diagError && <small className="form-error">{diagError}</small>}
+            {diagText && (
+              <textarea
+                readOnly
+                rows={9}
+                value={diagText}
+                style={{
+                  width: "100%",
+                  fontFamily: "var(--font-mono, monospace)",
+                  fontSize: 12,
+                  padding: 8,
+                  borderRadius: 8,
+                  border: "1px solid var(--border-subtle, rgba(128,128,128,0.25))",
+                  background: "var(--surface-2, transparent)",
+                  color: "inherit",
+                  resize: "vertical",
+                }}
+              />
+            )}
           </section>
         </aside>
       </div>

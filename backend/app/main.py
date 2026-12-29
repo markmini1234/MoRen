@@ -2454,6 +2454,83 @@ async def get_database_status() -> dict[str, Any]:
     }
 
 
+def _scrub_diagnostic_text(raw: str) -> str:
+    import re
+
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    text = re.sub(r"https?://[^\s'\"<>]+", "<redacted-url>", text, flags=re.IGNORECASE)
+    text = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b", "<redacted-ip>", text)
+    text = re.sub(r"(?:/Users/|/home/|C:\\\\Users\\\\)[^\s'\"<>:,;)]+", "<redacted-path>", text)
+    text = re.sub(r"(?i)\b(bearer|token|api[_-]?key|secret|password)\s*[:=]\s*[^\s,;]+", r"\1=<redacted>", text)
+    return text[:240]
+
+
+@app.get("/api/system/diagnostics")
+async def get_system_diagnostics() -> dict[str, Any]:
+    """生成本地脱敏诊断报告（纯只读、零外联，不含任何目标、密钥或本地路径）。"""
+    import platform as py_platform
+    import shutil as py_shutil
+    from .agent.browser_probe import browser_probe_available
+    from .agent.codex_cli import resolve_codex_binary
+    from .db import fetch_all as db_fetch_all
+
+    status_rows = db_fetch_all(
+        "SELECT status, COUNT(*) AS count FROM tasks GROUP BY status"
+    )
+    task_counts = {str(r["status"]): int(r["count"] or 0) for r in status_rows}
+    failed_rows = db_fetch_all(
+        "SELECT engine, error FROM tasks WHERE status = 'FAILED' AND error != '' "
+        "ORDER BY created_at DESC LIMIT 5"
+    )
+    recent_errors = [
+        {
+            "engine": str(r.get("engine") or "native"),
+            "error": _scrub_diagnostic_text(str(r.get("error") or "")),
+        }
+        for r in failed_rows
+    ]
+    runtime = {
+        "docker": bool(py_shutil.which("docker")),
+        "playwright": bool(browser_probe_available()),
+        "codex_cli": bool(resolve_codex_binary()),
+        "semgrep": bool(tool_available("semgrep")),
+        "nuclei": bool(tool_available("nuclei")),
+        "nmap": bool(tool_available("nmap")),
+    }
+    schema_cur = schema_version(config.db_path)
+    os_info = f"{py_platform.system()} {py_platform.release()} ({py_platform.machine()})"
+    py_ver = py_platform.python_version()
+    lines = [
+        "### Environment Diagnostics (Redacted / Zero-Telemetry)",
+        f"- **Platform Version**: `0.1.0`",
+        f"- **OS**: `{os_info}`",
+        f"- **Python**: `{py_ver}`",
+        f"- **DB Schema**: `v{schema_cur} / v{LATEST_SCHEMA_VERSION}`",
+        "- **Runtime Capabilities**: "
+        + ", ".join(f"`{k}={'ok' if v else 'missing'}`" for k, v in runtime.items()),
+        "- **Task Counts**: "
+        + (", ".join(f"`{k}={v}`" for k, v in sorted(task_counts.items())) or "`none`"),
+    ]
+    if recent_errors:
+        lines.append("- **Recent Scrubbed Errors**:")
+        for item in recent_errors:
+            lines.append(f"  - `[{item['engine']}]` {item['error']}")
+    markdown = "\n".join(lines)
+    return {
+        "platform_version": "0.1.0",
+        "os": os_info,
+        "python_version": py_ver,
+        "schema_version": schema_cur,
+        "latest_schema_version": LATEST_SCHEMA_VERSION,
+        "runtime": runtime,
+        "task_counts": task_counts,
+        "recent_errors": recent_errors,
+        "markdown": markdown,
+    }
+
+
 @app.get("/api/system/backups")
 async def get_backups() -> list[dict[str, Any]]:
     return list_backups()
