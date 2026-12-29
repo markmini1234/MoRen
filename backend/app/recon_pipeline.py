@@ -12,7 +12,8 @@ from .target_contract import build_target_contract
 from .api_recon import run_static_api_recon
 from .domain_recon import discover_domain_surface
 from .fingerprint_engine import sync_task_fingerprints_state
-from .honeypot import assess_recon_surface
+from .honeypot import assess_recon_surface, quarantine_policy
+from .netguard import quarantine_endpoint
 from .hypothesis_engine import build_task_hypotheses
 from .learning_engine import build_task_learning
 from .path_recon import MAX_PATH_PROBES, discover_paths
@@ -23,6 +24,7 @@ from .store import (
     add_exploration_edge,
     build_task_graph,
     update_task,
+    update_asset_risk,
     upsert_exploration_node,
 )
 from .waf import detect_waf, waf_label
@@ -232,7 +234,11 @@ def assess_recon_protection(
         getattr(base, "body", None) or getattr(base, "text", ""),
     )
     honeypot = assess_recon_surface(base=base, pages=pages)
-    return waf.to_dict(), honeypot.to_dict()
+    waf_info = waf.to_dict()
+    waf_info["detected"] = bool(
+        waf_info.get("present") or waf_info.get("blocked")
+    )
+    return waf_info, honeypot.to_dict()
 
 
 async def run_recon_pipeline(
@@ -253,6 +259,18 @@ async def run_recon_pipeline(
     }
 
     base = await run_recon(target, scopes)
+    base_waf = detect_waf(
+        int(getattr(base.base, "status", 0) or 0),
+        getattr(base.base, "headers", {}) or {},
+        getattr(base.base, "text", "") or getattr(base.base, "body", b""),
+    )
+    if base_waf.present or base_waf.blocked:
+        coverage["waf"] = {
+            **base_waf.to_dict(),
+            "detected": True,
+            "detected_at": "base_recon",
+            "probe_tool": "waf_probe",
+        }
     auth_base_surface: dict[str, Any] = {}
     if primary_headers:
         try:
@@ -395,10 +413,28 @@ async def run_recon_pipeline(
         recon_pages,
     )
     if waf_info.get("present") or waf_info.get("blocked"):
-        coverage["waf"] = {**waf_info, "probe_tool": "waf_probe"}
+        coverage["waf"] = {
+            **coverage.get("waf", {}),
+            **waf_info,
+            "probe_tool": "waf_probe",
+        }
     if honeypot_info["score"] > 0:
         coverage["honeypot"] = honeypot_info
     if honeypot_info["suspected"]:
+        coverage["honeypot"] = {
+            **honeypot_info,
+            "quarantined_assets": [target],
+            "policy": quarantine_policy(
+                {"coverage": {"honeypot": honeypot_info}}
+            ),
+        }
+        updated = update_asset_risk(
+            str(task.get("organization_id") or ""),
+            target,
+            {"type": "honeypot", **coverage["honeypot"]},
+        )
+        if updated > 0:
+            quarantine_endpoint(target)
         limitations.append(
             f"目标疑似蜜罐（评分 {honeypot_info['score']}/100："
             f"{'、'.join(honeypot_info['signals'][:4])}）；已进入隔离模式，"

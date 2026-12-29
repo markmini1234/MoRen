@@ -9,7 +9,8 @@ from __future__ import annotations
 import html
 import json
 import re
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping
 from urllib.parse import quote, urlencode
 
@@ -20,7 +21,7 @@ WAF_BLOCK_STATUSES = frozenset({403, 406, 429, 503})
 RATE_LIMIT_STATUSES = frozenset({429, 503})
 PROTOCOL_REJECT_STATUSES = frozenset({400, 404, 405, 415})
 MAX_BODY_SCAN = 65536
-DEFAULT_VARIANTS = 6
+DEFAULT_VARIANTS = 8
 MAX_VARIANTS = 10
 MAX_QUERY_VALUE_LENGTH = 2000
 MAX_QUERY_ENCODED_LENGTH = 8192
@@ -50,6 +51,16 @@ BLOCK_PAGE_MARKERS = (
     "blocked",
 )
 
+CAPTCHA_MARKERS = (
+    "g-recaptcha",
+    "hcaptcha",
+    "cf-turnstile",
+    "turnstile",
+    "captcha challenge",
+    "verify you are human",
+    "请输入验证码",
+    "人机验证",
+)
 
 def waf_label(vendor: str) -> str:
     return VENDOR_LABELS.get(vendor, vendor or "未识别")
@@ -82,6 +93,20 @@ def _headers_lower(headers: Mapping[str, Any]) -> dict[str, str]:
     return {str(key).lower(): str(value) for key, value in headers.items()}
 
 
+def _cookie_names(headers: Mapping[str, str]) -> set[str]:
+    names: set[str] = set()
+    for name, value in headers.items():
+        if name not in {"cookie", "set-cookie"}:
+            continue
+        for part in re.split(r"[;,]", str(value)):
+            if "=" not in part:
+                continue
+            cookie_name = part.split("=", 1)[0].strip().lower()
+            if cookie_name:
+                names.add(cookie_name)
+    return names
+
+
 def detect_waf(
     status: int,
     headers: Mapping[str, Any],
@@ -94,6 +119,7 @@ def detect_waf(
         text = str(body or "")[:MAX_BODY_SCAN]
     lowered = text.lower()
     server = normalized.get("server", "").lower()
+    cookies = _cookie_names(normalized)
     candidates: dict[str, tuple[float, list[str]]] = {}
 
     def add(vendor: str, weight: float, signal: str) -> None:
@@ -120,6 +146,9 @@ def detect_waf(
             add("cloudflare", 0.85, f"body:{marker[:40]}")
     if "challenges.cloudflare.com" in lowered:
         add("cloudflare", 0.6, "body:challenges.cloudflare.com")
+    for cookie_name in ("__cf_bm", "cf_clearance", "__cfduid"):
+        if cookie_name in cookies:
+            add("cloudflare", 0.6, f"cookie:{cookie_name}")
 
     err_type = normalized.get("x-amzn-errortype", "").lower()
     if "waf" in err_type:
@@ -127,18 +156,34 @@ def detect_waf(
     waf_action = normalized.get("x-amzn-waf-action", "").lower()
     if waf_action:
         add("aws_waf", 0.9, f"header:x-amzn-waf-action={waf_action[:40]}")
-    if "request blocked" in lowered and "aws" in lowered:
+    if "aws-waf-token" in cookies:
+        add("aws_waf", 0.75, "cookie:aws-waf-token")
+    if "request blocked" in lowered and (
+        "aws" in lowered or "waf" in lowered
+    ):
         add("aws_waf", 0.75, "body:request blocked/aws")
 
     if "akamaighost" in server:
         add("akamai", 0.85, "header:server=AkamaiGHost")
     if "akamai-grn" in normalized:
         add("akamai", 0.85, "header:akamai-grn")
+    if "x-akamai-transformed" in normalized:
+        add("akamai", 0.65, "header:x-akamai-transformed")
+    for cookie_name in ("_abck", "bm_sz", "ak_bmsc", "aka_alx_accesstoken"):
+        if cookie_name in cookies:
+            add("akamai", 0.55, f"cookie:{cookie_name}")
     if "reference #" in lowered and "access denied" in lowered:
         add("akamai", 0.75, "body:access denied/reference #")
 
     if "x-iinfo" in normalized:
         add("imperva", 0.85, "header:x-iinfo")
+    if "imperva" in normalized.get("x-cdn", "").lower():
+        add("imperva", 0.85, "header:x-cdn=imperva")
+    if any(
+        name.startswith(("visid_incap_", "incap_ses_", "nlbi_"))
+        for name in cookies
+    ):
+        add("imperva", 0.7, "cookie:incapsula")
     if (
         "incapsula incident id" in lowered
         or "request unsuccessful. incapsula" in lowered
@@ -154,24 +199,42 @@ def detect_waf(
 
     if "x-wa-info" in normalized:
         add("f5", 0.85, "header:x-wa-info")
+    if any(name.startswith("bigipserver") for name in cookies):
+        add("f5", 0.55, "cookie:BIGipServer")
     if "the requested url was rejected" in lowered and "support id" in lowered:
         add("f5", 0.85, "body:requested url was rejected/support id")
 
-    if "modsecurity" in lowered or "mod_security" in lowered:
+    if (
+        "modsecurity" in lowered
+        or "mod_security" in lowered
+        or "modsecurity" in server
+        or "mod_security" in server
+    ):
         add("modsecurity", 0.9, "body:modsecurity")
     elif "rule id" in lowered and "access denied" in lowered:
         add("modsecurity", 0.6, "body:rule id/access denied")
+    elif "not acceptable" in lowered and "mod_security" in str(normalized):
+        add("modsecurity", 0.7, "body:not acceptable/mod_security")
 
     if (
-        "x-safeline" in " ".join(normalized)
+        any(name.startswith("x-safeline") for name in normalized)
         or "safeline" in lowered
         or "雷池" in text
     ):
         add("safeline", 0.85, "safeline")
 
-    if "x-waf-status" in normalized or "x-waf-request-id" in normalized:
-        add("aliyun_waf", 0.6, "header:x-waf-status")
-    if "aliyun_waf" in lowered or "aliyun waf" in lowered:
+    for header_name in ("x-waf-status", "x-waf-request-id", "x-waf-uuid"):
+        if header_name in normalized:
+            add("aliyun_waf", 0.65, f"header:{header_name}")
+    if any(
+        marker in lowered
+        for marker in (
+            "aliyun_waf",
+            "aliyun waf",
+            "waf.aliyun.com",
+            "errors.aliyun.com",
+        )
+    ):
         add("aliyun_waf", 0.85, "body:aliyun waf")
     if (
         any(name.startswith("x-waf-") for name in normalized)
@@ -193,7 +256,10 @@ def detect_waf(
             )
         )
     )
-    blocked = challenge or status in WAF_BLOCK_STATUSES
+    captcha = any(marker in lowered for marker in CAPTCHA_MARKERS) and (
+        status in WAF_BLOCK_STATUSES or challenge
+    )
+    blocked = challenge or captcha or status in WAF_BLOCK_STATUSES
     if candidates:
         vendor, (confidence, evidence) = max(
             candidates.items(),
@@ -216,6 +282,8 @@ def detect_waf(
         )
     if not blocked:
         block_type = "none"
+    elif captcha:
+        block_type = "captcha"
     elif challenge:
         block_type = "challenge"
     elif status == 429:
@@ -301,6 +369,8 @@ class ProbeVariant:
     name: str
     description: str
     probe: PlannedProbe
+    variant_id: str = ""
+    original_payload: dict[str, Any] = field(default_factory=dict)
 
 
 def _map_strings(value: Any, transform: Callable[[str], str]) -> Any:
@@ -350,6 +420,13 @@ def build_probe_variants(
 ) -> list[ProbeVariant]:
     limit = max(1, min(int(max_variants), MAX_VARIANTS))
     variants: list[ProbeVariant] = []
+    original_payload = {
+        "method": probe.method,
+        "path": probe.path,
+        "query": dict(probe.query),
+        "body": deepcopy(probe.body),
+        "content_type": probe.content_type,
+    }
 
     def add(
         name: str,
@@ -357,10 +434,14 @@ def build_probe_variants(
         query: dict[str, Any],
         body: Any,
         content_type: str | None,
+        path: str | None = None,
     ) -> None:
         if len(variants) >= limit:
             return
+        target_path = path if path is not None else probe.path
         if (
+            target_path == probe.path
+            and
             query == probe.query
             and body == probe.body
             and content_type == probe.content_type
@@ -374,7 +455,7 @@ def build_probe_variants(
                 description=description,
                 probe=PlannedProbe(
                     method=probe.method,
-                    path=probe.path,
+                    path=target_path,
                     query=query,
                     headers=dict(probe.headers),
                     body=body,
@@ -384,6 +465,8 @@ def build_probe_variants(
                     hypothesis_id=probe.hypothesis_id,
                     semantic=probe.semantic,
                 ),
+                variant_id=f"wafv_{len(variants) + 1:02d}",
+                original_payload=deepcopy(original_payload),
             )
         )
 
@@ -410,6 +493,11 @@ def build_probe_variants(
             "html_entity",
             "HTML 实体编码，绕过标签与引号关键字匹配",
             html.escape,
+        ),
+        (
+            "whitespace_swap",
+            "空白替换为制表符，测试 WAF 与后端空白归一化差异",
+            lambda value: value.replace(" ", "\t"),
         ),
     )
     for name, description, transform in transforms:
@@ -460,4 +548,56 @@ def build_probe_variants(
                 dict(body),
                 "application/json",
             )
+    if (
+        isinstance(body, dict)
+        and body
+        and probe.content_type == "application/x-www-form-urlencoded"
+    ):
+        polluted: dict[str, Any] = {}
+        replaced = False
+        for key, value in body.items():
+            if (
+                not replaced
+                and isinstance(key, str)
+                and isinstance(value, (str, int, float, bool))
+            ):
+                text = (
+                    "true"
+                    if value is True
+                    else "false"
+                    if value is False
+                    else str(value)
+                )
+                polluted[key] = ["1", text] if text != "1" else ["0", text]
+                replaced = True
+            else:
+                polluted[key] = value
+        if replaced:
+            add(
+                "param_pollution",
+                "同名参数重复（HPP），测试 WAF 与后端参数解析差异",
+                dict(probe.query),
+                polluted,
+                probe.content_type,
+            )
+    normalized_path = _normalized_path_variant(probe.path)
+    if normalized_path != probe.path:
+        add(
+            "path_normalization",
+            "路径段首字符百分号编码，测试 WAF 与后端路径归一化差异",
+            dict(probe.query),
+            deepcopy(probe.body),
+            probe.content_type,
+            path=normalized_path,
+        )
     return variants
+
+
+def _normalized_path_variant(path: str) -> str:
+    segments = str(path or "").split("/")
+    for index in range(len(segments) - 1, 0, -1):
+        segment = segments[index]
+        if segment and segment[0].isalnum():
+            segments[index] = f"%{ord(segment[0]):02X}" + segment[1:]
+            return "/".join(segments)
+    return path

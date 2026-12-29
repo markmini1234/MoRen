@@ -63,6 +63,7 @@ from ..traffic_store import (
     list_traffic_page,
     record_traffic_exchange,
 )
+from ..honeypot import quarantine_policy, reserve_quarantine_slot
 from ..waf import (
     RATE_LIMIT_STATUSES,
     build_probe_variants,
@@ -334,7 +335,8 @@ def _tool_defs() -> list[dict[str, Any]]:
             "description": (
                 "识别 WAF 并做有界变异重试。先发基线请求并识别 WAF 指纹；"
                 "若被 403/406/429/503 或挑战页拦截，依次尝试双编码、大小写、"
-                "SQL 注释、HTML 实体与 Content-Type 切换，最多 10 个变异，"
+                "SQL 注释、HTML 实体、空白替换、Content-Type 切换、"
+                "参数污染与路径归一化，最多 10 个变异，"
                 "每个请求都走 scope 校验、工具门禁与流量落库；"
                 "只有到达应用层（非 WAF 拦截页）才返回 bypassed=true。"
             ),
@@ -354,7 +356,7 @@ def _tool_defs() -> list[dict[str, Any]]:
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 10,
-                        "default": 6,
+                        "default": 8,
                         "description": "最多尝试的变异数量",
                     },
                 },
@@ -926,6 +928,18 @@ def _execute_probe_item(
     budget_block = _request_budget_exhausted(task)
     if budget_block is not None:
         return budget_block
+    quarantine = quarantine_policy(task)
+    request_timeout = 20.0
+    if quarantine.get("quarantined"):
+        delay = reserve_quarantine_slot(
+            str(task["id"]),
+            int(quarantine.get("request_interval_ms") or 1000),
+        )
+        if delay > 0:
+            time.sleep(min(delay, 2.0))
+        request_timeout = min(
+            20.0, float(quarantine.get("timeout_seconds") or 20.0)
+        )
     target = str(task["target"]).rstrip("/")
     scopes = task["scope_snapshot"]
     method = str(args.get("method", "GET")).upper()
@@ -1034,7 +1048,7 @@ def _execute_probe_item(
             form_data.update({str(k): str(v) for k, v in body_arg.items()})
 
     started = time.monotonic()
-    with httpx.Client(timeout=20.0, follow_redirects=False) as client:
+    with httpx.Client(timeout=request_timeout, follow_redirects=False) as client:
         request_kwargs: dict[str, Any] = {
             "headers": headers,
             "params": params or None,
@@ -1115,10 +1129,14 @@ def _waf_attempt_item(
     detection: Any,
     description: str = "",
     info: dict[str, Any] | None = None,
+    *,
+    variant_id: str = "",
+    original_payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     detail = info or {}
     item: dict[str, Any] = {
         "variant": name,
+        "variant_id": variant_id or name,
         "status": int(result.get("status") or 0),
         "exchange_id": str(result.get("exchange_id") or ""),
         "waf": detection.to_dict(),
@@ -1139,6 +1157,8 @@ def _waf_attempt_item(
     }
     if description:
         item["description"] = description
+    if original_payload is not None:
+        item["original_payload"] = original_payload
     return item
 
 
@@ -1190,7 +1210,16 @@ def _persist_waf_probe(
             "probe_tool": "waf_probe",
             "probe_attempts": len(attempts),
             "probe_variants": len(variant_attempts),
+            "probe_variant_ids": [
+                str(item.get("variant_id") or "")
+                for item in variant_attempts
+                if item.get("variant_id")
+            ],
             "probe_bypassed": bool(payload.get("bypassed")),
+            "probe_successful_variant_id": str(
+                (payload.get("successful_variant") or {}).get("variant_id")
+                or ""
+            ),
             "probe_successful_variant": str(
                 (payload.get("successful_variant") or {}).get("name")
                 or ""
@@ -1373,7 +1402,7 @@ def _waf_probe(task: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
         payload["error"] = f"无法构造变异基线：{exc}"
         _persist_waf_probe(task, payload)
         return payload
-    max_variants = min(max(int(args.get("max_variants") or 6), 1), 10)
+    max_variants = min(max(int(args.get("max_variants") or 8), 1), 10)
     variants = build_probe_variants(base_probe, max_variants=max_variants)
     payload["variant_count"] = len(variants)
     rate_limit_hits = 0
@@ -1386,7 +1415,9 @@ def _waf_probe(task: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
             payload["attempts"].append(
                 {
                     "variant": variant.name,
+                    "variant_id": variant.variant_id,
                     "description": variant.description,
+                    "original_payload": variant.original_payload,
                     "blocked": bool(result.get("blocked")),
                     "approval_required": bool(result.get("approval_required")),
                     "reason": str(
@@ -1418,6 +1449,8 @@ def _waf_probe(task: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
                 detection,
                 variant.description,
                 info,
+                variant_id=variant.variant_id,
+                original_payload=variant.original_payload,
             )
         )
         if status in RATE_LIMIT_STATUSES:
@@ -1439,7 +1472,9 @@ def _waf_probe(task: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
             payload["outcome"] = "bypassed"
             payload["successful_variant"] = {
                 "name": variant.name,
+                "variant_id": variant.variant_id,
                 "description": variant.description,
+                "original_payload": variant.original_payload,
                 "status": int(result.get("status") or 0),
                 "exchange_id": str(result.get("exchange_id") or ""),
                 "session": result.get("session"),

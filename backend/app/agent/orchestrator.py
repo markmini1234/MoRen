@@ -87,7 +87,11 @@ from .runtime_bridge import (
     mark_path_intent,
     seed_surface_intents,
 )
-from ..honeypot import quarantine_block as _honeypot_quarantine_block
+from ..honeypot import (
+    quarantine_block as _honeypot_quarantine_block,
+    quarantine_policy as _honeypot_quarantine_policy,
+)
+from ..netguard import quarantine_endpoint as _quarantine_endpoint
 from ..scope import target_is_authorized, validate_targets
 from ..session_auth import harvest_credentials, login_auth_profile
 from ..source_analysis.shannon import reconcile_source_findings
@@ -136,6 +140,7 @@ from ..store import (
     update_finding_status,
     update_runtime_intent,
     update_task,
+    update_asset_risk,
     update_task_todo,
     upsert_finding,
 )
@@ -4907,10 +4912,28 @@ class NativeOrchestrator:
                 recon_pages,
             )
             if waf_info.get("present") or waf_info.get("blocked"):
-                coverage["waf"] = {**waf_info, "probe_tool": "waf_probe"}
+                coverage["waf"] = {
+                    **coverage.get("waf", {}),
+                    **waf_info,
+                    "probe_tool": "waf_probe",
+                }
             if honeypot_info["score"] > 0:
                 coverage["honeypot"] = honeypot_info
             if honeypot_info["suspected"]:
+                coverage["honeypot"] = {
+                    **honeypot_info,
+                    "quarantined_assets": [target],
+                    "policy": _honeypot_quarantine_policy(
+                        {"coverage": {"honeypot": honeypot_info}}
+                    ),
+                }
+                updated = update_asset_risk(
+                    str(task.get("organization_id") or ""),
+                    target,
+                    {"type": "honeypot", **coverage["honeypot"]},
+                )
+                if updated > 0:
+                    _quarantine_endpoint(target)
                 limitation = (
                     f"目标疑似蜜罐（评分 {honeypot_info['score']}/100："
                     f"{'、'.join(honeypot_info['signals'][:4])}）；"
@@ -9098,7 +9121,8 @@ class NativeOrchestrator:
                 "再用 oob_poll 确认 callback_received=true，最后 report_finding(oob_token=token) 作为客观证据。\n"
                 "- waf_probe(method,path,query?,body?,raw_body?,content_type?,headers?,session?,token?,max_variants?)："
                 "请求被 403/406/429/503 或 WAF 挑战页拦截时使用；先识别 WAF 指纹，再按有界变异梯度"
-                "（双编码/大小写/SQL 注释/HTML 实体/Content-Type 切换）重试，只有到达应用层才返回 bypassed=true。\n"
+                "（双编码/大小写/SQL 注释/HTML 实体/空白替换/Content-Type 切换/参数污染/路径归一化）重试，"
+                "返回 variant_id 与原始 payload，只有到达应用层才返回 bypassed=true。\n"
                 "- 若 get_state 或侦察结果显示目标疑似蜜罐/隔离模式（honeypot.suspected=true），"
                 "停止自动利用与状态变更探针，改为只读复核并在最终结论中说明限制。\n"
                 "- plan_domain_probes(domains?,max_probes?,focus?)：按任务侦察到的 OpenAPI 参数/body 字段"

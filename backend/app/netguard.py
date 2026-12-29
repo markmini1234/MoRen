@@ -6,6 +6,39 @@ import socket
 from urllib.parse import urlsplit
 
 
+_QUARANTINED_HOSTS: set[str] = set()
+
+
+def _endpoint_key(value: str) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    parsed = urlsplit(text if "://" in text else f"//{text}")
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return text.lower()
+    return f"{host}:{parsed.port}" if parsed.port else host
+
+
+def quarantine_endpoint(value: str) -> str:
+    key = _endpoint_key(value)
+    if key:
+        _QUARANTINED_HOSTS.add(key)
+    return key
+
+
+def clear_quarantine_list() -> None:
+    _QUARANTINED_HOSTS.clear()
+
+
+def quarantined_hosts() -> tuple[str, ...]:
+    return tuple(sorted(_QUARANTINED_HOSTS))
+
+
+def is_quarantined(value: str) -> bool:
+    return _endpoint_key(value) in _QUARANTINED_HOSTS
+
+
 def _allow_private() -> bool:
     return os.environ.get("AIPENTEST_ALLOW_PRIVATE_ENDPOINTS", "") == "1"
 
@@ -35,6 +68,8 @@ def assert_safe_endpoint(url: str) -> None:
     host = parsed.hostname
     if parsed.scheme not in {"http", "https"} or not host:
         raise ValueError("端点必须是 http/https URL")
+    if is_quarantined(url):
+        raise ValueError(f"出站端点已被隔离（疑似蜜罐）：{host}")
     try:
         _check_ip(host)
         return

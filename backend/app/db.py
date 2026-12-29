@@ -505,6 +505,7 @@ CREATE TABLE IF NOT EXISTS asset_nodes (
   natural_key TEXT NOT NULL,
   label TEXT NOT NULL,
   attributes TEXT NOT NULL DEFAULT '{}',
+  asset_risk TEXT NOT NULL DEFAULT '{}',
   first_seen_at TEXT NOT NULL,
   last_seen_at TEXT NOT NULL,
   UNIQUE(organization_id, kind, natural_key)

@@ -18,7 +18,7 @@ from .traffic_store import (
     get_traffic_exchange,
     read_traffic_exchange_body,
 )
-from .waf import detect_waf, waf_label
+from .waf import build_probe_variants, detect_waf, waf_label
 
 
 COMPARATOR_VERSION = "http-differential-v1"
@@ -673,6 +673,7 @@ def evaluate_probe_case(
             waf=control_waf_info or None,
         )
     if test_waf and test_waf.present and test_waf.blocked:
+        variants = build_probe_variants(materialized.test, max_variants=4)
         evaluation = _inconclusive(
             f"测试请求被 {waf_label(test_waf.vendor)} 拦截"
             f"（HTTP {test.status}），无法判断测试结果；"
@@ -682,6 +683,26 @@ def evaluate_probe_case(
             waf=test_waf_info,
         )
         evaluation["suggested_tool"] = "waf_probe"
+        evaluation["waf_mutation"] = {
+            "layer": "bounded_payload_mutator",
+            "variant_count": len(variants),
+            "variants": [
+                {
+                    "variant_id": variant.variant_id,
+                    "name": variant.name,
+                    "description": variant.description,
+                    "original_payload": variant.original_payload,
+                    "mutated": {
+                        "method": variant.probe.method,
+                        "path": variant.probe.path,
+                        "query": dict(variant.probe.query),
+                        "body": variant.probe.body,
+                        "content_type": variant.probe.content_type,
+                    },
+                }
+                for variant in variants
+            ],
+        }
         return [], evaluation
 
     kind = probe.validation.kind

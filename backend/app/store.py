@@ -4202,6 +4202,38 @@ def tool_inventory() -> list[dict[str, Any]]:
     return tools
 
 
+def update_asset_risk(
+    organization_id: str,
+    target: str,
+    risk: dict[str, Any],
+) -> int:
+    normalized = str(target or "").strip().rstrip("/")
+    if not organization_id or not normalized:
+        return 0
+    with transaction() as connection:
+        cursor = connection.execute(
+            """
+            UPDATE asset_nodes
+            SET asset_risk = ?, last_seen_at = ?
+            WHERE organization_id = ?
+              AND (
+                natural_key = ?
+                OR natural_key LIKE ?
+                OR label = ?
+              )
+            """,
+            (
+                json.dumps(risk, ensure_ascii=False),
+                now_iso(),
+                organization_id,
+                normalized,
+                normalized + "/%",
+                normalized,
+            ),
+        )
+        return max(0, cursor.rowcount)
+
+
 def create_agent_session(
     task_id: str,
     *,

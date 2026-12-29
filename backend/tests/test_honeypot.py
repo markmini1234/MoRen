@@ -1,4 +1,6 @@
-from app import honeypot
+import pytest
+
+from app import honeypot, netguard
 from app.agent import codex_mcp_server as mcp
 from app.agent import http_guard
 from app.agent.request_spec import PlannedProbe
@@ -182,3 +184,126 @@ def test_waf_probe_stops_when_honeypot_quarantined(monkeypatch) -> None:
 
     assert result["blocked"] is True
     assert result["rule"] == "honeypot_quarantine"
+
+
+def test_recon_surface_flags_port_mismatch_and_canary_file() -> None:
+    page = FetchedPage(
+        path="/canary.txt",
+        url="http://example.test:2222/canary.txt",
+        status=200,
+        headers={"content-type": "text/plain"},
+        set_cookies=[],
+        content_type="text/plain",
+        body=b"internal canary token",
+    )
+
+    assessment = honeypot.assess_recon_surface(base=page, pages=[page])
+
+    assert assessment.suspected is True
+    assert any(
+        signal.startswith("port_fingerprint_mismatch:")
+        for signal in assessment.signals
+    )
+    assert any(
+        signal.startswith("canary_file:")
+        for signal in assessment.signals
+    )
+
+
+def test_recon_surface_flags_templated_response_density_and_latency() -> None:
+    templated_pages = [
+        _page(
+            f"/item-{index}",
+            f"<html>Welcome /item-{index}</html>".encode(),
+        )
+        for index in range(3)
+    ]
+    templated_assessment = honeypot.assess_recon_surface(
+        pages=templated_pages
+    )
+    assert any(
+        signal.startswith("templated_response:")
+        for signal in templated_assessment.signals
+    )
+
+    dense_pages = [
+        _page(
+            "/dense",
+            b"SQL injection XSS CSRF SSRF path traversal",
+            duration_ms=100,
+        ),
+        _page("/fast-1", b"ok", duration_ms=100),
+        _page("/fast-2", b"ok", duration_ms=100),
+        _page("/slow", b"ok", duration_ms=5000),
+    ]
+    dense_assessment = honeypot.assess_recon_surface(pages=dense_pages)
+    assert any(
+        signal.startswith("vuln_density:")
+        for signal in dense_assessment.signals
+    )
+    assert any(
+        signal.startswith("latency_anomaly:")
+        for signal in dense_assessment.signals
+    )
+
+
+def test_assess_infrastructure_and_credentials_always_valid() -> None:
+    infra = honeypot.assess_infrastructure(
+        certificate={
+            "self_signed": True,
+            "issuer": "CN=self",
+            "subject": "CN=self",
+        },
+        asn={"type": "vpn"},
+    )
+    assert "tls:self_signed" in infra.signals
+    assert "asn:anonymizing" in infra.signals
+
+    credentials = honeypot.assess_credential_attempts(
+        [
+            {"username": "admin", "password": "wrong-1", "success": True},
+            {"username": "admin", "password": "wrong-2", "success": True},
+        ]
+    )
+    assert credentials.suspected is True
+    assert "credentials:always_valid" in credentials.signals
+
+
+def test_quarantine_policy_blocks_uploads_and_netguard_list() -> None:
+    task = {
+        "target": "https://example.test",
+        "coverage": {
+            "honeypot": {
+                "suspected": True,
+                "score": 60,
+                "signals": ["body:cowrie"],
+            }
+        },
+    }
+    policy = honeypot.quarantine_policy(task)
+    assert policy["quarantined"] is True
+    assert policy["download_mode"] == "sandbox_only"
+    assert policy["timeout_seconds"] == 5.0
+    assert policy["max_waf_variants"] == 0
+
+    probe = PlannedProbe(path="/upload", method="GET", purpose="上传隔离")
+    block = honeypot.quarantine_block(
+        task,
+        probe,
+        extra_files=[{"field": "file", "filename": "a.txt", "content": "x"}],
+    )
+    assert block is not None
+    assert block["rule"] == "honeypot_quarantine"
+    assert block["honeypot"]["download_mode"] == "sandbox_only"
+
+    netguard.clear_quarantine_list()
+    try:
+        netguard.quarantine_endpoint("https://trap.example.test:3000")
+        assert netguard.is_quarantined("https://trap.example.test:3000/")
+        assert "trap.example.test:3000" in netguard.quarantined_hosts()
+        with pytest.raises(ValueError, match="隔离"):
+            netguard.assert_safe_endpoint(
+                "https://trap.example.test:3000/"
+            )
+    finally:
+        netguard.clear_quarantine_list()

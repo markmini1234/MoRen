@@ -82,15 +82,106 @@ def test_build_probe_variants_covers_bounded_encoding_ladder() -> None:
         "case_swap",
         "sql_comment",
         "html_entity",
+        "whitespace_swap",
         "content_type_form",
     ]
-    for item in variants:
+    for index, item in enumerate(variants, start=1):
         assert item.probe.canonical_key != probe.canonical_key
         assert item.probe.path == probe.path
         assert item.probe.validation is None
         assert len(item.probe.purpose) <= 240
+        assert item.variant_id == f"wafv_{index:02d}"
+        assert item.original_payload["path"] == "/search"
+        assert item.original_payload["content_type"] == "application/json"
     assert variants[0].probe.query["q"] == "%27%20OR%201%3D1--"
     assert variants[-1].probe.content_type == "application/x-www-form-urlencoded"
+
+
+def test_detect_waf_cookie_signals_and_captcha_block_type() -> None:
+    cloudflare = waf.detect_waf(
+        403,
+        {
+            "server": "cloudflare",
+            "set-cookie": "__cf_bm=abc; Path=/; HttpOnly",
+        },
+        "<title>Verify you are human</title><div class='cf-turnstile'></div>",
+    )
+    assert cloudflare.vendor == "cloudflare"
+    assert cloudflare.blocked is True
+    assert cloudflare.block_type == "captcha"
+    assert "cookie:__cf_bm" in cloudflare.evidence
+
+    imperva = waf.detect_waf(
+        200,
+        {"set-cookie": "visid_incap_123=abc; path=/"},
+        "ok",
+    )
+    assert imperva.vendor == "imperva"
+    assert imperva.present is True
+    assert imperva.blocked is False
+
+    akamai = waf.detect_waf(
+        200,
+        {"set-cookie": "_abck=xyz; path=/"},
+        "ok",
+    )
+    assert akamai.vendor == "akamai"
+
+    aws = waf.detect_waf(
+        403,
+        {"set-cookie": "aws-waf-token=abc"},
+        "Request blocked",
+    )
+    assert aws.vendor == "aws_waf"
+    assert aws.blocked is True
+
+    aliyun = waf.detect_waf(
+        403,
+        {"x-waf-status": "block"},
+        "aliyun_waf block page",
+    )
+    assert aliyun.vendor == "aliyun_waf"
+
+    safeline = waf.detect_waf(
+        403,
+        {"x-safeline-request-id": "abc"},
+        "blocked",
+    )
+    assert safeline.vendor == "safeline"
+
+
+def test_normal_page_with_recaptcha_widget_is_not_blocked() -> None:
+    detection = waf.detect_waf(
+        200,
+        {"server": "nginx"},
+        "<html><form>Login<textarea class='g-recaptcha'></textarea></form></html>",
+    )
+    assert detection.vendor == "none"
+    assert detection.blocked is False
+
+
+def test_build_probe_variants_adds_pollution_path_and_metadata() -> None:
+    probe = PlannedProbe(
+        method="POST",
+        path="/api/login",
+        body={"user": "admin user", "pass": "x"},
+        content_type="application/x-www-form-urlencoded",
+        purpose="测试表单变异",
+    )
+
+    variants = waf.build_probe_variants(probe, max_variants=10)
+    by_name = {item.name: item for item in variants}
+
+    assert "whitespace_swap" in by_name
+    assert "param_pollution" in by_name
+    assert "path_normalization" in by_name
+    polluted = by_name["param_pollution"].probe
+    assert isinstance(polluted.body["user"], list)
+    assert len(polluted.body["user"]) == 2
+    assert "user=1&user=admin+user" in polluted.encoded_body().decode()
+    normalized = by_name["path_normalization"]
+    assert normalized.probe.path == "/api/%6Cogin"
+    assert normalized.original_payload["path"] == "/api/login"
 
 
 def test_build_probe_variants_respects_max_variants() -> None:
@@ -166,13 +257,19 @@ def test_waf_probe_retries_variants_until_reached_application(
     assert result["bypassed"] is True
     assert result["waf"]["vendor"] == "cloudflare"
     assert result["successful_variant"]["name"] == "double_url_encode"
+    assert result["successful_variant"]["variant_id"] == "wafv_01"
+    assert result["successful_variant"]["original_payload"]["query"]["q"] == "' OR 1=1--"
     assert result["successful_variant"]["exchange_id"] == "ex_variant"
     assert len(result["attempts"]) == 2
+    assert result["attempts"][1]["variant_id"] == "wafv_01"
+    assert result["attempts"][1]["original_payload"]["path"] == "/search"
     assert calls[1]["query"]["q"] == "%27%20OR%201%3D1--"
     persisted = task["coverage"]["waf"]
     assert persisted["probe_bypassed"] is True
     assert persisted["probe_attempts"] == 2
+    assert persisted["probe_variant_ids"] == ["wafv_01"]
     assert persisted["probe_successful_variant"] == "double_url_encode"
+    assert persisted["probe_successful_variant_id"] == "wafv_01"
     assert updated and updated[-1]["task_id"] == "task_waf"
 
 
@@ -463,3 +560,8 @@ def test_http_validation_marks_waf_blocked_test_as_inconclusive() -> None:
     assert evaluation["suggested_tool"] == "waf_probe"
     assert evaluation["waf"]["vendor"] == "cloudflare"
     assert "Cloudflare" in evaluation["reason"]
+    mutation = evaluation["waf_mutation"]
+    assert mutation["layer"] == "bounded_payload_mutator"
+    assert mutation["variant_count"] >= 1
+    assert mutation["variants"][0]["variant_id"] == "wafv_01"
+    assert mutation["variants"][0]["original_payload"]["path"] == "/search"

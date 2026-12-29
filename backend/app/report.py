@@ -221,7 +221,19 @@ def render_markdown_report(
         if waf.get("probe_variants"):
             extra += f"，变异 {int(waf.get('probe_variants') or 0)} 次"
         if waf.get("probe_successful_variant"):
-            extra += f"，成功变异 {waf.get('probe_successful_variant')}"
+            variant_label = str(waf.get("probe_successful_variant"))
+            variant_id = str(waf.get("probe_successful_variant_id") or "")
+            extra += (
+                f"，成功变异 {variant_label}"
+                + (f"（{variant_id}）" if variant_id else "")
+            )
+        variant_ids = [
+            str(item)
+            for item in (waf.get("probe_variant_ids") or [])
+            if str(item)
+        ]
+        if variant_ids:
+            extra += f"，已尝试变异 ID {','.join(variant_ids[:8])}"
         if waf.get("probe_stopped_reason"):
             extra += f"，停止原因 {waf.get('probe_stopped_reason')}"
         lines.append(
@@ -230,10 +242,30 @@ def render_markdown_report(
         )
     honeypot = (task.get("coverage") or {}).get("honeypot") or {}
     if honeypot.get("suspected"):
+        quarantined_assets = [
+            str(item)
+            for item in (honeypot.get("quarantined_assets") or [])
+            if str(item)
+        ]
+        policy = honeypot.get("policy") or {}
+        policy_note = ""
+        if policy:
+            policy_note = (
+                f"；策略：间隔 {int(policy.get('request_interval_ms') or 0)}ms、"
+                f"连接超时 {float(policy.get('timeout_seconds') or 0):.1f}s、"
+                f"下载物仅进沙箱不执行（{policy.get('download_mode') or 'sandbox_only'}）"
+            )
         lines.append(
             f"- 蜜罐隔离：评分 {int(honeypot.get('score') or 0)}/100，"
             f"信号 {'、'.join(honeypot.get('signals') or []) or '未记录'}；"
-            "已拒绝自动利用与状态变更探针，待人工复核目标真实性。"
+            + (
+                f"隔离清单 {'、'.join(quarantined_assets[:5])}；"
+                if quarantined_assets
+                else ""
+            )
+            + "已拒绝自动利用与状态变更探针，待人工复核目标真实性"
+            + policy_note
+            + "。"
         )
     detection_eng = build_report_detection_engineering(confirmed)
     if detection_eng["rules"]:

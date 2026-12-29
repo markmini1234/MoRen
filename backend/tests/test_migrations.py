@@ -18,6 +18,12 @@ def test_fresh_database_reaches_latest_schema_version(tmp_path: Path) -> None:
             "SELECT name FROM sqlite_master WHERE type = 'table'"
         ).fetchall()
     }
+    asset_columns = {
+        row[1]
+        for row in connection.execute(
+            "PRAGMA table_info(asset_nodes)"
+        ).fetchall()
+    }
     connection.close()
     assert {
         "schema_migrations",
@@ -45,6 +51,7 @@ def test_fresh_database_reaches_latest_schema_version(tmp_path: Path) -> None:
         "agent_capability_scopes",
         "asset_observations",
     } <= tables
+    assert "asset_risk" in asset_columns
 
 
 def test_unlimited_budget_migration_zeroes_legacy_settings(tmp_path: Path) -> None:

@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 
-LATEST_SCHEMA_VERSION = 41
+LATEST_SCHEMA_VERSION = 42
 
 
 @dataclass(frozen=True)
@@ -1047,6 +1047,15 @@ CODEX_AGENT_SESSION_MIGRATION = Migration(
 )
 
 
+ASSET_RISK_MIGRATION = Migration(
+    version=42,
+    name="asset_risk",
+    statements=(
+        "ALTER TABLE asset_nodes ADD COLUMN asset_risk TEXT NOT NULL DEFAULT '{}'",
+    ),
+)
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     INDEX_MIGRATION,
     DUAL_GRAPH_MIGRATION,
@@ -1088,6 +1097,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     PRODUCT_MATCH_AND_PLACEHOLDER_MIGRATION,
     FINDING_TRAFFIC_BINDING_BACKFILL_MIGRATION,
     CODEX_AGENT_SESSION_MIGRATION,
+    ASSET_RISK_MIGRATION,
 )
 
 
@@ -1132,6 +1142,7 @@ def _legacy_columns() -> tuple[tuple[str, str, str], ...]:
         ("coverage_entries", "domains_json", "TEXT NOT NULL DEFAULT '[]'"),
         ("coverage_entries", "confidence", "TEXT NOT NULL DEFAULT 'medium'"),
         ("coverage_entries", "requests_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("asset_nodes", "asset_risk", "TEXT NOT NULL DEFAULT '{}'"),
         ("auth_profiles", "login_path", "TEXT NOT NULL DEFAULT ''"),
         ("auth_profiles", "login_method", "TEXT NOT NULL DEFAULT 'POST'"),
         ("auth_profiles", "login_body_json", "TEXT NOT NULL DEFAULT '{}'"),

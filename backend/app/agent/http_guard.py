@@ -14,6 +14,7 @@ import json
 from typing import Any
 
 from ..honeypot import quarantine_block
+from ..netguard import is_quarantined
 from ..store import (
     create_approval,
     find_approval_grant,
@@ -74,7 +75,23 @@ def evaluate_http_probe_guard(
         f"{target_url}\n{arguments_text}".encode("utf-8")
     ).hexdigest()
 
-    honeypot = quarantine_block(task, probe)
+    honeypot = quarantine_block(task, probe, extra_files=extra_files)
+    if honeypot is None and is_quarantined(str(task.get("target") or "")):
+        honeypot = quarantine_block(
+            {
+                **task,
+                "coverage": {
+                    **(task.get("coverage") or {}),
+                    "honeypot": {
+                        "suspected": True,
+                        "score": 100,
+                        "signals": ["netguard:quarantined"],
+                    },
+                },
+            },
+            probe,
+            extra_files=extra_files,
+        )
     if honeypot is not None:
         record_tool_guard_decision(
             task_id=task["id"],

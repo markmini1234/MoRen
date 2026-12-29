@@ -96,6 +96,9 @@ def list_asset_inventory(
         item["attributes"] = json.loads(
             item.pop("attributes") or "{}"
         )
+        item["asset_risk"] = json.loads(
+            item.pop("asset_risk") or "{}"
+        )
         item["sources"] = sorted(
             {
                 value

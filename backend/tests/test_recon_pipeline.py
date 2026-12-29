@@ -199,6 +199,7 @@ async def test_recon_pipeline_records_waf_after_empty_403(monkeypatch) -> None:
     assert any("HTTP 403" in item for item in limitations)
     assert captured["coverage"]["waf"]["vendor"] == "cloudflare"
     assert captured["coverage"]["waf"]["blocked"] is True
+    assert captured["coverage"]["waf"]["detected"] is True
     assert captured["coverage"]["waf"]["probe_tool"] == "waf_probe"
     assert result["coverage"]["waf"]["blocked"] is True
     json.dumps(captured["coverage"], ensure_ascii=False)
@@ -304,6 +305,9 @@ async def test_recon_pipeline_marks_suspected_honeypot(monkeypatch) -> None:
     assessment = captured["coverage"]["honeypot"]
     assert assessment["suspected"] is True
     assert assessment["action"] == "quarantine"
+    assert assessment["quarantined_assets"] == ["https://example.com"]
+    assert assessment["policy"]["quarantined"] is True
+    assert assessment["policy"]["download_mode"] == "sandbox_only"
     assert any("蜜罐" in item for item in captured["coverage"]["limitations"])
     assert result["coverage"]["honeypot"]["suspected"] is True
     assert task["coverage"]["honeypot"]["suspected"] is True
