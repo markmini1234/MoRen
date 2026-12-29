@@ -366,8 +366,8 @@ export function FindingsPage({
                 }}
               >
                 <span>
-                  <i className={`severity-badge ${finding.severity.toLowerCase()}`}>
-                    {severityMeta[finding.severity].label}
+                  <i className={`severity-badge ${String(finding.severity || "medium").trim().toLowerCase()}`}>
+                    {severityMeta[String(finding.severity || "").trim().toUpperCase() as keyof typeof severityMeta]?.label ?? finding.severity}
                   </i>
                 </span>
                 <span className="finding-main">

@@ -121,6 +121,23 @@ export const endpoints = {
         body: JSON.stringify({ enabled }),
       },
     ),
+  importAgentCapability: (payload: {
+    kind: "skill" | "prompt";
+    content: string;
+    filename?: string;
+    name?: string;
+    description?: string;
+    category?: string;
+    risk_level?: "low" | "medium" | "high";
+    enabled?: boolean;
+  }) =>
+    api<{ imported_count: number; items: AgentCapability[] }>(
+      "/api/agent-capabilities/import",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
   createOrganization: (payload: {
     name: string;
     authorization_ref: string;

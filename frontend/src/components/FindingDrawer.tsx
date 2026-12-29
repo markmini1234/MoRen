@@ -332,8 +332,8 @@ export function FindingDrawer({ finding: initialFinding, onClose, onUpdateStatus
           </div>
           <div className="drawer-title">
             <div className="drawer-tags">
-              <span className={`severity-badge ${finding.severity.toLowerCase()}`}>
-                {severityMeta[finding.severity].label} · {finding.severity}
+              <span className={`severity-badge ${String(finding.severity || "medium").trim().toLowerCase()}`}>
+                {(severityMeta[String(finding.severity || "").trim().toUpperCase() as keyof typeof severityMeta]?.label ?? finding.severity)} · {String(finding.severity || "").trim()}
               </span>
               <span className={`status-badge ${finding.status.toLowerCase()}`}>
                 {findingStatusLabel[finding.status]}

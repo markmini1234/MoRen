@@ -14,9 +14,14 @@ import re
 from typing import Any, Callable, Literal
 from urllib.parse import urlencode
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
-from .agent.request_spec import HttpMethod, PlannedProbe
+from .agent.request_spec import (
+    HttpMethod,
+    PlannedProbe,
+    decode_upload_files,
+    summarize_upload_files,
+)
 from .scope import target_is_authorized, validate_safe_path
 
 
@@ -43,7 +48,9 @@ class SpecRequest(BaseModel):
         "application/json",
         "application/x-www-form-urlencoded",
         "text/plain",
+        "multipart/form-data",
     ] | None = None
+    files: list[dict[str, Any]] = Field(default_factory=list, max_length=10)
     session: str = Field(default="", max_length=120)
     extract: dict[str, str] = Field(default_factory=dict)
 
@@ -60,6 +67,26 @@ class SpecRequest(BaseModel):
         validate_safe_path(probe_path)
         return cleaned
 
+    @field_validator("files")
+    @classmethod
+    def _check_files(
+        cls, value: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        if value:
+            decode_upload_files(value)
+        return value
+
+    @model_validator(mode="after")
+    def _check_upload_combination(self) -> SpecRequest:
+        if self.files:
+            if self.method in {"GET", "HEAD", "OPTIONS"}:
+                raise ValueError("files 仅支持 POST/PUT/PATCH 等可携带请求体的方法")
+            if self.body is not None and not isinstance(self.body, dict):
+                raise ValueError("files 模式下 body 必须是表单字段对象或为空")
+        if self.content_type == "multipart/form-data" and not self.files:
+            raise ValueError("multipart/form-data 需要提供 files")
+        return self
+
     def to_planned_probe(self, purpose: str) -> PlannedProbe:
         kwargs: dict[str, Any] = {
             "method": self.method,
@@ -69,6 +96,11 @@ class SpecRequest(BaseModel):
             "body": self.body,
             "purpose": purpose[:240],
         }
+        if self.files:
+            kwargs["body"] = (
+                dict(self.body) if isinstance(self.body, dict) and self.body else None
+            )
+            return PlannedProbe(**kwargs)
         if self.body is not None:
             kwargs["content_type"] = self.content_type or (
                 "application/json" if isinstance(self.body, dict) else "text/plain"
@@ -350,6 +382,15 @@ def evaluate_spec_assertions(
     }
 
 
+def _evidence_spec_dump(spec: VerificationSpec) -> dict[str, Any]:
+    data = spec.model_dump()
+    for section in ("baseline", "probe", "follow_up_read"):
+        request = data.get(section)
+        if isinstance(request, dict) and request.get("files"):
+            request["files"] = summarize_upload_files(request["files"])
+    return data
+
+
 async def execute_verification_spec(
     spec: VerificationSpec,
     *,
@@ -357,7 +398,10 @@ async def execute_verification_spec(
     scopes: list[str],
     client: Any,
     session_resolver: Callable[[str], dict[str, Any] | None] | None = None,
-    guard_fn: Callable[[PlannedProbe, dict[str, str]], tuple[bool, dict[str, Any] | None]] | None = None,
+    guard_fn: Callable[
+        [PlannedProbe, dict[str, str], list[dict[str, Any]] | None],
+        tuple[bool, dict[str, Any] | None],
+    ] | None = None,
     record_fn: Callable[[SpecRequest, SpecResponse], str] | None = None,
 ) -> dict[str, Any]:
     """受控执行声明式验证规约（所有请求先过 scope 与 guard_fn 门禁）。"""
@@ -366,6 +410,10 @@ async def execute_verification_spec(
         url = _build_url(target, req)
         if not target_is_authorized(url, scopes):
             return None, {"blocked": True, "reason": f"{label} 请求超出授权范围：{req.path}"}
+        try:
+            upload_files = decode_upload_files(req.files)
+        except ValueError as exc:
+            return None, {"blocked": True, "reason": f"验证规约文件参数无效：{exc}"}
         headers = dict(req.headers)
         cookies: dict[str, str] = {}
         if req.session and session_resolver is not None:
@@ -374,16 +422,28 @@ async def execute_verification_spec(
                 return None, {"blocked": True, "reason": f"未知会话 {req.session}"}
             headers = {**(session.get("headers") or {}), **headers}
             cookies.update(session.get("cookies") or {})
+        if upload_files:
+            headers = {
+                key: value
+                for key, value in headers.items()
+                if key.lower() != "content-type"
+            }
         planned = req.to_planned_probe(f"verification-spec:{label}")
         if guard_fn is not None:
-            allowed, block_info = guard_fn(planned, headers)
+            allowed, block_info = guard_fn(planned, headers, req.files or None)
             if not allowed:
                 return None, block_info or {"blocked": True, "reason": f"{label} 被安全门禁拦截"}
         kwargs: dict[str, Any] = {
             "headers": headers,
             "cookies": cookies or None,
         }
-        if req.body is not None and req.method not in {"GET", "HEAD", "OPTIONS"}:
+        if upload_files:
+            kwargs["files"] = upload_files
+            if isinstance(req.body, dict) and req.body:
+                kwargs["data"] = {
+                    str(key): str(value) for key, value in req.body.items()
+                }
+        elif req.body is not None and req.method not in {"GET", "HEAD", "OPTIONS"}:
             if isinstance(req.body, dict) and (req.content_type or "application/json") == "application/json":
                 kwargs["json"] = req.body
             elif isinstance(req.body, dict):
@@ -424,6 +484,7 @@ async def execute_verification_spec(
                 "query": _render_value(req.query, extracted_vars),
                 "headers": _render_value(req.headers, extracted_vars),
                 "body": _render_value(req.body, extracted_vars),
+                "files": _render_value(req.files, extracted_vars),
             }
         )
 
@@ -480,7 +541,7 @@ async def execute_verification_spec(
             if evaluation["passed"]
             else f"声明式验证规约未通过：{'；'.join(evaluation['counter_evidence'])}"
         ),
-        "verification_spec": spec.model_dump(),
+        "verification_spec": _evidence_spec_dump(spec),
         "assertion_results": evaluation,
         "baseline_exchange_id": baseline_resp.exchange_id if baseline_resp else "",
         "follow_up_exchange_id": follow_up_resp.exchange_id if follow_up_resp else "",

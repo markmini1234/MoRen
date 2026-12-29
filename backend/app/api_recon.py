@@ -10,6 +10,11 @@ import httpx
 from .agent.js_analysis import analyze_javascript
 from .openapi_spec import SpecParseError, extract_openapi_operations
 from .scope import target_is_authorized, validate_safe_path
+from .upload_forms import (
+    extract_js_upload_forms,
+    extract_upload_forms,
+    merge_upload_forms,
+)
 
 
 MAX_SCRIPT_BYTES = 512 * 1024
@@ -357,6 +362,39 @@ def _merge_operation(
             else str(existing.get("confidence") or "low")
         ),
     }
+    existing_uploads = [
+        item
+        for item in (existing.get("upload_fields") or [])
+        if isinstance(item, dict) and str(item.get("name") or "").strip()
+    ]
+    incoming_uploads = [
+        item
+        for item in (incoming.get("upload_fields") or [])
+        if isinstance(item, dict) and str(item.get("name") or "").strip()
+    ]
+    if existing_uploads or incoming_uploads:
+        by_name: dict[str, dict[str, Any]] = {}
+        for item in [*existing_uploads, *incoming_uploads]:
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            current = by_name.setdefault(
+                name,
+                {
+                    "name": name,
+                    "accept": str(item.get("accept") or ""),
+                    "multiple": bool(item.get("multiple")),
+                    "required": bool(item.get("required")),
+                },
+            )
+            for key in ("accept", "multiple", "required"):
+                if item.get(key):
+                    current[key] = item[key]
+        merged["upload_fields"] = list(by_name.values())
+    if incoming.get("enctype") or existing.get("enctype"):
+        merged["enctype"] = str(
+            incoming.get("enctype") or existing.get("enctype") or ""
+        )
     for field in ("operation_id", "summary", "security", "document_url", "base_url"):
         if incoming.get(field) and not merged.get(field):
             merged[field] = incoming[field]
@@ -818,6 +856,7 @@ async def run_static_api_recon(
     script_queue: list[str] = []
     script_seen: set[str] = set()
     js_findings: list[dict[str, Any]] = []
+    upload_forms: list[dict[str, Any]] = []
     limitations: list[str] = []
     origin = _origin(target)
 
@@ -866,6 +905,9 @@ async def run_static_api_recon(
             )
             html_bytes = b""
         html = html_bytes.decode("utf-8", errors="replace")
+        upload_forms.extend(
+            extract_upload_forms(html, page_url=page_url)
+        )
         _collect_script_references(
             html,
             page_url=page_url,
@@ -920,6 +962,9 @@ async def run_static_api_recon(
                 continue
             script = script_bytes.decode("utf-8", errors="replace")
             scripts.append(script)
+            upload_forms.extend(
+                extract_js_upload_forms(script, page_url=script_url)
+            )
             js_findings.extend(analyze_javascript(script, script_url))
             script_operations, script_endpoints, script_routes = (
                 _extract_javascript_inventory(script, script_url)
@@ -1007,6 +1052,47 @@ async def run_static_api_recon(
                     f"OpenAPI 文档中有 {external_skipped} 个跨源或越权操作未进入资产清单：{openapi_url}"
                 )
 
+    upload_forms = merge_upload_forms(upload_forms)
+    for form in upload_forms:
+        action = str(form.get("action") or "").strip()
+        if not action.startswith("/"):
+            continue
+        path = _normalize_path(action.split("?", 1)[0])
+        if not _usable_endpoint_path(path):
+            continue
+        if not target_is_authorized(urljoin(target, path), scopes):
+            continue
+        file_fields = [
+            item
+            for item in (form.get("file_fields") or [])
+            if isinstance(item, dict) and str(item.get("name") or "").strip()
+        ]
+        field_names = [
+            str(item.get("name") or "") for item in file_fields
+        ] + [
+            str(item.get("name") or "")
+            for item in (form.get("fields") or [])
+            if isinstance(item, dict) and str(item.get("name") or "").strip()
+        ]
+        method = str(form.get("method") or "POST").upper()
+        if method not in HTTP_METHODS:
+            method = "POST"
+        source = str(form.get("source") or "html-form")
+        _merge_operation(
+            operations,
+            {
+                "method": method,
+                "path": path,
+                "source": source,
+                "confidence": "high" if file_fields else "medium",
+                "parameters": [],
+                "body_fields": list(dict.fromkeys(field_names))[:80],
+                "upload_fields": file_fields,
+                "enctype": str(form.get("enctype") or "multipart/form-data"),
+            },
+        )
+        endpoints.add(path)
+
     probe_paths = list(
         dict.fromkeys(
             path
@@ -1049,5 +1135,6 @@ async def run_static_api_recon(
         "probe_paths": probe_paths[:24],
         "js_findings": js_findings[:80],
         "js_finding_count": len(js_findings),
+        "upload_forms": upload_forms[:80],
         "limitations": list(dict.fromkeys(limitations)),
     }

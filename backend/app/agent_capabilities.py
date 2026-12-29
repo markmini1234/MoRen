@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -9,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .agent.team import AGENT_ROLES_BY_ID, SOURCE_WORKFLOW, WEB_WORKFLOW
+from .config import config
 from .db import audit, fetch_all, fetch_one, transaction
 
 
@@ -2367,6 +2369,229 @@ def set_agent_capability_enabled(
         (capability_id,),
     )
     return _attach_capability_scopes([_decode_capability(updated)])[0] if updated else None
+
+
+def _slugify_custom_capability(raw: str) -> str:
+    ascii_part = re.sub(r"[^a-z0-9]+", "-", str(raw or "").lower()).strip("-")
+    if len(ascii_part) >= 3:
+        return ascii_part[:48]
+    digest = hashlib.sha256(str(raw or "custom").encode("utf-8")).hexdigest()[:10]
+    return f"{ascii_part}-{digest}".strip("-") if ascii_part else f"item-{digest}"
+
+
+def _build_imported_record(
+    *,
+    kind: str,
+    raw_name: str,
+    raw_description: str,
+    raw_category: str,
+    raw_risk: str,
+    content_obj: dict[str, Any],
+    markdown_text: str | None = None,
+) -> dict[str, Any]:
+    clean_name = " ".join(str(raw_name or "").split())[:120]
+    if not clean_name:
+        raise ValueError("导入条目缺少名称（name）")
+    slug = _slugify_custom_capability(clean_name)
+    cap_id = f"{kind}-custom-{slug}"
+    risk = str(raw_risk or "low").strip().lower()
+    if risk not in {"low", "medium", "high"}:
+        risk = "low"
+    category = " ".join(str(raw_category or "").split())[:60] or (
+        "自定义技能" if kind == "skill" else "自定义提示词"
+    )
+    description = " ".join(str(raw_description or "").split())[:400] or (
+        f"自定义导入的{'技能' if kind == 'skill' else '提示词'}：{clean_name}"
+    )
+    content = dict(content_obj)
+    if markdown_text is not None:
+        custom_dir = config.data_dir / "custom_capabilities" / kind
+        custom_dir.mkdir(parents=True, exist_ok=True)
+        md_file = custom_dir / f"{slug}.md"
+        md_file.write_text(markdown_text, encoding="utf-8")
+        content["markdown_path"] = str(md_file)
+    return {
+        "id": cap_id,
+        "kind": kind,
+        "name": clean_name,
+        "description": description,
+        "category": category,
+        "source_names": ["自定义导入"],
+        "source_urls": [],
+        "license": "Custom",
+        "risk_level": risk,
+        "version": "1.0.0",
+        "content": content,
+    }
+
+
+def import_agent_capabilities(
+    *,
+    kind: str,
+    content: str,
+    filename: str = "",
+    name: str = "",
+    description: str = "",
+    category: str = "",
+    risk_level: str = "low",
+    enabled: bool = True,
+    reviewer: str = "本地操作员",
+) -> dict[str, Any]:
+    """导入自定义技能或提示词（支持 Markdown/TXT 文件或 JSON 单条/数组）。"""
+    clean_kind = str(kind or "").strip().lower()
+    if clean_kind not in {"skill", "prompt"}:
+        raise ValueError("kind 必须为 skill 或 prompt")
+    text = str(content or "").strip()
+    if not text:
+        raise ValueError("上传或粘贴的内容不能为空")
+    if len(text) > 512_000:
+        raise ValueError("单次导入内容不能超过 500 KB")
+
+    records: list[dict[str, Any]] = []
+    looks_json = filename.lower().endswith(".json") or text.startswith("{") or text.startswith("[")
+    parsed_json: Any = None
+    if looks_json:
+        try:
+            parsed_json = json.loads(text)
+        except ValueError:
+            if filename.lower().endswith(".json"):
+                raise ValueError("JSON 文件格式解析失败，请检查语法")
+
+    if parsed_json is not None:
+        raw_items = parsed_json if isinstance(parsed_json, list) else [parsed_json]
+        if not raw_items or len(raw_items) > 100:
+            raise ValueError("JSON 导入条目数须在 1 到 100 之间")
+        for idx, item in enumerate(raw_items):
+            if not isinstance(item, dict):
+                raise ValueError(f"第 {idx + 1} 条不是有效的 JSON 对象")
+            item_name = str(item.get("name") or (name if len(raw_items) == 1 else "") or Path(filename).stem).strip()
+            item_desc = str(item.get("description") or (description if len(raw_items) == 1 else "")).strip()
+            item_cat = str(item.get("category") or category).strip()
+            item_risk = str(item.get("risk_level") or risk_level or "low").strip()
+            item_content = item.get("content") if isinstance(item.get("content"), dict) else {}
+            if not item_content:
+                item_content = {
+                    k: v
+                    for k, v in item.items()
+                    if k not in {"id", "kind", "name", "description", "category", "risk_level", "enabled"}
+                }
+            records.append(
+                _build_imported_record(
+                    kind=clean_kind,
+                    raw_name=item_name,
+                    raw_description=item_desc,
+                    raw_category=item_cat,
+                    raw_risk=item_risk,
+                    content_obj=item_content,
+                )
+            )
+    else:
+        frontmatter, body = _parse_skill_frontmatter(text)
+        sections = _parse_markdown_sections(body)
+        stem = Path(filename).stem if filename else ""
+        if stem.lower() == "skill":
+            stem = ""
+        first_heading = sections[0][0] if sections else ""
+        resolved_name = name.strip() or frontmatter.get("name", "").strip() or first_heading or stem or "未命名能力"
+        resolved_desc = description.strip() or frontmatter.get("description", "").strip()
+        if not resolved_desc:
+            first_para = next((line.strip() for line in body.splitlines() if line.strip() and not line.strip().startswith("#")), "")
+            resolved_desc = first_para[:240]
+        resolved_cat = category.strip() or frontmatter.get("category", "").strip()
+        resolved_risk = frontmatter.get("risk_level", "").strip() or risk_level or "low"
+        keywords = _parse_frontmatter_list(frontmatter.get("keywords", "")) if frontmatter.get("keywords") else []
+        steps = _extract_playbook_steps(sections) if clean_kind == "skill" else []
+        content_obj: dict[str, Any] = (
+            {
+                "steps": steps[:12],
+                "keywords": keywords[:20],
+                "raw_markdown": body[:20000],
+            }
+            if clean_kind == "skill"
+            else {
+                "prompt_template": body[:20000],
+                "keywords": keywords[:20],
+            }
+        )
+        records.append(
+            _build_imported_record(
+                kind=clean_kind,
+                raw_name=resolved_name,
+                raw_description=resolved_desc,
+                raw_category=resolved_cat,
+                raw_risk=resolved_risk,
+                content_obj=content_obj,
+                markdown_text=text,
+            )
+        )
+
+    timestamp = datetime.now(UTC).isoformat(timespec="milliseconds")
+    imported_ids: list[str] = []
+    with transaction() as connection:
+        for rec in records:
+            connection.execute(
+                """
+                INSERT INTO agent_capabilities
+                  (id, kind, name, description, category, source_names_json,
+                   source_urls_json, license, risk_level, version, enabled,
+                   content_json, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                  name = excluded.name,
+                  description = excluded.description,
+                  category = excluded.category,
+                  source_names_json = excluded.source_names_json,
+                  risk_level = excluded.risk_level,
+                  enabled = excluded.enabled,
+                  content_json = excluded.content_json,
+                  updated_at = excluded.updated_at
+                """,
+                (
+                    rec["id"],
+                    rec["kind"],
+                    rec["name"],
+                    rec["description"],
+                    rec["category"],
+                    json.dumps(rec["source_names"], ensure_ascii=False),
+                    json.dumps(rec["source_urls"], ensure_ascii=False),
+                    rec["license"],
+                    rec["risk_level"],
+                    rec["version"],
+                    1 if enabled else 0,
+                    json.dumps(rec["content"], ensure_ascii=False),
+                    timestamp,
+                    timestamp,
+                ),
+            )
+            default_role = "vulnerability_analysis" if clean_kind == "skill" else "orchestrator"
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO agent_capability_scopes
+                  (capability_id, role_id, stage_id, priority,
+                   assignment_source, created_at, updated_at)
+                VALUES (?, ?, '', 10, 'custom', ?, ?)
+                """,
+                (rec["id"], default_role, timestamp, timestamp),
+            )
+            imported_ids.append(rec["id"])
+
+    audit(
+        "proj_default",
+        reviewer,
+        "agent_capability.imported",
+        "agent_capability",
+        imported_ids[0],
+        {"kind": clean_kind, "count": len(imported_ids), "ids": imported_ids[:20]},
+    )
+    placeholders = ",".join("?" for _ in imported_ids)
+    saved_rows = fetch_all(
+        f"SELECT * FROM agent_capabilities WHERE id IN ({placeholders})",
+        tuple(imported_ids),
+    )
+    return {
+        "imported_count": len(imported_ids),
+        "items": _attach_capability_scopes([_decode_capability(r) for r in saved_rows]),
+    }
 
 
 def build_agent_capability_context(

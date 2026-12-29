@@ -648,6 +648,17 @@ class AgentCapabilityToggleRequest(BaseModel):
     enabled: bool
 
 
+class AgentCapabilityImportRequest(BaseModel):
+    kind: Literal["skill", "prompt"]
+    content: str = Field(min_length=1, max_length=520_000)
+    filename: str = Field(default="", max_length=200)
+    name: str = Field(default="", max_length=120)
+    description: str = Field(default="", max_length=400)
+    category: str = Field(default="", max_length=60)
+    risk_level: Literal["low", "medium", "high"] = "low"
+    enabled: bool = True
+
+
 class KnowledgeLiveQueryRequest(BaseModel):
     query: str = Field(min_length=2, max_length=200)
     provider_ids: list[str] = Field(default_factory=list, max_length=12)

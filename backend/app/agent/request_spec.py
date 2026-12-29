@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import json
 import re
@@ -152,6 +154,76 @@ RISK_PATTERNS: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = (
 
 
 PROBE_NONCE_PLACEHOLDER = "{{PROBE_NONCE}}"
+
+MAX_UPLOAD_FILES = 10
+MAX_UPLOAD_FILE_BYTES = 5 * 1024 * 1024
+MAX_UPLOAD_TOTAL_BYTES = 20 * 1024 * 1024
+
+
+def decode_upload_files(
+    raw_files: Any,
+) -> list[tuple[str, tuple[str, bytes, str]]]:
+    if raw_files in (None, []):
+        return []
+    if not isinstance(raw_files, list):
+        raise ValueError("files 必须是数组")
+    if len(raw_files) > MAX_UPLOAD_FILES:
+        raise ValueError(f"上传文件数量超过上限 {MAX_UPLOAD_FILES}")
+    decoded: list[tuple[str, tuple[str, bytes, str]]] = []
+    total = 0
+    for item in raw_files:
+        if not isinstance(item, dict):
+            raise ValueError("files 数组每项必须是对象")
+        field = str(item.get("field") or "file").strip() or "file"
+        filename = str(item.get("filename") or "upload.bin").strip() or "upload.bin"
+        content_type = (
+            str(item.get("content_type") or "application/octet-stream").strip()
+            or "application/octet-stream"
+        )
+        for value in (field, filename, content_type):
+            if any(ord(char) < 32 for char in value) or "\r" in value or "\n" in value:
+                raise ValueError("上传文件元数据包含控制字符")
+        encoded = item.get("content_base64")
+        if encoded not in (None, ""):
+            compact = "".join(str(encoded).split())
+            try:
+                data = base64.b64decode(compact, validate=True)
+            except (ValueError, binascii.Error) as exc:
+                raise ValueError(
+                    f"文件 {filename} 的 content_base64 不是合法 Base64"
+                ) from exc
+        else:
+            raw_content = item.get("content")
+            if isinstance(raw_content, bytes):
+                data = raw_content
+            elif raw_content is None:
+                data = b""
+            else:
+                data = str(raw_content).encode("utf-8", "surrogateescape")
+        if len(data) > MAX_UPLOAD_FILE_BYTES:
+            raise ValueError(
+                f"文件 {filename} 超过单文件上限 {MAX_UPLOAD_FILE_BYTES} 字节"
+            )
+        total += len(data)
+        if total > MAX_UPLOAD_TOTAL_BYTES:
+            raise ValueError(
+                f"上传文件总大小超过上限 {MAX_UPLOAD_TOTAL_BYTES} 字节"
+            )
+        decoded.append((field, (filename, data, content_type)))
+    return decoded
+
+
+def summarize_upload_files(raw_files: Any) -> list[dict[str, Any]]:
+    return [
+        {
+            "field": field,
+            "filename": filename,
+            "content_type": content_type,
+            "size": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+        }
+        for field, (filename, data, content_type) in decode_upload_files(raw_files)
+    ]
 
 
 class HttpRequestSpec(BaseModel):

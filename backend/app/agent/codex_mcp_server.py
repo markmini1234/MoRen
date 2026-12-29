@@ -23,7 +23,11 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import httpx
 
-from ..agent.request_spec import PlannedProbe
+from ..agent.request_spec import (
+    PlannedProbe,
+    decode_upload_files,
+    summarize_upload_files,
+)
 from ..agent.request_policy import request_risk_signals
 from ..domain_probes import build_domain_probes
 from ..http_validation import materialize_probe_case
@@ -239,13 +243,21 @@ def _tool_defs() -> list[dict[str, Any]]:
                     },
                     "files": {
                         "type": "array",
-                        "description": "multipart 文件上传：每项 {field,filename,content,content_type}，用于上传/XXE 等场景",
+                        "description": (
+                            "multipart/form-data 文件上传（自动生成 boundary，勿手写 multipart raw_body）："
+                            "每项 {field,filename,content|content_base64,content_type}；"
+                            "二进制文件用 content_base64。单文件上限 5MiB、总上传 20MiB。"
+                        ),
                         "items": {
                             "type": "object",
                             "properties": {
                                 "field": {"type": "string"},
                                 "filename": {"type": "string"},
                                 "content": {"type": "string"},
+                                "content_base64": {
+                                    "type": "string",
+                                    "description": "文件内容的 Base64 编码（二进制上传优先使用）",
+                                },
                                 "content_type": {"type": "string"},
                             },
                         },
@@ -290,6 +302,20 @@ def _tool_defs() -> list[dict[str, Any]]:
                                 "body": {},
                                 "raw_body": {"type": "string"},
                                 "content_type": {"type": "string"},
+                                "files": {
+                                    "type": "array",
+                                    "description": "multipart 文件上传：每项 {field,filename,content|content_base64,content_type}",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "field": {"type": "string"},
+                                            "filename": {"type": "string"},
+                                            "content": {"type": "string"},
+                                            "content_base64": {"type": "string"},
+                                            "content_type": {"type": "string"},
+                                        },
+                                    },
+                                },
                                 "session": {"type": "string"},
                                 "token": {"type": "string"},
                                 "label": {"type": "string", "description": "可选标记，如 control / test"},
@@ -626,6 +652,8 @@ def _tool_defs() -> list[dict[str, Any]]:
                 "受控执行声明式最小影响验证规约（Baseline 对照组 + Probe 实验组 + 可选写后回读 + 客观机检断言）。"
                 "支持在 baseline/probe 中使用 extract（如 {\"token\":\"json:authentication.token\"}）提取变量，"
                 "并在后续步骤的 path/query/headers/body 中通过 {{token}} 复用，用于多步因果验证。"
+                "baseline/probe/follow_up_read 均支持 files（multipart/form-data，含 content_base64 二进制文件），"
+                "可完成“上传 -> 回读”闭环验证。"
                 "所有请求均过范围/审批/预算门禁；未通过或仅状态码断言时返回具体反证，且绝不阻断发现落库。"
             ),
             "inputSchema": {
@@ -636,15 +664,15 @@ def _tool_defs() -> list[dict[str, Any]]:
                     "category": {"type": "string"},
                     "baseline": {
                         "type": "object",
-                        "description": "可选对照组请求 {method, path, query, headers, body, session, extract}",
+                        "description": "可选对照组请求 {method, path, query, headers, body, files, session, extract}",
                     },
                     "probe": {
                         "type": "object",
-                        "description": "必填实验请求 {method, path, query, headers, body, session, extract}",
+                        "description": "必填实验请求 {method, path, query, headers, body, files, session, extract}；files 每项 {field,filename,content|content_base64,content_type}",
                     },
                     "follow_up_read": {
                         "type": "object",
-                        "description": "可选写后回读或第2步验真请求（支持 {{var}} 引用前序 extract 变量）",
+                        "description": "可选写后回读或第2步验真请求（支持 {{var}} 引用前序 extract 变量，同样支持 files）",
                     },
                     "assertions": {
                         "type": "array",
@@ -1015,8 +1043,14 @@ def _execute_probe_item(
 
     try:
         probe = PlannedProbe(**probe_kwargs)
+        multipart_files = decode_upload_files(args.get("files"))
     except ValueError as exc:
         return {"blocked": True, "reason": f"请求参数校验失败：{exc}"}
+    if multipart_files and method in {"GET", "HEAD", "OPTIONS"}:
+        return {
+            "blocked": True,
+            "reason": "文件上传仅支持 POST/PUT/PATCH 等方法",
+        }
     files_arg = args.get("files")
     if not target_is_authorized(f"{target}{path if path.startswith('/') else '/' + path}", scopes):
         return {"error": "越界，拒绝", "blocked": True, "reason": "目标超出授权范围"}
@@ -1030,22 +1064,18 @@ def _execute_probe_item(
         return guard_result or {"blocked": True, "reason": "门禁拦截"}
 
     url = f"{target}/{path.lstrip('/')}"
-    if content_type:
+    if multipart_files:
+        headers = {
+            key: value
+            for key, value in headers.items()
+            if key.lower() != "content-type"
+        }
+    elif content_type:
         headers["Content-Type"] = content_type
 
-    multipart_files: list[tuple[str, tuple[str, bytes, str]]] = []
     form_data: dict[str, str] = {}
-    if isinstance(files_arg, list) and files_arg:
-        for item in files_arg:
-            if not isinstance(item, dict):
-                continue
-            field = str(item.get("field") or "file")
-            filename = str(item.get("filename") or "upload.bin")
-            fcontent = str(item.get("content") or "").encode("utf-8", "surrogateescape")
-            fct = str(item.get("content_type") or "application/octet-stream")
-            multipart_files.append((field, (filename, fcontent, fct)))
-        if body_arg is not None and isinstance(body_arg, dict):
-            form_data.update({str(k): str(v) for k, v in body_arg.items()})
+    if multipart_files and isinstance(body_arg, dict):
+        form_data.update({str(k): str(v) for k, v in body_arg.items()})
 
     started = time.monotonic()
     with httpx.Client(timeout=request_timeout, follow_redirects=False) as client:
@@ -1076,7 +1106,25 @@ def _execute_probe_item(
         str(k): ("<redacted>" if str(k).lower() in {"authorization", "cookie", "x-api-key"} else str(v))
         for k, v in sent_headers.items()
     }
-    request_body_text = resp.request.content.decode("utf-8", errors="replace")
+    if multipart_files:
+        request_body_text = json.dumps(
+            {
+                "multipart": True,
+                "fields": form_data,
+                "files": [
+                    {
+                        "field": field,
+                        "filename": value[0],
+                        "content_type": value[2],
+                        "size": len(value[1]),
+                    }
+                    for field, value in multipart_files
+                ],
+            },
+            ensure_ascii=False,
+        )
+    else:
+        request_body_text = resp.request.content.decode("utf-8", errors="replace")
     exchange = record_traffic_exchange(
         task_id=task["id"],
         organization_id=task["organization_id"],
@@ -2528,10 +2576,29 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         except Exception as exc:
             return {"verified": False, "blocked": True, "reason": f"验证规约校验失败：{exc}"}
 
-        def _guard_spec(planned: PlannedProbe, hdrs: dict[str, str]) -> tuple[bool, dict[str, Any] | None]:
-            return evaluate_http_probe_guard(task, planned, extra_headers=hdrs)
+        def _guard_spec(
+            planned: PlannedProbe,
+            hdrs: dict[str, str],
+            files: list[dict[str, Any]] | None = None,
+        ) -> tuple[bool, dict[str, Any] | None]:
+            return evaluate_http_probe_guard(
+                task, planned, extra_headers=hdrs, extra_files=files
+            )
 
         def _record_spec(req: Any, resp: Any) -> str:
+            upload_files = summarize_upload_files(getattr(req, "files", None))
+            if upload_files:
+                request_body = json.dumps(
+                    {
+                        "form": req.body if isinstance(req.body, dict) else {},
+                        "files": upload_files,
+                    },
+                    ensure_ascii=False,
+                )
+            elif isinstance(req.body, dict):
+                request_body = json.dumps(req.body, ensure_ascii=False)
+            else:
+                request_body = str(req.body or "")
             ex = record_traffic_exchange(
                 task_id=task_id,
                 organization_id=task["organization_id"],
@@ -2539,11 +2606,7 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 method=resp.method,
                 url=resp.url,
                 request_headers=req.headers,
-                request_body=(
-                    json.dumps(req.body, ensure_ascii=False)
-                    if isinstance(req.body, dict)
-                    else str(req.body or "")
-                ),
+                request_body=request_body,
                 response_status=resp.status,
                 response_headers=resp.headers,
                 response_body=resp.body_text.encode("utf-8", errors="replace"),

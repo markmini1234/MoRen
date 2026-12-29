@@ -23,6 +23,7 @@ def build_target_contract(
     discovered_paths: list[str] | None = None,
     browser_endpoints: list[str] | None = None,
     auth_profiles: list[dict[str, Any]] | None = None,
+    upload_forms: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """构建结构化的目标接口/角色/对象契约，并派生优先级测试假设。"""
     endpoints: list[dict[str, Any]] = []
@@ -51,6 +52,11 @@ def build_target_contract(
             if isinstance(p, dict) and p.get("name")
         ]
         body_fields = [str(f) for f in (op.get("body_fields") or []) if f]
+        upload_fields = [
+            dict(field)
+            for field in (op.get("upload_fields") or [])
+            if isinstance(field, dict) and str(field.get("name") or "").strip()
+        ]
         has_path_param = bool(_PATH_PARAM_RE.search(path)) or any(
             p["location"] == "path" for p in params
         )
@@ -60,6 +66,8 @@ def build_target_contract(
             "params": params,
             "body_fields": body_fields,
             "has_path_param": has_path_param,
+            "upload_fields": upload_fields,
+            "enctype": str(op.get("enctype") or ""),
         }
         endpoints.append(entry)
         if has_path_param:
@@ -68,6 +76,113 @@ def build_target_contract(
             write_operations.append(entry)
         if any(p["name"].lower() in _REDIRECT_PARAM_HINTS for p in params):
             redirect_candidates.append(entry)
+
+    def merge_upload_fields(
+        endpoint: dict[str, Any],
+        file_fields: list[dict[str, Any]],
+        enctype: str,
+    ) -> None:
+        existing = endpoint.setdefault("upload_fields", [])
+        names = {
+            str(item.get("name") or "")
+            for item in existing
+            if isinstance(item, dict)
+        }
+        for field in file_fields:
+            name = str(field.get("name") or "").strip()
+            if not name or name in names:
+                continue
+            existing.append(dict(field))
+            names.add(name)
+        if enctype and not endpoint.get("enctype"):
+            endpoint["enctype"] = enctype
+        if existing:
+            endpoint["body_fields"] = list(
+                dict.fromkeys(
+                    [
+                        *(endpoint.get("body_fields") or []),
+                        *[
+                            str(item.get("name") or "")
+                            for item in existing
+                            if isinstance(item, dict) and item.get("name")
+                        ],
+                    ]
+                )
+            )
+
+    normalized_forms: list[dict[str, Any]] = []
+    unscoped_forms: list[dict[str, Any]] = []
+    for form in upload_forms or []:
+        if not isinstance(form, dict):
+            continue
+        action = str(form.get("action") or "").strip().split("?", 1)[0]
+        method = str(form.get("method") or "POST").upper()
+        if method not in {"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"}:
+            method = "POST"
+        file_fields = [
+            dict(field)
+            for field in (form.get("file_fields") or [])
+            if isinstance(field, dict) and str(field.get("name") or "").strip()
+        ]
+        enctype = str(
+            form.get("enctype")
+            or ("multipart/form-data" if file_fields else "")
+        ).strip().lower()
+        if not file_fields and enctype != "multipart/form-data":
+            continue
+        normalized = {
+            "action": action if action.startswith("/") else "",
+            "method": method,
+            "enctype": enctype or "multipart/form-data",
+            "file_fields": file_fields,
+            "fields": [
+                dict(field)
+                for field in (form.get("fields") or [])
+                if isinstance(field, dict) and str(field.get("name") or "").strip()
+            ],
+            "source": str(form.get("source") or "html-form"),
+        }
+        normalized_forms.append(normalized)
+        if not normalized["action"]:
+            unscoped_forms.append(normalized)
+            continue
+        key = (method, normalized["action"])
+        endpoint = next(
+            (
+                item
+                for item in endpoints
+                if item["method"] == method and item["path"] == normalized["action"]
+            ),
+            None,
+        )
+        if endpoint is None:
+            has_path_param = bool(
+                _PATH_PARAM_RE.search(normalized["action"])
+            )
+            endpoint = {
+                "method": method,
+                "path": normalized["action"],
+                "params": [],
+                "body_fields": [
+                    str(field.get("name") or "")
+                    for field in file_fields
+                    if field.get("name")
+                ],
+                "has_path_param": has_path_param,
+                "upload_fields": [],
+                "enctype": enctype,
+            }
+            endpoints.append(endpoint)
+            seen_ep.add(key)
+            if has_path_param:
+                object_resources.append(endpoint)
+            if method not in {"GET", "HEAD", "OPTIONS"}:
+                write_operations.append(endpoint)
+        merge_upload_fields(
+            endpoint,
+            file_fields,
+            normalized["enctype"],
+        )
 
     for raw_path in [*(discovered_paths or []), *(browser_endpoints or [])]:
         path = str(raw_path or "").strip()
@@ -87,6 +202,29 @@ def build_target_contract(
         endpoints.append(entry)
         if entry["has_path_param"]:
             object_resources.append(entry)
+
+    if unscoped_forms:
+        upload_path_hints = (
+            "upload",
+            "file",
+            "image",
+            "avatar",
+            "photo",
+            "media",
+            "attachment",
+            "document",
+            "profile",
+        )
+        for endpoint in endpoints:
+            lower_path = str(endpoint.get("path") or "").lower()
+            if not any(hint in lower_path for hint in upload_path_hints):
+                continue
+            for form in unscoped_forms:
+                merge_upload_fields(
+                    endpoint,
+                    form["file_fields"],
+                    form["enctype"],
+                )
 
     roles = [
         {
@@ -144,6 +282,28 @@ def build_target_contract(
                 ["status_in", "json_field_equals", "follow_up_changed"],
             )
 
+    for endpoint in endpoints:
+        upload_fields = endpoint.get("upload_fields") or []
+        if not upload_fields:
+            continue
+        field_names = ", ".join(
+            str(field.get("name") or "")
+            for field in upload_fields
+            if isinstance(field, dict) and field.get("name")
+        )
+        _add_hyp(
+            "file_upload",
+            86,
+            str(endpoint.get("method") or "POST"),
+            str(endpoint.get("path") or ""),
+            (
+                f"上传接口 {endpoint.get('method')} {endpoint.get('path')} "
+                f"使用 {endpoint.get('enctype') or 'multipart/form-data'}，"
+                f"文件字段 {field_names or '未命名'}，需验证认证/类型/扩展名/大小边界"
+            ),
+            ["status_in", "json_field_present", "body_contains", "follow_up_changed"],
+        )
+
     # 3. 敏感端点未授权访问（BFLA / Unauth）
     for ep in endpoints[:30]:
         if any(hint in ep["path"].lower() for hint in _SENSITIVE_PATH_HINTS):
@@ -177,6 +337,7 @@ def build_target_contract(
         "roles": roles,
         "endpoints": endpoints[:60],
         "derived_hypotheses": hypotheses,
+        "upload_forms": normalized_forms[:80],
     }
 
 
@@ -205,7 +366,26 @@ _COVERAGE_DOMAINS: tuple[dict[str, Any], ...] = (
     {
         "id": "file_backup_exposure",
         "label": "文件暴露、备份与上传校验",
-        "path_hints": (".bak", ".old", ".sql", ".env", ".git", "backup", "upload", "complaint", "ftp", "assets", "static", "files"),
+        "path_hints": (
+            ".bak",
+            ".old",
+            ".sql",
+            ".env",
+            ".git",
+            "backup",
+            "upload",
+            "complaint",
+            "ftp",
+            "assets",
+            "static",
+            "files",
+            "file",
+            "image",
+            "avatar",
+            "media",
+            "attachment",
+            "document",
+        ),
         "finding_hints": ("backup", "directory", "upload", "file", "备份", "目录", "上传", "文件"),
         "suggested_next": "检查目录列表、备份文件后缀、空字节/双编码绕过及文件上传类型/大小/XML/ZIP 校验",
     },
@@ -249,6 +429,7 @@ _HYPOTHESIS_DOMAIN_KINDS: dict[str, tuple[str, ...]] = {
     "unauth_or_bfla": ("access_control", "auth_session"),
     "mass_assignment": ("business_logic",),
     "open_redirect": ("client_frontend",),
+    "file_upload": ("file_backup_exposure",),
 }
 
 

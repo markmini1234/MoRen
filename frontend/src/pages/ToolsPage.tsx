@@ -1,21 +1,22 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ChangeEvent } from "react";
 import {
   BookOpen,
   Blocks,
   Bot,
   Box,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   CircleDashed,
-  Cpu,
   ExternalLink,
   FileText,
-  Gauge,
   PlugZap,
   Plus,
   RefreshCw,
   Search,
   ShieldCheck,
   Trash2,
+  Upload,
   Wrench,
 } from "lucide-react";
 import { endpoints } from "../api";
@@ -115,7 +116,18 @@ export function ToolsPage({ tools }: ToolsPageProps) {
     useState<AgentCapabilityCatalog | null>(null);
   const [capabilityQuery, setCapabilityQuery] = useState("");
   const [capabilityError, setCapabilityError] = useState("");
+  const [capabilityNotice, setCapabilityNotice] = useState("");
   const [capabilityBusyId, setCapabilityBusyId] = useState("");
+  const [capabilityPage, setCapabilityPage] = useState(1);
+  const [capabilityPageSize, setCapabilityPageSize] = useState(12);
+  const [importOpen, setImportOpen] = useState(false);
+  const [importFilename, setImportFilename] = useState("");
+  const [importName, setImportName] = useState("");
+  const [importCategory, setImportCategory] = useState("");
+  const [importRisk, setImportRisk] = useState<"low" | "medium" | "high">("low");
+  const [importContent, setImportContent] = useState("");
+  const [importing, setImporting] = useState(false);
+  const [importError, setImportError] = useState("");
   const [selectedCapability, setSelectedCapability] =
     useState<AgentCapability | null>(null);
   const [bindingServer, setBindingServer] = useState<McpServer | null>(null);
@@ -156,6 +168,77 @@ export function ToolsPage({ tools }: ToolsPageProps) {
       void loadCapabilities();
     }
   }, [tab, capabilityCatalog]);
+
+  useEffect(() => {
+    setCapabilityPage(1);
+  }, [tab, capabilityQuery, capabilityPageSize]);
+
+  function openImportModal() {
+    setImportFilename("");
+    setImportName("");
+    setImportCategory("");
+    setImportRisk("low");
+    setImportContent("");
+    setImportError("");
+    setImportOpen(true);
+  }
+
+  function handleImportFile(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    if (file.size > 512 * 1024) {
+      setImportError(t("文件超过 500 KB 上限。", "File exceeds 500 KB limit."));
+      return;
+    }
+    setImportError("");
+    setImportFilename(file.name);
+    const reader = new FileReader();
+    reader.onload = () => {
+      setImportContent(String(reader.result ?? ""));
+    };
+    reader.onerror = () => {
+      setImportError(t("读取文件失败。", "Failed to read file."));
+    };
+    reader.readAsText(file, "utf-8");
+  }
+
+  async function submitImport(event: React.FormEvent) {
+    event.preventDefault();
+    if (!importContent.trim()) {
+      setImportError(t("请先选择文件或粘贴内容。", "Please upload a file or paste content."));
+      return;
+    }
+    setImporting(true);
+    setImportError("");
+    setCapabilityNotice("");
+    try {
+      const res = await endpoints.importAgentCapability({
+        kind: capabilityKind,
+        content: importContent,
+        filename: importFilename,
+        name: importName.trim(),
+        category: importCategory.trim(),
+        risk_level: importRisk,
+        enabled: true,
+      });
+      setImportOpen(false);
+      setCapabilityPage(1);
+      await loadCapabilities();
+      setCapabilityNotice(
+        t(
+          `已成功导入 ${res.imported_count} 项${capabilityKind === "skill" ? "技能" : "提示词"}。`,
+          `Imported ${res.imported_count} ${capabilityKind}(s) successfully.`,
+        ),
+      );
+    } catch (caught) {
+      setImportError(
+        caught instanceof Error ? caught.message : t("导入失败，请检查文件格式。", "Import failed."),
+      );
+    } finally {
+      setImporting(false);
+    }
+  }
 
   async function toggleCapability(capability: AgentCapability) {
     setCapabilityBusyId(capability.id);
@@ -321,6 +404,28 @@ export function ToolsPage({ tools }: ToolsPageProps) {
       JSON.stringify(item.content),
     ].some((value) => value.toLowerCase().includes(needle));
   });
+  const totalCapabilityPages = Math.max(
+    1,
+    Math.ceil(visibleCapabilities.length / capabilityPageSize),
+  );
+  const safeCapabilityPage = Math.min(capabilityPage, totalCapabilityPages);
+  const pagedCapabilities = visibleCapabilities.slice(
+    (safeCapabilityPage - 1) * capabilityPageSize,
+    safeCapabilityPage * capabilityPageSize,
+  );
+  const pageNumbers: Array<number | "ellipsis"> = (() => {
+    if (totalCapabilityPages <= 7) {
+      return Array.from({ length: totalCapabilityPages }, (_, idx) => idx + 1);
+    }
+    const pages: Array<number | "ellipsis"> = [1];
+    const start = Math.max(2, safeCapabilityPage - 1);
+    const end = Math.min(totalCapabilityPages - 1, safeCapabilityPage + 1);
+    if (start > 2) pages.push("ellipsis");
+    for (let p = start; p <= end; p += 1) pages.push(p);
+    if (end < totalCapabilityPages - 1) pages.push("ellipsis");
+    pages.push(totalCapabilityPages);
+    return pages;
+  })();
   const selectedContent = (selectedCapability?.content ?? {}) as {
     steps?: string[];
     required_evidence?: string[];
@@ -440,60 +545,6 @@ export function ToolsPage({ tools }: ToolsPageProps) {
                 );
               })}
             </div>
-
-            <section className="panel borrowed-panel">
-              <header className="panel-head">
-                <div>
-                  <span className="eyebrow">DESIGN REFERENCES</span>
-                  <h2>开源项目能力吸收</h2>
-                </div>
-                <span className="honest-badge">源码内化与行为对齐</span>
-              </header>
-              <div className="borrowed-grid">
-                <article>
-                  <div className="borrowed-head">
-                    <Gauge size={19} />
-                    <div>
-                      <strong>Strix</strong>
-                      <small>Apache-2.0</small>
-                    </div>
-                  </div>
-                  <p>吸收严格发现结构、输出限额、去重、覆盖记录与高风险动作护栏。</p>
-                  <span>已转化为原生证据协议与审计边界</span>
-                  <a href="https://github.com/usestrix/strix" target="_blank" rel="noreferrer">
-                    查看源码 <ExternalLink size={12} />
-                  </a>
-                </article>
-                <article>
-                  <div className="borrowed-head">
-                    <ShieldCheck size={19} />
-                    <div>
-                      <strong>Shannon</strong>
-                      <small>AGPL-3.0 · 仅方法参考</small>
-                    </div>
-                  </div>
-                  <p>吸收阶段流水线、独立验证、结果对账与“失败不能伪装为无发现”。</p>
-                  <span>代码独立实现，未复制 AGPL 源文件</span>
-                  <a href="https://github.com/KeygraphHQ/shannon" target="_blank" rel="noreferrer">
-                    查看源码 <ExternalLink size={12} />
-                  </a>
-                </article>
-                <article>
-                  <div className="borrowed-head">
-                    <Cpu size={19} />
-                    <div>
-                      <strong>PentAGI</strong>
-                      <small>MIT</small>
-                    </div>
-                  </div>
-                  <p>吸收工具注册/执行器、结构化 Agent 结果、调用日志与持久化记忆思路。</p>
-                  <span>首轮接入保持无 Shell 的轻量执行面</span>
-                  <a href="https://github.com/vxcontrol/pentagi" target="_blank" rel="noreferrer">
-                    查看源码 <ExternalLink size={12} />
-                  </a>
-                </article>
-              </div>
-            </section>
           </>
         )}
 
@@ -529,23 +580,38 @@ export function ToolsPage({ tools }: ToolsPageProps) {
                   onChange={(event) => setCapabilityQuery(event.target.value)}
                   placeholder={
                     tab === "skills"
-                      ? "搜索技能名称、漏洞类别或来源项目"
-                      : "搜索提示词角色、用途或来源项目"
+                      ? t("搜索技能名称、漏洞类别或来源项目", "Search skill name, category, or source")
+                      : t("搜索提示词角色、用途或来源项目", "Search prompt role, purpose, or source")
                   }
                   aria-label={
-                    tab === "skills" ? "搜索技能管理" : "搜索提示词管理"
+                    tab === "skills" ? t("搜索技能管理", "Search skills") : t("搜索提示词管理", "Search prompts")
                   }
                 />
               </label>
+              <button
+                className="btn btn-gold btn-small"
+                type="button"
+                onClick={openImportModal}
+              >
+                <Upload size={13} />
+                {tab === "skills" ? t("上传导入技能", "Import Skill") : t("上传导入提示词", "Import Prompt")}
+              </button>
               <button
                 className="btn btn-ghost btn-small"
                 type="button"
                 onClick={() => void loadCapabilities()}
               >
                 <RefreshCw size={13} />
-                刷新能力包
+                {t("刷新能力包", "Refresh")}
               </button>
             </div>
+
+            {capabilityNotice && (
+              <div className="form-success">
+                <CheckCircle2 size={15} />
+                {capabilityNotice}
+              </div>
+            )}
 
             {capabilityError && (
               <div className="form-error">
@@ -555,7 +621,7 @@ export function ToolsPage({ tools }: ToolsPageProps) {
             )}
 
             <div className="capability-grid">
-              {visibleCapabilities.map((capability) => (
+              {pagedCapabilities.map((capability) => (
                 <article
                   key={capability.id}
                   className={`panel capability-card ${capability.enabled ? "enabled" : "disabled"}`}
@@ -623,8 +689,78 @@ export function ToolsPage({ tools }: ToolsPageProps) {
             {capabilityCatalog && visibleCapabilities.length === 0 && (
               <div className="knowledge-source-empty">
                 <Search size={24} />
-                <strong>没有匹配的能力包</strong>
-                <p>调整关键词后重试；能力包来源于已核对许可证的上游项目。</p>
+                <strong>{t("没有匹配的能力包", "No matching items")}</strong>
+                <p>{t("调整关键词后重试，或点击上方按钮上传导入自定义能力包。", "Try different keywords or upload a custom item above.")}</p>
+              </div>
+            )}
+
+            {visibleCapabilities.length > 0 && (
+              <div
+                className="pagination-bar"
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                  marginTop: 18,
+                }}
+              >
+                <span>
+                  {t(
+                    `第 ${safeCapabilityPage} / ${totalCapabilityPages} 页 · 共 ${visibleCapabilities.length} 项`,
+                    `Page ${safeCapabilityPage} / ${totalCapabilityPages} · ${visibleCapabilities.length} items`,
+                  )}
+                </span>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <label className="filter-field" style={{ marginRight: 6 }}>
+                    <select
+                      value={capabilityPageSize}
+                      onChange={(event) => setCapabilityPageSize(Number(event.target.value))}
+                      aria-label={t("每页显示数量", "Items per page")}
+                    >
+                      <option value={12}>{t("12 项 / 页", "12 / page")}</option>
+                      <option value={24}>{t("24 项 / 页", "24 / page")}</option>
+                      <option value={48}>{t("48 项 / 页", "48 / page")}</option>
+                    </select>
+                  </label>
+                  <button
+                    className="btn btn-small btn-ghost"
+                    type="button"
+                    disabled={safeCapabilityPage <= 1}
+                    onClick={() => setCapabilityPage((p) => Math.max(1, p - 1))}
+                  >
+                    <ChevronLeft size={14} />
+                    {t("上一页", "Prev")}
+                  </button>
+                  {pageNumbers.map((entry, idx) =>
+                    entry === "ellipsis" ? (
+                      <span key={`e-${idx}`} style={{ padding: "0 4px", opacity: 0.6 }}>
+                        …
+                      </span>
+                    ) : (
+                      <button
+                        key={entry}
+                        type="button"
+                        className={`btn btn-small ${entry === safeCapabilityPage ? "btn-gold" : "btn-ghost"}`}
+                        onClick={() => setCapabilityPage(entry)}
+                      >
+                        {entry}
+                      </button>
+                    ),
+                  )}
+                  <button
+                    className="btn btn-small btn-ghost"
+                    type="button"
+                    disabled={safeCapabilityPage >= totalCapabilityPages}
+                    onClick={() =>
+                      setCapabilityPage((p) => Math.min(totalCapabilityPages, p + 1))
+                    }
+                  >
+                    {t("下一页", "Next")}
+                    <ChevronRight size={14} />
+                  </button>
+                </div>
               </div>
             )}
           </section>
@@ -1286,6 +1422,111 @@ export function ToolsPage({ tools }: ToolsPageProps) {
               </button>
             </div>
           </div>
+        </Modal>
+      )}
+
+      {importOpen && (
+        <Modal
+          title={
+            capabilityKind === "skill"
+              ? t("上传导入技能", "Import Skill")
+              : t("上传导入提示词", "Import Prompt")
+          }
+          eyebrow={capabilityKind === "skill" ? "IMPORT SKILL" : "IMPORT PROMPT"}
+          onClose={() => setImportOpen(false)}
+        >
+          <form className="form-stack" onSubmit={(event) => void submitImport(event)}>
+            <label className="field">
+              <span>{t("选择本地文件（支持 .md / .txt / .json）", "Choose File (.md / .txt / .json)")}</span>
+              <input
+                type="file"
+                accept=".md,.markdown,.txt,.json,text/markdown,text/plain,application/json"
+                onChange={handleImportFile}
+              />
+              <small>
+                {importFilename
+                  ? t(`已载入文件：${importFilename}`, `Loaded file: ${importFilename}`)
+                  : t(
+                      "支持 SKILL.md（自动解析 YAML frontmatter）、普通 Markdown/TXT，或 JSON 单条/数组批量导入。",
+                      "Supports SKILL.md (YAML frontmatter), Markdown/TXT, or single/batch JSON.",
+                    )}
+              </small>
+            </label>
+
+            <div className="field-grid">
+              <label className="field">
+                <span>{t("名称（可选，留空自动解析）", "Name (optional)")}</span>
+                <input
+                  value={importName}
+                  onChange={(event) => setImportName(event.target.value)}
+                  placeholder={
+                    capabilityKind === "skill"
+                      ? t("例如：API 权限审计清单", "e.g. API Auth Review Checklist")
+                      : t("例如：报告摘要专家", "e.g. Report Summarizer")
+                  }
+                />
+              </label>
+              <label className="field">
+                <span>{t("分类（可选）", "Category (optional)")}</span>
+                <input
+                  value={importCategory}
+                  onChange={(event) => setImportCategory(event.target.value)}
+                  placeholder={
+                    capabilityKind === "skill"
+                      ? t("自定义技能", "Custom Skill")
+                      : t("自定义提示词", "Custom Prompt")
+                  }
+                />
+              </label>
+            </div>
+
+            <label className="field">
+              <span>{t("影响等级", "Risk Level")}</span>
+              <select
+                value={importRisk}
+                onChange={(event) =>
+                  setImportRisk(event.target.value as "low" | "medium" | "high")
+                }
+              >
+                <option value="low">{t("低影响", "Low")}</option>
+                <option value="medium">{t("中等影响", "Medium")}</option>
+                <option value="high">{t("高影响", "High")}</option>
+              </select>
+            </label>
+
+            <label className="field">
+              <span>{t("内容（上传文件后自动填充，也可直接粘贴）", "Content (auto-filled from file or paste directly)")}</span>
+              <textarea
+                rows={10}
+                value={importContent}
+                onChange={(event) => setImportContent(event.target.value)}
+                placeholder={
+                  capabilityKind === "skill"
+                    ? "---\nname: custom-skill\ndescription: 简短说明\n---\n\n## 步骤\n- 步骤 1..."
+                    : "输入系统提示词模板，或粘贴 JSON 对象/数组…"
+                }
+              />
+            </label>
+
+            {importError && <div className="form-error">{importError}</div>}
+            <div className="modal-actions">
+              <button
+                className="btn btn-ghost"
+                type="button"
+                onClick={() => setImportOpen(false)}
+              >
+                {t("取消", "Cancel")}
+              </button>
+              <button
+                className="btn btn-gold"
+                type="submit"
+                disabled={importing || !importContent.trim()}
+              >
+                <Upload size={14} />
+                {importing ? t("正在导入…", "Importing…") : t("确认导入并启用", "Import & Enable")}
+              </button>
+            </div>
+          </form>
         </Modal>
       )}
 

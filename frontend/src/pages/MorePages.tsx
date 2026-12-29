@@ -536,8 +536,8 @@ export function InventoryContent({
                   <div className="weakness-list">
                     {assetFindings.map((finding) => (
                       <div key={finding.id}>
-                        <span className={`severity-badge ${finding.severity.toLowerCase()}`}>
-                          {severityMeta[finding.severity].label}
+                        <span className={`severity-badge ${String(finding.severity || "medium").trim().toLowerCase()}`}>
+                          {severityMeta[String(finding.severity || "").trim().toUpperCase() as keyof typeof severityMeta]?.label ?? finding.severity}
                         </span>
                         <strong>{lang === "en" ? finding.title_en || finding.title : finding.title_zh || finding.title}</strong>
                         <em>{findingStatusLabel[finding.status]}</em>

@@ -9,6 +9,7 @@ import httpx
 from .agent.browser_probe import browser_probe_available, run_browser_recon
 from .agent.scanner import run_recon
 from .target_contract import build_target_contract
+from .upload_forms import extract_upload_forms, merge_upload_forms
 from .api_recon import run_static_api_recon
 from .domain_recon import discover_domain_surface
 from .fingerprint_engine import sync_task_fingerprints_state
@@ -95,6 +96,10 @@ def merge_api_recon_surfaces(
                 *(authenticated.get("openapi_documents") or []),
             ]
         }.values()
+    )
+    merged["upload_forms"] = merge_upload_forms(
+        anonymous.get("upload_forms"),
+        authenticated.get("upload_forms"),
     )
     return {
         **merged,
@@ -401,12 +406,33 @@ async def run_recon_pipeline(
     except (httpx.HTTPError, RuntimeError, ValueError) as exc:
         limitations.append(f"主动路径发现失败：{exc}")
         coverage["path_recon"] = {"enabled": True, "status": "failed", "error": str(exc)}
+    upload_forms = merge_upload_forms(api_result.get("upload_forms"))
+    for page in [base.base, *recon_pages]:
+        page_text = getattr(page, "text", None)
+        if not isinstance(page_text, str):
+            raw_body = getattr(page, "body", b"")
+            page_text = (
+                raw_body.decode("utf-8", errors="replace")
+                if isinstance(raw_body, bytes)
+                else str(raw_body or "")
+            )
+        if not page_text:
+            continue
+        upload_forms.extend(
+            extract_upload_forms(
+                page_text,
+                page_url=str(getattr(page, "url", "") or target),
+            )
+        )
+    upload_forms = merge_upload_forms(upload_forms)
+    coverage["upload_forms"] = upload_forms[:80]
     coverage["target_contract"] = build_target_contract(
         target=target,
         api_operations=list(api_result.get("operations") or []),
         discovered_paths=[*discovered_paths, *(api_result.get("endpoints") or [])],
         browser_endpoints=list(browser_result.get("endpoints") or []),
         auth_profiles=auth_profiles,
+        upload_forms=upload_forms,
     )
     waf_info, honeypot_info = assess_recon_protection(
         base.base,
@@ -572,4 +598,5 @@ async def run_recon_pipeline(
         "operations": list(api_result.get("operations") or []),
         "hypotheses": hypotheses,
         "endpoints": list(api_result.get("endpoints") or []),
+        "upload_forms": upload_forms[:80],
     }

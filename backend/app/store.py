@@ -808,7 +808,11 @@ def upsert_finding(
 ) -> dict[str, Any]:
     timestamp = now_iso()
     finding_id = new_id("vuln")
-    status_value = status.upper()
+    raw_sev = str(severity or "MEDIUM").strip().upper()
+    if raw_sev == "MODERATE":
+        raw_sev = "MEDIUM"
+    severity_value = raw_sev if raw_sev in {"CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"} else "MEDIUM"
+    status_value = str(status or "NEEDS_REVIEW").strip().upper()
     if status_value == "CONFIRMED":
         try:
             validate_confirmation_evidence(evidence)
@@ -867,7 +871,7 @@ def upsert_finding(
                 project_id,
                 organization_id,
                 title,
-                severity.upper(),
+                severity_value,
                 status_value,
                 category,
                 cwe,

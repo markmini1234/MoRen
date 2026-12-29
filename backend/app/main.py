@@ -31,6 +31,7 @@ from .agent.provider import (
 )
 from .agent.tooling import tool_available
 from .agent_capabilities import (
+    import_agent_capabilities,
     list_agent_capabilities,
     set_agent_capability_enabled,
 )
@@ -89,6 +90,7 @@ from .mcp_stdio import probe_stdio_mcp
 from .migrations import LATEST_SCHEMA_VERSION, schema_version
 from .models import (
     AccessCheckCreate,
+    AgentCapabilityImportRequest,
     AgentCapabilityToggleRequest,
     ApprovalDecision,
     ApprovalGrantRevoke,
@@ -2409,6 +2411,25 @@ async def get_agent_capabilities(
     enabled: bool | None = Query(default=None),
 ) -> dict[str, Any]:
     return list_agent_capabilities(kind=kind, query=query, enabled=enabled)
+
+
+@app.post("/api/agent-capabilities/import")
+async def import_agent_capability_endpoint(
+    payload: AgentCapabilityImportRequest,
+) -> dict[str, Any]:
+    try:
+        return import_agent_capabilities(
+            kind=payload.kind,
+            content=payload.content,
+            filename=payload.filename,
+            name=payload.name,
+            description=payload.description,
+            category=payload.category,
+            risk_level=payload.risk_level,
+            enabled=payload.enabled,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/agent-capabilities/{capability_id}/enabled")

@@ -955,7 +955,7 @@ function TaskTurn({
                       <span
                         className={`severity-badge ${finding.severity.toLowerCase()}`}
                       >
-                        {severityMeta[finding.severity].label}
+                        {severityMeta[String(finding.severity || "").trim().toUpperCase() as keyof typeof severityMeta]?.label ?? finding.severity}
                       </span>
                       <span
                         className={`status-badge ${finding.status.toLowerCase()}`}
