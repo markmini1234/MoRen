@@ -5,11 +5,15 @@ import {
   BrainCircuit,
   CheckCircle2,
   CircleAlert,
+  ExternalLink,
+  GitCommitHorizontal,
+  Github,
   KeyRound,
   Languages,
   Pencil,
   Plus,
   Radio,
+  RefreshCw,
   Sparkles,
   Trash2,
 } from "lucide-react";
@@ -23,7 +27,12 @@ import {
   setThemeMode,
   type ThemeMode,
 } from "../theme";
-import type { BackupInfo, ModelProfile, ModelSettings } from "../types";
+import type {
+  BackupInfo,
+  ModelProfile,
+  ModelSettings,
+  RepositoryUpdateStatus,
+} from "../types";
 
 const themeOptions: Array<{ mode: ThemeMode; zh: string; en: string; noteZh: string; noteEn: string }> = [
   { mode: "light", zh: "白昼模式", en: "Daylight", noteZh: "米白底 · 黑线网格 · 亮橙焦点", noteEn: "Warm paper · Swiss grid · Accent" },
@@ -97,6 +106,9 @@ export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps)
   const [backupBusy, setBackupBusy] = useState("");
   const [backupMessage, setBackupMessage] = useState("");
   const [backupError, setBackupError] = useState("");
+  const [repoUpdate, setRepoUpdate] = useState<RepositoryUpdateStatus | null>(null);
+  const [repoUpdateBusy, setRepoUpdateBusy] = useState(false);
+  const [repoUpdateError, setRepoUpdateError] = useState("");
 
   useEffect(() => {
     setMaxRequests(settings.max_http_requests);
@@ -130,6 +142,25 @@ export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps)
       .catch((caught) => {
         setBackupError(caught instanceof Error ? caught.message : "数据库状态加载失败");
       });
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    void endpoints
+      .repoUpdateStatus()
+      .then((status) => {
+        if (active) setRepoUpdate(status);
+      })
+      .catch((caught) => {
+        if (active) {
+          setRepoUpdateError(
+            caught instanceof Error ? caught.message : "仓库更新状态加载失败",
+          );
+        }
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   function openCreateProfile() {
@@ -320,6 +351,24 @@ export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps)
       setBackupError(caught instanceof ApiError ? caught.message : "备份恢复失败");
     } finally {
       setBackupBusy("");
+    }
+  }
+
+  async function checkRepositoryUpdate() {
+    setRepoUpdateBusy(true);
+    setRepoUpdateError("");
+    try {
+      const status = await endpoints.checkRepoUpdate();
+      setRepoUpdate(status);
+      window.dispatchEvent(
+        new CustomEvent("aipentest:repo-update", { detail: status }),
+      );
+    } catch (caught) {
+      setRepoUpdateError(
+        caught instanceof ApiError ? caught.message : "GitHub 更新检查失败",
+      );
+    } finally {
+      setRepoUpdateBusy(false);
     }
   }
 
@@ -688,6 +737,123 @@ export function SettingsPage({ settings, onSave, onRefresh }: SettingsPageProps)
         </div>
 
         <aside className="settings-aside">
+          <section className="panel repo-update-card">
+            <header className="panel-head">
+              <div>
+                <span className="eyebrow">GITHUB UPDATES</span>
+                <h3>{t("仓库更新提醒", "Repository Updates")}</h3>
+              </div>
+              {repoUpdate?.update_available ? (
+                <span className="repo-update-badge">
+                  ↑ {t(`${repoUpdate.commits_behind} 项更新`, `${repoUpdate.commits_behind} updates`)}
+                </span>
+              ) : repoUpdate?.status === "up_to_date" ? (
+                <span className="repo-update-badge current">
+                  {t("已是最新", "Up to date")}
+                </span>
+              ) : null}
+            </header>
+            <p className="repo-update-intro">
+              {t(
+                "比较当前运行代码与 GitHub 分支；不会自动拉取或覆盖本地代码。默认仅在点击检查时访问 GitHub。",
+                "Compares the running code with the GitHub branch without changing local files. GitHub is contacted only when you click Check.",
+              )}
+            </p>
+            <div className="repo-update-connector">
+              <Github size={15} />
+              <a
+                href={repoUpdate?.repository_url || "https://github.com/markmini1234/MoRen"}
+                target="_blank"
+                rel="noreferrer"
+              >
+                {repoUpdate?.repository || "markmini1234/MoRen"}
+                <ExternalLink size={12} />
+              </a>
+              <span>{repoUpdate?.branch || "main"}</span>
+            </div>
+            {repoUpdate?.current_commit_short && (
+              <div className="repo-update-local">
+                <GitCommitHorizontal size={14} />
+                <span>
+                  {t("当前", "Current")} <code>{repoUpdate.current_commit_short}</code>
+                </span>
+                <small>{repoUpdate.current_commit_subject || "—"}</small>
+              </div>
+            )}
+            {repoUpdate?.status === "update_available" ||
+            repoUpdate?.status === "diverged" ? (
+              <div className="repo-update-summary">
+                <strong>{repoUpdate.detail}</strong>
+                {repoUpdate.latest_commit_url && (
+                  <a
+                    href={repoUpdate.latest_commit_url}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    {repoUpdate.latest_commit_short || t("查看提交", "View commit")}
+                    <ExternalLink size={11} />
+                  </a>
+                )}
+              </div>
+            ) : (
+              repoUpdate?.detail && (
+                <p className="repo-update-detail">{repoUpdate.detail}</p>
+              )
+            )}
+            {repoUpdate && repoUpdate.commits.length > 0 && (
+              <ul className="repo-update-list">
+                {repoUpdate.commits.slice(0, 4).map((commit) => (
+                  <li key={commit.sha}>
+                    <a href={commit.url} target="_blank" rel="noreferrer">
+                      <code>{commit.short_sha}</code>
+                      <span>{commit.subject}</span>
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {repoUpdate?.update_available && (
+              <div className="repo-update-command">
+                <span>{t("更新命令", "Update command")}</span>
+                <code>git pull --ff-only && ./scripts/setup.sh</code>
+              </div>
+            )}
+            {repoUpdate?.checked_at && (
+              <small className="repo-update-checked">
+                {t("上次检查", "Last checked")} {formatDate(repoUpdate.checked_at, lang)}
+              </small>
+            )}
+            {repoUpdateError && (
+              <small className="backup-error">{repoUpdateError}</small>
+            )}
+            <div className="repo-update-actions">
+              <button
+                className="btn btn-ghost btn-small"
+                type="button"
+                disabled={repoUpdateBusy}
+                onClick={() => void checkRepositoryUpdate()}
+              >
+                <RefreshCw size={13} />
+                {repoUpdateBusy
+                  ? t("检查中…", "Checking…")
+                  : t("检查更新", "Check for updates")}
+              </button>
+              <a
+                className="btn btn-ghost btn-small"
+                href={
+                  repoUpdate?.compare_url ||
+                  repoUpdate?.repository_url ||
+                  "https://github.com/markmini1234/MoRen"
+                }
+                target="_blank"
+                rel="noreferrer"
+              >
+                {t("查看 GitHub", "Open GitHub")}
+                <ExternalLink size={12} />
+              </a>
+            </div>
+          </section>
+
           <section className="panel runtime-card">
             <div className="runtime-icon">
               <Bot size={22} />

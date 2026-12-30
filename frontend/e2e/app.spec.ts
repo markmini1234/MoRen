@@ -395,6 +395,8 @@ test.describe.serial("AIPentest product flows", () => {
     await expect(
       page.locator(".model-profiles-panel").getByRole("button", { name: "添加模型" }),
     ).toBeVisible();
+    await expect(page.getByText("仓库更新提醒")).toBeVisible();
+    await expect(page.getByRole("button", { name: "检查更新" })).toBeVisible();
     await page
       .locator(".model-profiles-panel")
       .getByRole("button", { name: "添加模型" })

@@ -1,4 +1,5 @@
 import {
+  ArrowUpCircle,
   BookOpen,
   ChevronDown,
   CircleUserRound,
@@ -54,6 +55,7 @@ interface SidebarProps {
   onSelectOrg: (id: string) => void;
   onCreateOrg: () => void;
   onEditOrg: () => void;
+  repoUpdates: number;
 }
 
 export function Sidebar({
@@ -67,6 +69,7 @@ export function Sidebar({
   onSelectOrg,
   onCreateOrg,
   onEditOrg,
+  repoUpdates,
 }: SidebarProps) {
   const { lang, toggleLang, t } = useI18n();
   const selectedOrg = organizations.find((org) => org.id === selectedOrgId);
@@ -185,6 +188,16 @@ export function Sidebar({
         </nav>
 
         <div className="sidebar-spacer" />
+        {repoUpdates > 0 && (
+          <button
+            type="button"
+            className="sidebar-repo-update"
+            onClick={() => navigate("settings")}
+          >
+            <ArrowUpCircle size={15} />
+            {t(`${repoUpdates} 项更新`, `${repoUpdates} updates`)}
+          </button>
+        )}
         <div className="nav-divider" />
         <div className="sidebar-footer">
           <button onClick={() => navigate("settings")}>

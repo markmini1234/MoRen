@@ -634,6 +634,45 @@ export interface BackupInfo {
   created_at: string;
 }
 
+export interface RepositoryCommit {
+  sha: string;
+  short_sha: string;
+  subject: string;
+  date: string;
+  url: string;
+}
+
+export interface RepositoryUpdateStatus {
+  repository: string;
+  repository_url: string;
+  repository_source: "env" | "git-origin" | "default";
+  branch: string;
+  current_commit: string;
+  current_commit_short: string;
+  current_commit_subject: string;
+  current_commit_date: string;
+  tracked_by_git: boolean;
+  status:
+    | "never_checked"
+    | "unsupported"
+    | "up_to_date"
+    | "update_available"
+    | "diverged"
+    | "ahead";
+  update_available: boolean;
+  commits_behind: number;
+  commits_ahead: number;
+  latest_commit: string;
+  latest_commit_short: string;
+  latest_commit_subject: string;
+  latest_commit_date: string;
+  latest_commit_url: string;
+  compare_url: string;
+  commits: RepositoryCommit[];
+  checked_at: string;
+  detail: string;
+}
+
 export interface ModelSettings {
   id: number;
   model_base_url: string;

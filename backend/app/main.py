@@ -102,6 +102,7 @@ from .mcp_catalog import MCP_CATALOG
 from .mcp_client import probe_mcp_server
 from .mcp_stdio import probe_stdio_mcp
 from .migrations import LATEST_SCHEMA_VERSION, schema_version
+from .repo_updates import cached_repo_update, check_repo_update
 from .models import (
     AccessCheckCreate,
     AgentCapabilityImportRequest,
@@ -2604,6 +2605,19 @@ async def get_database_status() -> dict[str, Any]:
         "schema_version": schema_version(config.db_path),
         "latest_schema_version": LATEST_SCHEMA_VERSION,
     }
+
+
+@app.get("/api/system/repo-update")
+async def get_repository_update_status() -> dict[str, Any]:
+    return cached_repo_update()
+
+
+@app.post("/api/system/repo-update/check")
+async def check_repository_update() -> dict[str, Any]:
+    try:
+        return await check_repo_update()
+    except (RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 def _scrub_diagnostic_text(raw: str) -> str:

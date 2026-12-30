@@ -78,6 +78,7 @@ export default function App() {
   });
   const [selectedFinding, setSelectedFinding] = useState<Finding | null>(null);
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [repoUpdates, setRepoUpdates] = useState(0);
   const [toast, setToast] = useState<{ message: string; error?: boolean } | null>(null);
 
   const refreshData = useCallback(async () => {
@@ -124,6 +125,29 @@ export default function App() {
     }
     window.addEventListener("hashchange", onHashChange);
     return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    void endpoints
+      .repoUpdateStatus()
+      .then((status) => {
+        if (active) {
+          setRepoUpdates(
+            status.update_available ? Math.max(0, status.commits_behind) : 0,
+          );
+        }
+      })
+      .catch(() => undefined);
+    function applyUpdateStatus(event: Event) {
+      const detail = (event as CustomEvent<{ commits_behind?: number; update_available?: boolean }>).detail;
+      setRepoUpdates(detail?.update_available ? Math.max(0, detail.commits_behind ?? 0) : 0);
+    }
+    window.addEventListener("aipentest:repo-update", applyUpdateStatus);
+    return () => {
+      active = false;
+      window.removeEventListener("aipentest:repo-update", applyUpdateStatus);
+    };
   }, []);
 
   useEffect(() => {
@@ -723,6 +747,7 @@ export default function App() {
         onNavigate={navigate}
         onSelectOrg={selectOrganization}
         onCreateOrg={() => setOrgModal({ open: true, organization: null })}
+        repoUpdates={repoUpdates}
         onEditOrg={() =>
           setOrgModal({ open: true, organization: selectedOrganization ?? null })
         }

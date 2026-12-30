@@ -30,6 +30,7 @@ import type {
   ModelProfile,
   ModelSettings,
   Organization,
+  RepositoryUpdateStatus,
   SourceSnapshot,
   Schedule,
   Task,
@@ -774,6 +775,12 @@ export const endpoints = {
     }),
   databaseStatus: () =>
     api<{ schema_version: number; latest_schema_version: number }>("/api/system/database"),
+  repoUpdateStatus: () =>
+    api<RepositoryUpdateStatus>("/api/system/repo-update"),
+  checkRepoUpdate: () =>
+    api<RepositoryUpdateStatus>("/api/system/repo-update/check", {
+      method: "POST",
+    }),
   backups: () => api<BackupInfo[]>("/api/system/backups"),
   createBackup: () =>
     api<BackupInfo>("/api/system/backups", { method: "POST" }),

@@ -5150,6 +5150,192 @@ a {
   white-space: nowrap;
 }
 
+.sidebar-repo-update {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  margin: 0 0 6px;
+  padding: 8px 10px;
+  border: 1px solid rgba(238, 155, 67, 0.42);
+  border-radius: 8px;
+  color: #ffc27a;
+  background: rgba(238, 155, 67, 0.13);
+  font-size: 10px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.sidebar-repo-update:hover {
+  border-color: rgba(238, 155, 67, 0.72);
+  background: rgba(238, 155, 67, 0.2);
+}
+
+.repo-update-card {
+  display: grid;
+  gap: 10px;
+  padding: 16px;
+}
+
+.repo-update-card .panel-head {
+  align-items: flex-start;
+  margin-bottom: 0;
+}
+
+.repo-update-card .panel-head h3 {
+  margin: 2px 0 0;
+  font-size: 14px;
+}
+
+.repo-update-badge {
+  flex: 0 0 auto;
+  padding: 3px 7px;
+  border: 1px solid rgba(238, 155, 67, 0.45);
+  border-radius: 999px;
+  color: #ffc27a;
+  background: rgba(238, 155, 67, 0.13);
+  font-size: 9px;
+  font-weight: 700;
+}
+
+.repo-update-badge.current {
+  color: #9bc9ab;
+  border-color: rgba(118, 185, 149, 0.35);
+  background: rgba(118, 185, 149, 0.1);
+}
+
+.repo-update-intro,
+.repo-update-detail {
+  margin: 0;
+  color: #7f786e;
+  font-size: 10px;
+  line-height: 1.6;
+}
+
+.repo-update-connector,
+.repo-update-local,
+.repo-update-summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.repo-update-connector {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.repo-update-connector a,
+.repo-update-summary a,
+.repo-update-list a {
+  color: var(--gold-bright);
+  text-decoration: none;
+}
+
+.repo-update-connector a {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.repo-update-connector > span {
+  margin-left: auto;
+  color: #6d675f;
+}
+
+.repo-update-local {
+  align-items: flex-start;
+  flex-wrap: wrap;
+  color: #9d9588;
+  font-size: 10px;
+}
+
+.repo-update-local code,
+.repo-update-command code {
+  color: var(--gold-bright);
+  font-family: "SFMono-Regular", Consolas, monospace;
+  font-size: 9px;
+}
+
+.repo-update-local small {
+  flex-basis: 100%;
+  overflow: hidden;
+  color: #756e64;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.repo-update-summary {
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  color: #e4b776;
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.repo-update-summary a {
+  flex: 0 0 auto;
+  font-size: 9px;
+}
+
+.repo-update-list {
+  display: grid;
+  gap: 5px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.repo-update-list a {
+  display: grid;
+  grid-template-columns: 50px minmax(0, 1fr);
+  gap: 7px;
+  align-items: baseline;
+  font-size: 9px;
+  line-height: 1.45;
+}
+
+.repo-update-list span {
+  overflow: hidden;
+  color: #a59d91;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.repo-update-command {
+  display: grid;
+  gap: 4px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  color: #81796f;
+  font-size: 9px;
+}
+
+.repo-update-command code {
+  overflow-wrap: anywhere;
+}
+
+.repo-update-checked {
+  color: #686259;
+  font-size: 8px;
+}
+
+.repo-update-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.repo-update-actions .btn {
+  text-decoration: none;
+}
+
 .backup-success,
 .backup-error {
   display: block;
