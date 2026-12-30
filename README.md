@@ -4,8 +4,6 @@
 
 一个轻量、可验证、可审计的授权渗透测试与 AI 攻防协同工作台。首版不依赖 Docker、PostgreSQL 或外部 Agent 平台，使用单个本地服务（FastAPI + SQLite + React/Vite）即可完成主控规划、同源侦察、SPA 浏览器探测、受控证据探针、OOB 盲打回连、白盒源码审计、独立证据复核、漏洞知识中枢、发现管理与多格式报告导出。
 
-本项目按 **AGPL-3.0-only** 开源并用于授权安全测试场景。上游参考项目（Strix、Shannon、PentAGI 等）的源码快照、固定提交和许可证记录见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 [third_party/README.md](third_party/README.md)。
-
 ---
 
 ## 目录
