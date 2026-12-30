@@ -24,6 +24,7 @@ import {
 import { Logo } from "../components/Logo";
 import { ApprovalActions } from "../components/ApprovalActions";
 import { OperatorQuestionCard } from "../components/OperatorQuestionCard";
+import { ProtectionBanners } from "../components/ProtectionStatus";
 import { endpoints } from "../api";
 import {
   findingStatusLabel,
@@ -615,6 +616,8 @@ function TaskTurn({
               </div>
             </div>
           )}
+
+          <ProtectionBanners coverage={task.coverage} />
 
           <p className={`agent-conclusion ${task.status.toLowerCase()}`}>
             {liveSummary ||

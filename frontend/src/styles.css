@@ -11056,3 +11056,84 @@ a {
     display: none;
   }
 }
+
+/* WAF & Honeypot Protection Indicators */
+.protection-banner-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 10px 0 4px;
+}
+
+.protection-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.protection-banner svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.protection-banner strong {
+  display: block;
+  font-size: 13px;
+  margin-bottom: 2px;
+}
+
+.protection-banner p {
+  margin: 0;
+  opacity: 0.88;
+}
+
+.protection-banner.waf {
+  background: rgba(212, 163, 73, 0.11);
+  border-color: rgba(212, 163, 73, 0.35);
+  color: #e6be74;
+}
+
+.protection-banner.honeypot {
+  background: rgba(220, 82, 74, 0.12);
+  border-color: rgba(220, 82, 74, 0.42);
+  color: #f08a84;
+}
+
+:root[data-theme="light"] .protection-banner.waf {
+  background: rgba(176, 115, 36, 0.09);
+  border-color: rgba(176, 115, 36, 0.32);
+  color: #8c5a18;
+}
+
+:root[data-theme="light"] .protection-banner.honeypot {
+  background: rgba(181, 69, 58, 0.09);
+  border-color: rgba(181, 69, 58, 0.34);
+  color: #a6342a;
+}
+
+.protection-tag.waf {
+  background: rgba(212, 163, 73, 0.16);
+  color: #e6be74;
+  border: 1px solid rgba(212, 163, 73, 0.35);
+}
+
+.protection-tag.honeypot {
+  background: rgba(220, 82, 74, 0.16);
+  color: #f08a84;
+  border: 1px solid rgba(220, 82, 74, 0.4);
+}
+
+:root[data-theme="light"] .protection-tag.waf {
+  background: rgba(176, 115, 36, 0.12);
+  color: #8c5a18;
+}
+
+:root[data-theme="light"] .protection-tag.honeypot {
+  background: rgba(181, 69, 58, 0.12);
+  color: #a6342a;
+}

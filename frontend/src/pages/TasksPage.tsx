@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { endpoints } from "../api";
 import { PageHeader } from "../components/PageHeader";
+import { ProtectionTags } from "../components/ProtectionStatus";
 import { useI18n } from "../i18n";
 import { formatDate, getTaskStatusLabel } from "../labels";
 import type { Overview, Task, TaskStatus } from "../types";
@@ -233,6 +234,7 @@ export function TasksPage({
                         {taskStatusLabel[task.status]}
                       </i>
                       {task.mode === "source" && <i className="mode-tag">{t("源码", "Source")}</i>}
+                      <ProtectionTags coverage={task.coverage} />
                       <i className="mode-tag">{t(`${task.finding_count ?? 0} 条发现`, `${task.finding_count ?? 0} findings`)}</i>
                       <code>{task.id}</code>
                     </span>
