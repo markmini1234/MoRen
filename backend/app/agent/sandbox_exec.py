@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -24,6 +25,9 @@ MAX_CAPTURE_BYTES = 256 * 1024
 MAX_RESPONSE_CHARS = 16000
 DOCKER_TIMEOUT_SECONDS = 10
 _IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@:-]{0,255}$")
+SANDBOX_TOOLS_DIR = Path(__file__).resolve().parent / "sandbox_tools"
+MAX_ARTIFACT_BYTES = 20 * 1024 * 1024
+ARTIFACT_MODES = {"auto", "binary", "zip", "image", "js", "pdf"}
 
 
 def _bounded_reader(
@@ -160,6 +164,11 @@ def build_sandbox_docker_command(
         args.extend([
             "--volume",
             f"{source_snapshot.resolve()}:/source:ro",
+        ])
+    if SANDBOX_TOOLS_DIR.is_dir():
+        args.extend([
+            "--volume",
+            f"{SANDBOX_TOOLS_DIR.resolve()}:/opt/aipentest:ro",
         ])
     args.extend([image, "/bin/sh", "-lc", command])
     return args
@@ -363,3 +372,81 @@ def run_sandbox_command(
         "stderr": response_stderr,
         "response_truncated": stdout_response_truncated or stderr_response_truncated,
     }
+
+
+def run_artifact_analysis(
+    *,
+    task_id: str,
+    artifact_bytes: bytes | None = None,
+    relative_path: str = "",
+    filename: str = "artifact.bin",
+    mode: str = "auto",
+    timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
+    source_snapshot: Path | None = None,
+    runtime_root: Path | None = None,
+    image: str | None = None,
+) -> dict[str, Any]:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,120}", task_id):
+        raise ValueError("任务 ID 不符合沙箱目录约束")
+    if mode not in ARTIFACT_MODES:
+        raise ValueError("不支持的离线分析模式")
+    if not 1 <= timeout_seconds <= MAX_TIMEOUT_SECONDS:
+        raise ValueError(f"sandbox 超时必须在 1-{MAX_TIMEOUT_SECONDS} 秒之间")
+    task_root = (
+        Path(runtime_root).expanduser().resolve()
+        if runtime_root is not None
+        else (config.workspaces_dir / task_id).resolve()
+    )
+    workspace = task_root / "sandbox" / "workspace"
+    workspace.mkdir(parents=True, exist_ok=True)
+    if artifact_bytes is not None:
+        if len(artifact_bytes) > MAX_ARTIFACT_BYTES:
+            raise ValueError("待分析文件超过 20 MiB 上限")
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(filename).name)[:120]
+        safe_name = safe_name or "artifact.bin"
+        artifacts = workspace / "artifacts"
+        artifacts.mkdir(parents=True, exist_ok=True)
+        (artifacts / safe_name).write_bytes(artifact_bytes)
+        target_arg = f"/workspace/artifacts/{safe_name}"
+    elif relative_path:
+        cleaned = str(relative_path).strip()
+        if cleaned.startswith("/source/"):
+            if source_snapshot is None:
+                raise ValueError("未关联可用的源码快照")
+            rest = cleaned[len("/source/") :]
+            snapshot = source_snapshot.expanduser().resolve()
+            candidate = (snapshot / rest).resolve()
+            if not candidate.is_relative_to(snapshot) or not candidate.is_file():
+                raise ValueError("源码快照分析路径不存在或越界")
+            target_arg = f"/source/{rest}"
+        else:
+            cleaned = cleaned.lstrip("/")
+            candidate = (workspace / cleaned).resolve()
+            if not candidate.is_relative_to(workspace) or not candidate.is_file():
+                raise ValueError("沙箱工作区分析路径不存在或越界")
+            target_arg = f"/workspace/{cleaned}"
+    else:
+        raise ValueError("需要 artifact_bytes 或 relative_path")
+    command = (
+        f"python /opt/aipentest/analyze.py {shlex.quote(target_arg)} "
+        f"--mode {shlex.quote(mode)}"
+    )
+    result = run_sandbox_command(
+        task_id=task_id,
+        command=command,
+        timeout_seconds=timeout_seconds,
+        source_snapshot=source_snapshot,
+        runtime_root=runtime_root,
+        image=image,
+    )
+    if result.get("status") != "completed":
+        return {**result, "analysis": None}
+    try:
+        analysis = json.loads(str(result.get("stdout") or ""))
+    except json.JSONDecodeError as exc:
+        return {
+            **result,
+            "analysis": None,
+            "analysis_error": f"分析输出不是合法 JSON：{exc.msg}",
+        }
+    return {**result, "analysis": analysis, "analysis_error": ""}

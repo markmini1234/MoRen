@@ -20,3 +20,4 @@ third_party/*
 !backend/benchmarks/fixtures/source_app/.env
 __pycache__/
 *.pyc
+website/

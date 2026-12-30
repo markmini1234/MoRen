@@ -17,10 +17,12 @@ import type {
   KnowledgeItem,
   KnowledgeConnector,
   KnowledgeEvaluationRun,
+  KnowledgeFacets,
   KnowledgeLiveProvider,
   KnowledgeLiveQueryResponse,
   KnowledgeOverview,
   KnowledgeSource,
+  KnowledgeUploadResult,
   LearningRecord,
   McpCatalogItem,
   McpServer,
@@ -544,6 +546,8 @@ export const endpoints = {
     query?: string;
     kind?: string;
     status?: string;
+    fp_kind?: string;
+    fp_source?: string;
     limit?: number;
     offset?: number;
   }) => {
@@ -554,8 +558,24 @@ export const endpoints = {
     if (payload.query) params.set("query", payload.query);
     if (payload.kind) params.set("kind", payload.kind);
     if (payload.status) params.set("status", payload.status);
+    if (payload.fp_kind) params.set("fp_kind", payload.fp_kind);
+    if (payload.fp_source) params.set("fp_source", payload.fp_source);
     return apiPage<KnowledgeItem>(`/api/knowledge/items?${params.toString()}`);
   },
+  knowledgeFacets: (kind: string) =>
+    api<KnowledgeFacets>(
+      `/api/knowledge/facets?kind=${encodeURIComponent(kind)}`,
+    ),
+  uploadKnowledge: (payload: {
+    kind: string;
+    filename: string;
+    content_base64: string;
+    source_name?: string;
+  }) =>
+    api<KnowledgeUploadResult>("/api/knowledge/upload", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   knowledgeItem: (id: string) =>
     api<KnowledgeItem>(`/api/knowledge/items/${id}`),
   createKnowledgeItem: (payload: {
@@ -612,25 +632,6 @@ export const endpoints = {
         body: JSON.stringify(payload),
       },
     ),
-  importKnowledge: (payload: {
-    source_name: string;
-    source_kind?: string;
-    source_url?: string;
-    trust_level?: number;
-    license_note?: string;
-    items: Array<Record<string, unknown>>;
-  }) =>
-    api<{
-      source_id: string;
-      document_id: string;
-      inserted: number;
-      updated: number;
-      skipped: number;
-      conflicts: number;
-    }>("/api/knowledge/import", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
   knowledgeSources: () =>
     api<KnowledgeSource[]>("/api/knowledge/sources"),
   knowledgeLiveSources: () =>
@@ -671,7 +672,14 @@ export const endpoints = {
     api<KnowledgeConnector[]>("/api/intel/connectors"),
   createKnowledgeConnector: (payload: {
     name: string;
-    kind: "cisa_kev" | "nvd" | "snapshot_json";
+    kind:
+      | "cisa_kev"
+      | "nvd"
+      | "osv"
+      | "github_advisory"
+      | "json_feed"
+      | "pocindex"
+      | "snapshot_json";
     url: string;
     trust_level: number;
     license_note: string;

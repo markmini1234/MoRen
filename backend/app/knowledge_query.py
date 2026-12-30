@@ -225,11 +225,16 @@ def route_domains(query: "KnowledgeQuerySpec") -> set[str]:
 def _reference_list(value: Any) -> list[str]:
     if not isinstance(value, list):
         return []
-    return [
-        str(item).strip()[:500]
-        for item in value
-        if str(item).strip()
-    ][:5]
+    references: list[str] = []
+    for item in value:
+        text = (
+            str(item.get("url") or "").strip()
+            if isinstance(item, dict)
+            else str(item).strip()
+        )
+        if text:
+            references.append(text[:500])
+    return references[:8]
 
 
 _SEARCH_CACHE: dict[str, tuple[int, str, str]] = {}

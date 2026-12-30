@@ -150,10 +150,11 @@ test.describe.serial("AIPentest product flows", () => {
   test("knowledge hub loads structured items and review detail", async ({ page }) => {
     await page.goto("/#/intel");
     await expect(page.getByRole("heading", { name: "知识中枢" })).toBeVisible();
-    await expect(page.locator(".knowledge-item-card").first()).toBeVisible();
+    await expect(page.locator(".knowledge-row").first()).toBeVisible();
+    await expect(page.locator(".knowledge-upload-zone")).toBeVisible();
     await page.getByRole("tab", { name: /Playbook/ }).click();
-    await expect(page.locator(".knowledge-item-card").first()).toContainText("Playbook");
-    await page.locator(".knowledge-item-card").first().click();
+    await expect(page.locator(".knowledge-row").first()).toBeVisible();
+    await page.locator(".knowledge-row").first().click();
     await expect(page.locator(".knowledge-detail")).toContainText("结构化内容");
     await page.getByRole("button", { name: "关闭" }).click();
     await page.getByRole("tab", { name: /情报源/ }).click();

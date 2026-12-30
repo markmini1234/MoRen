@@ -484,6 +484,7 @@ KnowledgeKind = Literal[
     "cwe",
     "vulnerability",
     "fingerprint",
+    "payload",
     "rule",
     "validator",
     "playbook",
@@ -531,6 +532,13 @@ class KnowledgeImportRequest(BaseModel):
     items: list[KnowledgeItemCreate] = Field(min_length=1, max_length=200)
 
 
+class KnowledgeUploadRequest(BaseModel):
+    kind: KnowledgeKind
+    filename: str = Field(min_length=1, max_length=300)
+    content_base64: str = Field(min_length=1, max_length=40_000_000)
+    source_name: str = Field(default="", max_length=160)
+
+
 class KnowledgeReviewRequest(BaseModel):
     decision: Literal["approve", "reject", "return", "activate", "deprecate"]
     reviewer: str = Field(default="本地操作员", min_length=1, max_length=80)
@@ -542,6 +550,7 @@ class KnowledgeBulkReviewRequest(BaseModel):
         "cwe",
         "vulnerability",
         "fingerprint",
+        "payload",
         "rule",
         "validator",
         "playbook",
@@ -592,7 +601,15 @@ class HypothesisStatusUpdate(BaseModel):
 
 class KnowledgeConnectorCreate(BaseModel):
     name: str = Field(min_length=1, max_length=160)
-    kind: Literal["cisa_kev", "nvd", "snapshot_json"]
+    kind: Literal[
+        "cisa_kev",
+        "nvd",
+        "osv",
+        "github_advisory",
+        "json_feed",
+        "pocindex",
+        "snapshot_json",
+    ]
     url: str = Field(min_length=8, max_length=1000)
     trust_level: int = Field(default=3, ge=1, le=5)
     license_note: str = Field(default="", max_length=500)

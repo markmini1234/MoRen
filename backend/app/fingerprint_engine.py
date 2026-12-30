@@ -753,6 +753,95 @@ def _context_tokens(context: dict[str, Any]) -> list[str]:
     return ordered
 
 
+_LEGACY_HTTP_MATCHER_ENGINES = frozenset(
+    {"fingers", "p1finger", "tide", "nuclei-http", "ehole", "whatweb"}
+)
+
+
+def _matcher_entries_for_payload(
+    payload: dict[str, Any],
+) -> list[tuple[str, dict[str, Any]]]:
+    match = payload.get("match")
+    entries: list[dict[str, Any]] = []
+    if isinstance(match, dict):
+        engine = str(match.get("engine") or match.get("type") or "")
+        if engine == "unified" or isinstance(match.get("matchers"), list):
+            entries = [
+                entry
+                for entry in (match.get("matchers") or [])
+                if isinstance(entry, dict)
+            ]
+        elif match.get("type") == "wappalyzer" and isinstance(
+            match.get("detections"), dict
+        ):
+            entries = [
+                {"engine": "wappalyzer", "detections": match["detections"]}
+            ]
+        elif str(match.get("type") or "") in _LEGACY_HTTP_MATCHER_ENGINES:
+            entries = [{"engine": str(match["type"]), **match}]
+    if not entries and isinstance(payload.get("http"), list):
+        entries = [{"engine": "nuclei-http", "http": payload["http"]}]
+    rows: list[tuple[str, dict[str, Any]]] = []
+    for entry in entries:
+        entry_engine = str(entry.get("engine") or entry.get("type") or "")
+        if entry_engine == "favicon" or entry_engine in SUPPORTED_MATCHER_ENGINES:
+            rows.append((entry_engine, entry))
+    return rows
+
+
+def ensure_fingerprint_matchers(item_ids: list[str]) -> int:
+    if not item_ids:
+        return 0
+    created = 0
+    with transaction() as connection:
+        for item_id in item_ids:
+            existing = connection.execute(
+                "SELECT 1 FROM fingerprint_matchers WHERE knowledge_item_id = ? LIMIT 1",
+                (item_id,),
+            ).fetchone()
+            if existing:
+                continue
+            row = connection.execute(
+                "SELECT payload_json, product FROM knowledge_items WHERE id = ?",
+                (item_id,),
+            ).fetchone()
+            if not row:
+                continue
+            try:
+                payload = json.loads(row["payload_json"] or "{}")
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            for engine, entry in _matcher_entries_for_payload(payload):
+                match_key = (
+                    f"{entry.get('hash_type') or 'mmh3'}:{entry.get('value') or ''}"
+                    if engine == "favicon"
+                    else ""
+                )
+                matcher_json = json.dumps(
+                    entry, ensure_ascii=False, separators=(",", ":")
+                )
+                cursor = connection.execute(
+                    "INSERT INTO fingerprint_matchers "
+                    "(knowledge_item_id, engine, match_key, matcher_json, product) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (
+                        item_id,
+                        engine,
+                        match_key,
+                        matcher_json,
+                        str(row["product"] or ""),
+                    ),
+                )
+                connection.execute(
+                    "INSERT INTO fingerprint_matcher_fts(rowid, tokens) VALUES (?, ?)",
+                    (int(cursor.lastrowid), " ".join(_matcher_tokens(matcher_json))),
+                )
+                created += 1
+    return created
+
+
 def _ensure_matcher_search_index() -> None:
     matcher_count = int(
         (fetch_one("SELECT COUNT(*) AS count FROM fingerprint_matchers") or {}).get(
@@ -1344,22 +1433,84 @@ def _version_tuple(value: str) -> tuple[int, ...] | None:
 
 
 def version_in_range(version: str, range_expression: str) -> bool | None:
-    if not range_expression.strip():
+    if not str(range_expression or "").strip():
         return None
     current = _version_tuple(version)
     if current is None:
         return None
-    branches = [branch.strip() for branch in range_expression.split("||") if branch.strip()]
-    matched_any = False
+    branches = [
+        branch.strip()
+        for branch in re.split(r"\|\|", str(range_expression))
+        if branch.strip()
+    ]
+    unknown = False
     for branch in branches:
+        branch = branch.strip().strip("()")
+        if not branch:
+            continue
+        if branch in {"*", "x", "X"}:
+            return True
+        hyphen = re.fullmatch(
+            r"v?(\d+(?:\.\d+)*)\s*-\s*v?(\d+(?:\.\d+)*)",
+            branch,
+        )
+        if hyphen:
+            low = _version_tuple(hyphen.group(1))
+            high = _version_tuple(hyphen.group(2))
+            if low is None or high is None:
+                unknown = True
+                continue
+            if low <= current <= high:
+                return True
+            continue
+        wildcard = re.fullmatch(
+            r"v?(\d+(?:\.\d+)*)?(?:\.(?:x|X|\*))+",
+            branch,
+        )
+        if wildcard:
+            prefix_text = wildcard.group(1) or ""
+            prefix = tuple(
+                int(part) for part in prefix_text.split(".") if part.isdigit()
+            )
+            if not prefix or current[: len(prefix)] == prefix:
+                return True
+            continue
+        caret = re.fullmatch(
+            r"(\^|~)\s*v?(\d+(?:\.\d+)*)",
+            branch,
+        )
+        if caret:
+            base = [int(part) for part in caret.group(2).split(".")]
+            low = tuple((base + [0] * 4)[:4])
+            if caret.group(1) == "~":
+                upper = (
+                    [base[0] + 1]
+                    if len(base) == 1
+                    else [base[0], base[1] + 1]
+                )
+            elif base[0] > 0:
+                upper = [base[0] + 1]
+            elif len(base) >= 2 and base[1] > 0:
+                upper = [0, base[1] + 1]
+            elif len(base) >= 3:
+                upper = [0, 0, base[2] + 1]
+            else:
+                upper = [0, 0, 1]
+            high = tuple((upper + [0] * 4)[:4])
+            if low <= current < high:
+                return True
+            continue
         conditions = CONDITION_PATTERN.findall(branch)
         if not conditions:
-            return None
+            unknown = True
+            continue
         branch_matches = True
+        branch_unknown = False
         for operator, raw_target in conditions:
             target = _version_tuple(raw_target)
             if target is None:
-                return None
+                branch_unknown = True
+                break
             if operator in {"", "=", "=="}:
                 result = current == target
             elif operator == ">":
@@ -1373,10 +1524,12 @@ def version_in_range(version: str, range_expression: str) -> bool | None:
             if not result:
                 branch_matches = False
                 break
+        if branch_unknown:
+            unknown = True
+            continue
         if branch_matches:
-            matched_any = True
-            break
-    return matched_any
+            return True
+    return None if unknown else False
 
 
 def _related_knowledge(item_id: str) -> list[dict[str, Any]]:
@@ -1422,16 +1575,29 @@ def match_product_version(
     observation_product: str,
     observation_version: str,
     item: dict[str, Any],
+    *,
+    strict_product: bool = False,
 ) -> dict[str, Any] | None:
     def normalize(value: str) -> str:
         return _normalize_product(value)
+
+    raw_target = str(observation_product or "").strip().lower()
+    target_tail = (
+        raw_target.split("/", 1)[1]
+        if raw_target.startswith("@") and "/" in raw_target
+        else raw_target
+    )
+    target = normalize(observation_product)
+    target_tail_norm = normalize(target_tail)
 
     def name_matches(name: str) -> bool:
         norm_name = normalize(name)
         if not norm_name or not target:
             return False
-        if norm_name == target:
+        if norm_name in {target, target_tail_norm}:
             return True
+        if strict_product:
+            return False
         shorter, longer = (
             (target, norm_name)
             if len(target) <= len(norm_name)
@@ -1445,7 +1611,6 @@ def match_product_version(
             or (bool(shorter_base) and len(shorter_base) >= 4 and shorter_base in longer_base)
         )
 
-    target = normalize(observation_product)
     candidates: list[tuple[str, str]] = []
     affected = (item.get("payload") or {}).get("affected_products")
     if isinstance(affected, list):
@@ -1514,6 +1679,7 @@ def match_product_version(
             "version_match": "matched" if version_result is True else "unknown",
             "match_basis": match_basis,
             "factor": factor,
+            "version_range": range_expression,
         }
     return None
 

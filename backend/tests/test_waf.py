@@ -1,7 +1,9 @@
+from urllib.parse import urlencode
+
 from app import waf
 from app.agent import codex_mcp_server as mcp
 from app.agent.request_spec import PlannedProbe
-from app.agent.scanner import FetchedPage
+from app.agent.scanner import FetchedPage, request_url
 from app.http_validation import evaluate_probe_case, materialize_probe_case
 
 
@@ -195,6 +197,76 @@ def test_build_probe_variants_respects_max_variants() -> None:
 
     assert len(variants) == 1
     assert variants[0].name == "double_url_encode"
+
+
+def test_build_probe_variants_adds_semicolon_traversal_payload() -> None:
+    probe = PlannedProbe(
+        method="POST",
+        path="/download",
+        query={"file": "../../etc/passwd"},
+        body={"path": "../../etc/hostname"},
+        content_type="application/json",
+        purpose="测试目录回溯分号变异",
+    )
+
+    variants = waf.build_probe_variants(probe, max_variants=10)
+    by_name = {item.name: item for item in variants}
+
+    assert "semicolon_traversal" in by_name
+    variant = by_name["semicolon_traversal"]
+    assert variant.probe.query["file"] == "..;/..;/etc/passwd"
+    assert variant.probe.body["path"] == "..;/..;/etc/hostname"
+    assert variant.original_payload["query"] == {"file": "../../etc/passwd"}
+    assert variant.original_payload["body"] == {"path": "../../etc/hostname"}
+
+    plain = PlannedProbe(
+        method="GET",
+        path="/search",
+        query={"q": "hello"},
+        purpose="测试无回溯载荷不生成分号变异",
+    )
+    plain_names = [
+        item.name
+        for item in waf.build_probe_variants(plain, max_variants=10)
+    ]
+    assert "semicolon_traversal" not in plain_names
+
+
+def test_build_probe_variants_adds_null_byte_traversal_payload() -> None:
+    probe = PlannedProbe(
+        method="POST",
+        path="/download",
+        query={"file": "../../etc/passwd"},
+        body={"path": "../../etc/hostname"},
+        content_type="application/json",
+        purpose="测试目录回溯空字节变异",
+    )
+
+    variants = waf.build_probe_variants(probe, max_variants=10)
+    by_name = {item.name: item for item in variants}
+
+    assert "null_byte_traversal" in by_name
+    variant = by_name["null_byte_traversal"]
+    assert variant.probe.query["file"] == ".\x00./.\x00./etc/passwd"
+    assert variant.probe.body["path"] == ".\x00./.\x00./etc/hostname"
+    assert variant.original_payload["query"] == {"file": "../../etc/passwd"}
+    # 原始请求线上应出现 %00 而不是被二次编码成 %2500
+    wire_url = request_url("https://example.test", variant.probe)
+    assert urlencode({"file": ".\x00./.\x00./etc/passwd"}) in wire_url
+    assert "%00" in wire_url
+    assert "%2500" not in wire_url
+
+    plain = PlannedProbe(
+        method="GET",
+        path="/search",
+        query={"q": "hello"},
+        purpose="测试无回溯载荷不生成空字节变异",
+    )
+    plain_names = [
+        item.name
+        for item in waf.build_probe_variants(plain, max_variants=10)
+    ]
+    assert "null_byte_traversal" not in plain_names
 
 
 def test_waf_probe_retries_variants_until_reached_application(

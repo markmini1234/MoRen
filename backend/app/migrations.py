@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 
-LATEST_SCHEMA_VERSION = 42
+LATEST_SCHEMA_VERSION = 44
 
 
 @dataclass(frozen=True)
@@ -1056,6 +1056,55 @@ ASSET_RISK_MIGRATION = Migration(
 )
 
 
+KNOWLEDGE_FACET_INDEX_MIGRATION = Migration(
+    version=43,
+    name="knowledge_facet_indexes",
+    statements=(
+        "ALTER TABLE knowledge_items ADD COLUMN fp_kind TEXT GENERATED ALWAYS AS "
+        "(CASE WHEN kind = 'fingerprint' THEN json_extract(payload_json, '$.kind') END) VIRTUAL",
+        "ALTER TABLE knowledge_items ADD COLUMN fp_source TEXT GENERATED ALWAYS AS "
+        "(CASE WHEN kind = 'fingerprint' THEN json_extract(payload_json, '$.source') END) VIRTUAL",
+        "ALTER TABLE knowledge_items ADD COLUMN fp_dataset TEXT GENERATED ALWAYS AS "
+        "(CASE WHEN kind = 'fingerprint' THEN json_extract(payload_json, '$.dataset') END) VIRTUAL",
+        "CREATE INDEX IF NOT EXISTS idx_knowledge_items_kind_fp_kind "
+        "ON knowledge_items(kind, fp_kind, (status != 'active'), updated_at DESC, external_id)",
+        "CREATE INDEX IF NOT EXISTS idx_knowledge_items_kind_fp_source "
+        "ON knowledge_items(kind, fp_source, (status != 'active'), updated_at DESC, external_id)",
+        "CREATE INDEX IF NOT EXISTS idx_knowledge_items_kind_fp_dataset "
+        "ON knowledge_items(kind, fp_dataset)",
+        "CREATE INDEX IF NOT EXISTS idx_knowledge_items_kind_active_updated "
+        "ON knowledge_items(kind, (status != 'active'), updated_at DESC, external_id)",
+    ),
+)
+
+
+PRUNE_UNCONNECTED_SOURCES_MIGRATION = Migration(
+    version=44,
+    name="prune_unconnected_source_registry",
+    statements=(
+        """
+        DELETE FROM knowledge_sources
+        WHERE id IN (
+          'ksource_38bf23e244db', 'ksource_27052d803f7f', 'ksource_5cadfc5e6c13',
+          'ksource_601682bf14d1', 'ksource_dbaccd0f3583', 'ksource_064f5cffa48a',
+          'ksource_9b8c7c6f3fe8', 'ksource_bb020db565a1', 'ksource_c4175113dc25',
+          'ksource_d5681e7a9ec4', 'ksource_ed6d6a9a6fa0', 'ksource_f1e442f64e67',
+          'ksource_5c33a266ddec', 'ksource_edb4119eb3e3', 'ksource_af9b4828f577',
+          'ksource_de0bd500c01c', 'ksource_214b7679de69', 'ksource_81535fffd914',
+          'ksource_f30c5092e66d', 'ksource_dbaf371b4fcd', 'ksource_eb05b1c39bfa',
+          'ksource_4a49f1198d3c', 'ksource_a2ab31cbea94'
+        )
+          AND NOT EXISTS (
+            SELECT 1 FROM knowledge_items i WHERE i.source_id = knowledge_sources.id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM knowledge_documents d WHERE d.source_id = knowledge_sources.id
+          )
+        """,
+    ),
+)
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     INDEX_MIGRATION,
     DUAL_GRAPH_MIGRATION,
@@ -1098,6 +1147,8 @@ MIGRATIONS: tuple[Migration, ...] = (
     FINDING_TRAFFIC_BINDING_BACKFILL_MIGRATION,
     CODEX_AGENT_SESSION_MIGRATION,
     ASSET_RISK_MIGRATION,
+    KNOWLEDGE_FACET_INDEX_MIGRATION,
+    PRUNE_UNCONNECTED_SOURCES_MIGRATION,
 )
 
 

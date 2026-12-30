@@ -499,6 +499,16 @@ def build_probe_variants(
             "空白替换为制表符，测试 WAF 与后端空白归一化差异",
             lambda value: value.replace(" ", "\t"),
         ),
+        (
+            "semicolon_traversal",
+            "目录回溯 ../ 替换为 ..;/，测试 WAF 与后端分号路径参数归一化差异",
+            lambda value: value.replace("../", "..;/"),
+        ),
+        (
+            "null_byte_traversal",
+            "目录回溯 .. 两点之间插入空字节（%00），测试 WAF 与后端空字节处理差异",
+            lambda value: value.replace("../", ".\x00./"),
+        ),
     )
     for name, description, transform in transforms:
         add(

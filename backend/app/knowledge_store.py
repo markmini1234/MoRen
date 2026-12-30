@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
 from typing import Any
 
 from .db import audit, execute, fetch_all, fetch_one, new_id, now_iso, transaction
@@ -250,6 +251,8 @@ def list_knowledge_page(
     query: str | None = None,
     kind: str | None = None,
     status: str | None = None,
+    fp_kind: str | None = None,
+    fp_source: str | None = None,
     limit: int = 50,
     offset: int = 0,
 ) -> tuple[list[dict[str, Any]], int]:
@@ -261,6 +264,12 @@ def list_knowledge_page(
     if status:
         clauses.append("i.status = ?")
         params.append(status)
+    if fp_kind:
+        clauses.append("i.fp_kind = ?")
+        params.append(fp_kind)
+    if fp_source:
+        clauses.append("i.fp_source = ?")
+        params.append(fp_source)
     if query and query.strip():
         normalized_query = query.strip()
         escaped = (
@@ -310,6 +319,185 @@ def list_knowledge_page(
     return [_decode_item(row) for row in rows], (
         int(total_row["count"]) if total_row else 0
     )
+
+
+def _payload_topic(title: str, source_url: str, source_name: str) -> str:
+    if "PayloadsAllTheThings/" in source_url:
+        rest = source_url.split("PayloadsAllTheThings/", 1)[1]
+        return rest.split("/", 1)[0] if "/" in rest else "General"
+    if "prompt_injections" in source_url:
+        return "Prompt Injection"
+    lowered = title.lower()
+    for keyword, topic in (
+        ("xss", "XSS"),
+        ("ssrf", "SSRF"),
+        ("xxe", "XXE"),
+        ("sql", "SQL Injection"),
+        ("jwt", "JWT"),
+        ("反序列化", "反序列化"),
+        ("路径穿越", "路径穿越"),
+        ("文件上传", "文件上传"),
+        ("nosql", "NoSQL Injection"),
+    ):
+        if keyword in lowered:
+            return topic
+    return source_name or "其他"
+
+
+def _playbook_topic(title: str, source_url: str, source_name: str) -> str:
+    if "/wstg/document/" in source_url:
+        folder = source_url.split("/wstg/document/", 1)[1].split("/", 1)[0]
+        cleaned = folder.split("-", 1)[1] if "-" in folder else folder
+        return cleaned.replace("_", " ")
+    if "/NeuroSploit/" in source_url:
+        return source_url.split("/NeuroSploit/", 1)[1].split("/", 1)[0]
+    return source_name or "其他"
+
+
+def knowledge_facets(kind: str) -> dict[str, Any]:
+    total_row = fetch_one(
+        "SELECT COUNT(*) AS count FROM knowledge_items WHERE kind = ?",
+        (kind,),
+    )
+    status_rows = fetch_all(
+        "SELECT status, COUNT(*) AS count FROM knowledge_items "
+        "WHERE kind = ? GROUP BY status",
+        (kind,),
+    )
+    by_status = {row["status"]: row["count"] for row in status_rows}
+    groups: list[dict[str, Any]] = []
+    if kind == "fingerprint":
+        for column, label in (
+            ("fp_kind", "指纹类型"),
+            ("fp_source", "来源"),
+            ("fp_dataset", "数据集"),
+        ):
+            rows = fetch_all(
+                f"SELECT {column} AS value, COUNT(*) AS count FROM knowledge_items "
+                f"WHERE kind = ? AND {column} IS NOT NULL AND {column} != '' "
+                f"GROUP BY {column} ORDER BY count DESC, value ASC",
+                (kind,),
+            )
+            groups.append(
+                {
+                    "key": column,
+                    "label": label,
+                    "values": [
+                        {"value": row["value"], "count": row["count"]}
+                        for row in rows
+                    ],
+                }
+            )
+        return {
+            "kind": kind,
+            "total": int(total_row["count"]) if total_row else 0,
+            "by_status": by_status,
+            "groups": groups,
+        }
+    rows = fetch_all(
+        """
+        SELECT i.title, i.source_url, i.severity, s.name AS source_name
+        FROM knowledge_items i
+        LEFT JOIN knowledge_sources s ON s.id = i.source_id
+        WHERE i.kind = ?
+        """,
+        (kind,),
+    )
+    if kind == "payload":
+        topics: dict[str, int] = {}
+        for row in rows:
+            topic = _payload_topic(
+                str(row["title"] or ""),
+                str(row["source_url"] or ""),
+                str(row["source_name"] or ""),
+            )
+            topics[topic] = topics.get(topic, 0) + 1
+        groups.append(
+            {
+                "key": "topic",
+                "label": "Payload 类型",
+                "values": [
+                    {"value": value, "count": count}
+                    for value, count in sorted(
+                        topics.items(), key=lambda item: (-item[1], item[0])
+                    )
+                ],
+            }
+        )
+    elif kind == "playbook":
+        topics = {}
+        for row in rows:
+            topic = _playbook_topic(
+                str(row["title"] or ""),
+                str(row["source_url"] or ""),
+                str(row["source_name"] or ""),
+            )
+            topics[topic] = topics.get(topic, 0) + 1
+        groups.append(
+            {
+                "key": "topic",
+                "label": "Playbook 类型",
+                "values": [
+                    {"value": value, "count": count}
+                    for value, count in sorted(
+                        topics.items(), key=lambda item: (-item[1], item[0])
+                    )
+                ],
+            }
+        )
+    elif kind == "vulnerability":
+        severities: dict[str, int] = {}
+        for row in rows:
+            severity = str(row["severity"] or "").strip().upper() or "未评级"
+            severities[severity] = severities.get(severity, 0) + 1
+        order = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN", "未评级"]
+        groups.append(
+            {
+                "key": "severity",
+                "label": "严重度",
+                "values": [
+                    {"value": value, "count": severities[value]}
+                    for value in order
+                    if value in severities
+                ]
+                + [
+                    {"value": value, "count": count}
+                    for value, count in sorted(severities.items())
+                    if value not in order
+                ],
+            }
+        )
+    sources: dict[str, int] = {}
+    for row in rows:
+        name = str(row["source_name"] or "").strip() or "未标注来源"
+        sources[name] = sources.get(name, 0) + 1
+    if sources:
+        groups.append(
+            {
+                "key": "source",
+                "label": "来源",
+                "values": [
+                    {"value": value, "count": count}
+                    for value, count in sorted(
+                        sources.items(), key=lambda item: (-item[1], item[0])
+                    )
+                ],
+            }
+        )
+    return {
+        "kind": kind,
+        "total": int(total_row["count"]) if total_row else 0,
+        "by_status": by_status,
+        "groups": groups,
+    }
+
+
+def count_knowledge_items_for_source(source_id: str) -> int:
+    row = fetch_one(
+        "SELECT COUNT(*) AS count FROM knowledge_items WHERE source_id = ?",
+        (source_id,),
+    )
+    return int(row["count"]) if row else 0
 
 
 def get_knowledge_item(item_id: str) -> dict[str, Any] | None:
@@ -476,6 +664,7 @@ def import_knowledge(
     items: list[dict[str, Any]],
     collect_ids: bool = False,
     merge_official_updates: bool = False,
+    initial_status: str = "draft",
 ) -> dict[str, Any]:
     timestamp = now_iso()
     source_id = new_id("ksource")
@@ -593,14 +782,24 @@ def import_knowledge(
                 ):
                     incoming_priority = (
                         2
-                        if source_kind == "connector:nvd"
+                        if source_kind
+                        in {
+                            "connector:nvd",
+                            "connector:osv",
+                            "connector:github_advisory",
+                        }
                         else 1
                         if source_kind == "connector:cisa_kev"
                         else 0
                     )
                     existing_priority = (
                         2
-                        if existing["existing_source_kind"] == "connector:nvd"
+                        if existing["existing_source_kind"]
+                        in {
+                            "connector:nvd",
+                            "connector:osv",
+                            "connector:github_advisory",
+                        }
                         else 1
                         if existing["existing_source_kind"] == "connector:cisa_kev"
                         else 0
@@ -791,7 +990,7 @@ def import_knowledge(
                 connection,
                 item_id=item_id,
                 item=item,
-                status="draft",
+                status=initial_status,
                 source_id=source_id,
                 document_id=document_id,
                 timestamp=timestamp,
@@ -823,6 +1022,130 @@ def import_knowledge(
     if collect_ids:
         result["item_ids"] = affected_item_ids
     return result
+
+
+_CVE_RE = re.compile(r"CVE-\d{4}-\d{4,}", re.IGNORECASE)
+
+
+def ensure_connector_source(
+    *,
+    source_name: str,
+    source_kind: str,
+    source_url: str,
+    trust_level: int,
+    license_note: str,
+) -> str:
+    timestamp = now_iso()
+    with transaction() as connection:
+        existing = connection.execute(
+            "SELECT id FROM knowledge_sources WHERE name = ?",
+            (source_name,),
+        ).fetchone()
+        if existing:
+            source_id = existing["id"]
+            connection.execute(
+                """
+                UPDATE knowledge_sources
+                SET kind = ?, url = ?, trust_level = ?, license_note = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (source_kind, source_url, trust_level, license_note, timestamp, source_id),
+            )
+            return source_id
+        source_id = new_id("ksource")
+        connection.execute(
+            """
+            INSERT INTO knowledge_sources
+              (id, name, kind, url, trust_level, license_note, enabled,
+               created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+            """,
+            (
+                source_id,
+                source_name,
+                source_kind,
+                source_url,
+                trust_level,
+                license_note,
+                timestamp,
+                timestamp,
+            ),
+        )
+        return source_id
+
+
+def _item_cve_id(row: dict[str, Any], payload: dict[str, Any]) -> str:
+    for value in (row.get("external_id"), row.get("title"), row.get("source_url")):
+        match = _CVE_RE.search(str(value or ""))
+        if match:
+            return match.group(0).upper()
+    for reference in payload.get("references") or []:
+        if isinstance(reference, dict):
+            match = _CVE_RE.search(str(reference.get("url") or ""))
+            if match:
+                return match.group(0).upper()
+    return ""
+
+
+def merge_poc_links(
+    links_by_cve: dict[str, list[dict[str, Any]]],
+) -> dict[str, int]:
+    """把外部 PoC 索引的链接合并进已有漏洞条目的 references。"""
+    rows = fetch_all(
+        "SELECT id, kind, external_id, title, summary, source_url, payload_json "
+        "FROM knowledge_items WHERE kind = 'vulnerability'"
+    )
+    timestamp = now_iso()
+    matched = 0
+    updated = 0
+    links_added = 0
+    with transaction() as connection:
+        for row in rows:
+            payload = json.loads(row["payload_json"] or "{}")
+            cve = _item_cve_id(row, payload)
+            links = links_by_cve.get(cve) or []
+            if not links:
+                continue
+            matched += 1
+            references = payload.get("references")
+            references = list(references) if isinstance(references, list) else []
+            known = {
+                str(reference.get("url") or "")
+                for reference in references
+                if isinstance(reference, dict)
+            }
+            added = 0
+            for link in links:
+                url = str(link.get("url") or "").strip()
+                if not url or url in known:
+                    continue
+                known.add(url)
+                references.append(
+                    {
+                        "url": url,
+                        "source": "pocindex",
+                        "tags": list(link.get("tags") or []),
+                    }
+                )
+                added += 1
+            if not added:
+                continue
+            payload["references"] = references
+            connection.execute(
+                """
+                UPDATE knowledge_items
+                SET payload_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    json.dumps(payload, ensure_ascii=False, sort_keys=True),
+                    timestamp,
+                    row["id"],
+                ),
+            )
+            updated += 1
+            links_added += added
+    return {"matched": matched, "updated": updated, "links_added": links_added}
 
 
 def review_knowledge_item(

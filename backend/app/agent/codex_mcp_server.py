@@ -64,7 +64,9 @@ from ..store import (
 from ..tool_guard import evaluate_tool_guard
 from ..traffic_store import (
     bind_finding_traffic,
+    get_traffic_exchange,
     list_traffic_page,
+    read_traffic_exchange_body,
     record_traffic_exchange,
 )
 from ..honeypot import quarantine_policy, reserve_quarantine_slot
@@ -80,6 +82,7 @@ from .oob_oracle import get_oob
 from .sandbox_exec import (
     DEFAULT_TIMEOUT_SECONDS as SANDBOX_DEFAULT_TIMEOUT_SECONDS,
     MAX_TIMEOUT_SECONDS as SANDBOX_MAX_TIMEOUT_SECONDS,
+    run_artifact_analysis,
     run_sandbox_command,
 )
 
@@ -450,6 +453,38 @@ def _tool_defs() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "sandbox_analyze",
+            "description": (
+                "在无网络 Docker 离线沙箱中解析下载样本或工作区文件："
+                "二进制魔数/字符串、ZIP 清单与 Zip-Slip/加密检测、PNG/JPEG/PDF 元数据、"
+                "JS 静态指标与 Base64 片段解码；输入 exchange_id 或沙箱路径，不在宿主执行任何脚本。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "exchange_id": {
+                        "type": "string",
+                        "description": "当前任务 traffic exchange_id；自动取响应正文到沙箱分析",
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "沙箱工作区相对路径，或 source/<path> 指向源码快照",
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["auto", "binary", "zip", "image", "js", "pdf"],
+                        "default": "auto",
+                    },
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": SANDBOX_MAX_TIMEOUT_SECONDS,
+                        "default": SANDBOX_DEFAULT_TIMEOUT_SECONDS,
+                    },
+                },
+            },
+        },
+        {
             "name": "report_finding",
             "description": "登记一条待复核发现（需说明由哪次请求证明）。标题命名规范：遵循系统语言（默认中文），格式为「标准漏洞类型 — 触发点/成因简述」（如「JWT 认证绕过 — 接受 alg=none 伪造令牌」），英文模式为「Standard Type — Cause」，禁止在标题中重复写端点路径或 URL。",
             "inputSchema": {
@@ -690,7 +725,11 @@ def _tool_defs() -> list[dict[str, Any]]:
         },
     ]
     if not shutil.which("docker"):
-        tools = [item for item in tools if item.get("name") != "sandbox_exec"]
+        tools = [
+            item
+            for item in tools
+            if item.get("name") not in {"sandbox_exec", "sandbox_analyze"}
+        ]
     return tools
 
 
@@ -929,6 +968,125 @@ def _sandbox_exec(task: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
         **result,
         "tool_execution_id": execution["id"],
         "approval_id": approval_id or "",
+    }
+
+
+def _sandbox_analyze(
+    task: dict[str, Any], args: dict[str, Any]
+) -> dict[str, Any]:
+    exchange_id = str(args.get("exchange_id") or "").strip()
+    relative_path = str(args.get("path") or "").strip()
+    mode = str(args.get("mode") or "auto").strip().lower()
+    if mode not in {"auto", "binary", "zip", "image", "js", "pdf"}:
+        return {"blocked": True, "reason": "不支持的离线分析模式"}
+    timeout_value = args.get(
+        "timeout_seconds", SANDBOX_DEFAULT_TIMEOUT_SECONDS
+    )
+    if isinstance(timeout_value, bool):
+        return {"blocked": True, "reason": "timeout_seconds 必须是整数"}
+    try:
+        timeout_seconds = int(timeout_value)
+    except (TypeError, ValueError):
+        return {"blocked": True, "reason": "timeout_seconds 必须是整数"}
+    if not 1 <= timeout_seconds <= SANDBOX_MAX_TIMEOUT_SECONDS:
+        return {
+            "blocked": True,
+            "reason": f"timeout_seconds 必须在 1-{SANDBOX_MAX_TIMEOUT_SECONDS} 之间",
+        }
+    if not exchange_id and not relative_path:
+        return {
+            "blocked": True,
+            "reason": "sandbox_analyze 需要 exchange_id 或 path",
+        }
+    artifact_bytes: bytes | None = None
+    filename = "artifact.bin"
+    source_snapshot: Path | None = None
+    if exchange_id:
+        exchange = get_traffic_exchange(exchange_id)
+        if not exchange or str(exchange.get("task_id")) != str(task["id"]):
+            return {
+                "blocked": True,
+                "reason": "exchange_id 不存在或不属于当前任务",
+            }
+        try:
+            artifact_bytes = read_traffic_exchange_body(exchange)
+        except ValueError as exc:
+            return {"blocked": True, "reason": str(exc)}
+        filename = (
+            Path(urlsplit(str(exchange.get("url") or "")).path).name
+            or f"{exchange_id}.bin"
+        )
+        relative_path = ""
+    elif relative_path.startswith("source/"):
+        relative_path = "/source/" + relative_path[len("source/") :]
+    if relative_path.startswith("/source/"):
+        try:
+            source_snapshot = _source_snapshot_for_task(task)
+        except ValueError as exc:
+            return {"blocked": True, "reason": str(exc)}
+    try:
+        result = run_artifact_analysis(
+            task_id=str(task["id"]),
+            artifact_bytes=artifact_bytes,
+            relative_path=relative_path,
+            filename=filename,
+            mode=mode,
+            timeout_seconds=timeout_seconds,
+            source_snapshot=source_snapshot,
+        )
+    except ValueError as exc:
+        return {"blocked": True, "reason": str(exc)}
+    status_map = {
+        "completed": "COMPLETED",
+        "failed": "FAILED",
+        "timed_out": "FAILED",
+        "blocked": "BLOCKED",
+    }
+    analysis = result.get("analysis") if isinstance(result.get("analysis"), dict) else {}
+    execution = record_tool_execution(
+        task_id=str(task["id"]),
+        tool_id="sandbox-analyze",
+        tool_name="Docker 离线样本解析",
+        action_level=2,
+        status=status_map.get(str(result.get("status")), "FAILED"),
+        exit_code=result.get("exit_code"),
+        output_path=str(result.get("output_path") or ""),
+        finding_count=0,
+        duration_ms=int(result.get("duration_ms") or 0),
+        coverage={
+            "run_id": result.get("run_id") or "",
+            "image": result.get("image") or "",
+            "network": "none",
+            "mode": mode,
+            "analysis_type": analysis.get("type") or "",
+            "size": int(analysis.get("size") or 0),
+        },
+        error=str(result.get("error") or result.get("analysis_error") or ""),
+    )
+    add_event(
+        str(task["id"]),
+        "tool",
+        (
+            "离线样本解析完成"
+            if result.get("status") == "completed"
+            else "离线样本解析未成功"
+        ),
+        (
+            f"{analysis.get('type') or 'unknown'} · {int(analysis.get('size') or 0)} bytes · "
+            f"{int(result.get('duration_ms') or 0)} ms"
+            if result.get("status") == "completed"
+            else str(result.get("error") or "分析失败")
+        ),
+        {
+            "tool": "sandbox-analyze",
+            "execution_id": execution["id"],
+            "run_id": result.get("run_id") or "",
+            "status": result.get("status") or "",
+        },
+    )
+    return {
+        **result,
+        "tool_execution_id": execution["id"],
     }
 
 
@@ -1551,6 +1709,8 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     scopes = task["scope_snapshot"]
     if name == "sandbox_exec":
         return _sandbox_exec(task, args)
+    if name == "sandbox_analyze":
+        return _sandbox_analyze(task, args)
     if name == "probe":
         return _execute_probe_item(task, args)
     if name == "probe_race":
@@ -2440,7 +2600,12 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 offset=0,
             )
             for item in items:
-                hit = match_product_version(dep["name"], dep["version"], item)
+                hit = match_product_version(
+                    dep["name"],
+                    dep["version"],
+                    item,
+                    strict_product=True,
+                )
                 if hit is not None:
                     matches.append(
                         {

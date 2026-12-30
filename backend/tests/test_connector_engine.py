@@ -93,6 +93,196 @@ async def test_cisa_connector_stores_raw_document_and_draft_items(
     assert second["imported"]["skipped"] == 1
 
 
+async def test_json_feed_connector_imports_draft_vulnerabilities(
+    tmp_path, monkeypatch
+) -> None:
+    _configure(tmp_path, monkeypatch)
+    real_client = httpx.AsyncClient
+    payload = {
+        "version": "https://jsonfeed.org/version/1.1",
+        "title": "Example 0day Feed",
+        "items": [
+            {
+                "id": "https://feed.example.test/blog/example-rce",
+                "url": "https://feed.example.test/blog/example-rce",
+                "title": "Example Gateway - Unauthenticated Command Injection RCE",
+                "content_text": "The ping handler interpolates user input into a shell command.",
+                "date_published": "2026-12-29T16:00:00.000Z",
+                "tags": ["RCE", "Example", "CWE-78", "Unauthenticated"],
+            }
+        ],
+    }
+
+    def client_factory(*args, **kwargs):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                content=json.dumps(payload).encode(),
+                headers={"content-type": "application/feed+json"},
+            )
+
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr("app.connector_engine.httpx.AsyncClient", client_factory)
+    with pytest.raises(ValueError, match="自动发布"):
+        connector_module.create_connector(
+            name="Feed Auto Publish",
+            kind="json_feed",
+            url="https://feed.example.test/feed.json",
+            trust_level=5,
+            license_note="",
+            auto_publish=True,
+        )
+    connector = connector_module.create_connector(
+        name="Example 0day Feed",
+        kind="json_feed",
+        url="https://feed.example.test/feed.json",
+        trust_level=3,
+        license_note="public feed",
+        enabled=True,
+    )
+
+    result = await connector_module.run_connector(connector["id"])
+
+    assert result is not None
+    assert result["connector"]["last_status"] == "completed"
+    assert result["imported"]["inserted"] == 1
+    items, total = knowledge_module.list_knowledge_page(
+        query="Example Gateway",
+        kind="vulnerability",
+        status="draft",
+    )
+    assert total == 1
+    assert items[0]["external_id"] == "https://feed.example.test/blog/example-rce"
+    assert items[0]["cwe"] == "CWE-78"
+    assert items[0]["payload"]["tags"][0] == "RCE"
+    assert items[0]["payload"]["published_at"] == "2026-12-29T16:00:00.000Z"
+
+    second = await connector_module.run_connector(connector["id"])
+    assert second is not None
+    assert second["imported"]["inserted"] == 0
+    assert second["imported"]["skipped"] == 1
+
+
+async def test_pocindex_connector_merges_poc_links_into_existing_vulnerability(
+    tmp_path, monkeypatch
+) -> None:
+    _configure(tmp_path, monkeypatch)
+    existing = knowledge_module.create_knowledge_item(
+        {
+            "kind": "vulnerability",
+            "external_id": "CVE-2024-0005",
+            "title": "CVE-2024-0005 漏洞情报",
+            "summary": "Command injection in storage product.",
+            "version": "1.0.0",
+            "confidence": 0.7,
+            "payload": {
+                "references": [
+                    {
+                        "url": "https://www.cve.org/CVERecord?id=CVE-2024-0005",
+                        "source": "CVE Program",
+                        "tags": ["official-record"],
+                    }
+                ]
+            },
+        }
+    )
+    untouched = knowledge_module.create_knowledge_item(
+        {
+            "kind": "vulnerability",
+            "external_id": "CVE-2024-9999",
+            "title": "CVE-2024-9999 漏洞情报",
+            "summary": "No public PoC indexed.",
+            "version": "1.0.0",
+            "confidence": 0.7,
+            "payload": {},
+        }
+    )
+    listing = [
+        {
+            "name": "2024.json",
+            "download_url": "https://raw.example.test/releases/2024.json",
+            "size": 1024,
+        }
+    ]
+    year_payload = {
+        "version": 1,
+        "entries": {
+            "CVE-2024-0005 github:foo/bar": {
+                "cve": "CVE-2024-0005",
+                "url": "https://github.com/foo/bar",
+                "section": "#### Github",
+                "reference_verified": True,
+            },
+            "CVE-2024-0005 reference": {
+                "cve": "CVE-2024-0005",
+                "url": "https://example.test/writeup",
+                "section": "#### Reference",
+            },
+            "CVE-2024-0005 duplicate": {
+                "cve": "CVE-2024-0005",
+                "url": "https://github.com/foo/bar",
+                "section": "#### Github",
+            },
+            "invalid": {"cve": "not-a-cve", "url": "https://example.test/invalid"},
+        },
+    }
+    real_client = httpx.AsyncClient
+
+    def client_factory(*args, **kwargs):
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = (
+                listing
+                if str(request.url).endswith("/listing.json")
+                else year_payload
+            )
+            return httpx.Response(
+                200,
+                content=json.dumps(body).encode(),
+                headers={"content-type": "application/json"},
+            )
+
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr("app.connector_engine.httpx.AsyncClient", client_factory)
+    connector = connector_module.create_connector(
+        name="PoC Index Test",
+        kind="pocindex",
+        url="https://api.example.test/listing.json",
+        trust_level=3,
+        license_note="MIT",
+        enabled=True,
+    )
+
+    result = await connector_module.run_connector(connector["id"])
+
+    assert result is not None
+    assert result["connector"]["last_status"] == "completed"
+    assert result["enrichment"] == {"matched": 1, "updated": 1, "links_added": 2}
+    enriched = knowledge_module.get_knowledge_item(existing["id"])
+    assert enriched is not None
+    references = enriched["payload"]["references"]
+    assert references[0]["url"] == "https://www.cve.org/CVERecord?id=CVE-2024-0005"
+    poc_references = [ref for ref in references if ref.get("source") == "pocindex"]
+    assert {ref["url"] for ref in poc_references} == {
+        "https://github.com/foo/bar",
+        "https://example.test/writeup",
+    }
+    github_ref = next(
+        ref for ref in poc_references if ref["url"] == "https://github.com/foo/bar"
+    )
+    assert github_ref["tags"] == ["poc", "github", "verified"]
+    untouched_item = knowledge_module.get_knowledge_item(untouched["id"])
+    assert untouched_item is not None
+    assert untouched_item["payload"].get("references") is None
+
+    second = await connector_module.run_connector(connector["id"])
+    assert second is not None
+    assert second["enrichment"] == {"matched": 1, "updated": 0, "links_added": 0}
+
+
 async def test_connector_failure_is_persisted_explicitly(tmp_path, monkeypatch) -> None:
     _configure(tmp_path, monkeypatch)
     _mock_kev(monkeypatch, status=503)

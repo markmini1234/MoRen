@@ -671,6 +671,7 @@ export type KnowledgeKind =
   | "cwe"
   | "vulnerability"
   | "fingerprint"
+  | "payload"
   | "rule"
   | "validator"
   | "playbook";
@@ -710,6 +711,36 @@ export interface KnowledgeOverview {
   reviews: number;
   by_kind: Record<string, number>;
   by_status: Record<string, number>;
+}
+
+export interface KnowledgeFacetValue {
+  value: string;
+  count: number;
+}
+
+export interface KnowledgeFacetGroup {
+  key: string;
+  label: string;
+  values: KnowledgeFacetValue[];
+}
+
+export interface KnowledgeFacets {
+  kind: string;
+  total: number;
+  by_status: Record<string, number>;
+  groups: KnowledgeFacetGroup[];
+}
+
+export interface KnowledgeUploadResult {
+  kind: string;
+  filename: string;
+  source_name: string;
+  parsed: number;
+  inserted: number;
+  updated: number;
+  skipped: number;
+  conflicts: number;
+  matchers: number;
 }
 
 export interface FingerprintObservation {
@@ -794,7 +825,14 @@ export interface LearningRecord {
 export interface KnowledgeConnector {
   id: string;
   name: string;
-  kind: "cisa_kev" | "nvd" | "snapshot_json";
+  kind:
+    | "cisa_kev"
+    | "nvd"
+    | "osv"
+    | "github_advisory"
+    | "json_feed"
+    | "pocindex"
+    | "snapshot_json";
   url: string;
   enabled: boolean;
   trust_level: number;
@@ -816,6 +854,7 @@ export interface KnowledgeSource {
   trust_level: number;
   license_note: string;
   enabled: boolean;
+  item_count?: number;
   metadata: {
     category?: string;
     priority?: "P0" | "P1" | "P2";

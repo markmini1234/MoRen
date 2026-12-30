@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from .connector_engine import ConnectorError, list_connectors, run_connector
 from .db import audit
 from .scope import extract_targets, validate_targets
 from .store import (
@@ -105,3 +107,41 @@ async def run_due_schedules(orchestrator: Any) -> int:
         )
         started += 1
     return started
+
+
+def _parse_iso_timestamp(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+async def run_due_intel_connectors(
+    interval_minutes: int | None = None,
+) -> int:
+    configured = (
+        interval_minutes
+        if interval_minutes is not None
+        else int(
+            os.environ.get("AIPENTEST_INTEL_SYNC_INTERVAL_MINUTES", "360")
+            or 360
+        )
+    )
+    interval = timedelta(minutes=max(1, configured))
+    now = datetime.now(UTC)
+    ran = 0
+    for connector in list_connectors():
+        if not connector.get("enabled"):
+            continue
+        last_run = _parse_iso_timestamp(connector.get("last_run_at"))
+        if last_run is not None and now - last_run < interval:
+            continue
+        try:
+            await run_connector(connector["id"])
+            ran += 1
+        except ConnectorError:
+            continue
+    return ran

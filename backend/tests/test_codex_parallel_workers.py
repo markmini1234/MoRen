@@ -190,3 +190,129 @@ def test_run_codex_agent_runs_four_domain_workers_in_parallel(
         assert kwargs["resume_thread"] is None
         assert kwargs["steering_provider"] is None
         assert str(kwargs["cwd"]).startswith(str(tmp_path))
+
+
+def test_parallel_worker_timeout_is_governed_and_recovered(
+    tmp_path, monkeypatch
+) -> None:
+    task = {
+        "id": "task_parallel_timeout",
+        "project_id": "proj",
+        "organization_id": "org",
+        "target": "http://localhost:3000",
+        "scope_snapshot": ["http://localhost:3000"],
+        "prompt": "test timeout governance",
+        "task_config": {
+            "codex_parallel_workers": True,
+            "codex_timeout_seconds": 60,
+        },
+    }
+    monkeypatch.setattr(orch, "validate_targets", lambda targets, scopes: targets)
+    updated: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        orch,
+        "update_task",
+        lambda task_id, **fields: updated.append(fields),
+    )
+    monkeypatch.setattr(orch, "add_event", lambda *args, **kwargs: None)
+    monkeypatch.setattr(orch, "get_settings", lambda **kwargs: {})
+    monkeypatch.setattr(orch, "resolve_codex_model", lambda name: "")
+    monkeypatch.setattr(orch, "list_auth_profiles", lambda **kwargs: [])
+    monkeypatch.setattr(orch, "list_fingerprint_observations", lambda **kwargs: [])
+    monkeypatch.setattr(
+        orch,
+        "resolve_stage_knowledge",
+        lambda **kwargs: {"status": "empty", "items": []},
+    )
+    monkeypatch.setattr(orch, "render_knowledge_packet", lambda packet: "")
+    monkeypatch.setattr(orch, "knowledge_packet_summary", lambda packet: {})
+    monkeypatch.setattr(
+        orch,
+        "pipeline_model_endpoints",
+        lambda pipeline: [{"method": "GET", "path": "/rest/user/login"}],
+    )
+    monkeypatch.setattr(orch, "seed_surface_intents", lambda *args, **kwargs: None)
+    monkeypatch.setattr(orch, "add_coverage_entry", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        orch, "_write_domain_surface_coverage", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(orch, "finalize_surface_intents", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        orch, "_list_task_traffic_index", lambda task_id, tool_ids=None: {}
+    )
+    monkeypatch.setattr(orch, "list_traffic_page", lambda **kwargs: ([], 0))
+    monkeypatch.setattr(orch, "list_findings", lambda **kwargs: [])
+    monkeypatch.setattr(orch, "list_tool_executions", lambda task_id: [])
+    monkeypatch.setattr(
+        orch,
+        "get_task",
+        lambda task_id: {
+            "coverage": {
+                "target_contract": {
+                    "target": "http://localhost:3000",
+                    "endpoints": [],
+                    "derived_hypotheses": [],
+                    "roles": [],
+                }
+            }
+        },
+    )
+    monkeypatch.setattr(orch, "config", type("C", (), {"data_dir": tmp_path})())
+
+    async def fake_fetch_challenges(target):
+        return []
+
+    async def fake_recon_pipeline(task, target, max_requests=0):
+        return {"operations": [], "endpoints": []}
+
+    async def fake_collect_identities(client, target, traffic_index, task=None):
+        return {}
+
+    monkeypatch.setattr(orch, "_fetch_public_challenges", fake_fetch_challenges)
+    monkeypatch.setattr(orch, "run_recon_pipeline", fake_recon_pipeline)
+    monkeypatch.setattr(orch, "_agent_collect_identities", fake_collect_identities)
+
+    calls: list[tuple[str, dict[str, object]]] = []
+
+    async def fake_run_codex_agent(prompt, **kwargs):
+        calls.append((prompt, kwargs))
+        worker = str(kwargs["mcp_env"]["AIPENTEST_WORKER"])
+        if kwargs.get("resume_thread"):
+            return {
+                "reply": '{"summary":"已补报","findings":[]}',
+                "thread_id": str(kwargs["resume_thread"]),
+                "exit_code": 0,
+                "timed_out": False,
+            }
+        if worker == "injection-file":
+            return {
+                "reply": "",
+                "thread_id": f"thread-{worker}",
+                "exit_code": -15,
+                "timed_out": True,
+            }
+        return {
+            "reply": "{}",
+            "thread_id": f"thread-{worker}",
+            "exit_code": 0,
+            "timed_out": False,
+        }
+
+    monkeypatch.setattr(orch, "run_codex_agent", fake_run_codex_agent)
+    asyncio.run(
+        orch.NativeOrchestrator()._run_codex_agent(task, {"id": "org"}, [])
+    )
+
+    assert len(calls) == 5
+    recovery_calls = [
+        kwargs for _, kwargs in calls if kwargs.get("resume_thread")
+    ]
+    assert len(recovery_calls) == 1
+    assert recovery_calls[0]["timeout_seconds"] == 90
+    coverage = updated[-1]["coverage"]
+    workers = coverage["parallel_workers"]
+    assert len(workers) == 4
+    injection = next(item for item in workers if item["id"] == "injection-file")
+    assert injection["status"] == "timed_out"
+    assert injection["recovery"]["ok"] is True
+    assert injection["recovery"]["merged_findings"] == 0

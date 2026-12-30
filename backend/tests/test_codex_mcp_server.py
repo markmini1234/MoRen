@@ -411,7 +411,7 @@ def test_dependency_audit_auto_persists_version_matches(monkeypatch) -> None:
     )
     monkeypatch.setattr(
         "app.fingerprint_engine.match_product_version",
-        lambda name, version, item: {"version_match": "matched"},
+        lambda name, version, item, **kwargs: {"version_match": "matched"},
     )
     monkeypatch.setattr(
         "app.knowledge_store.list_knowledge_page",

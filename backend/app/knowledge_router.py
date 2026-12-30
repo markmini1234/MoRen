@@ -101,6 +101,7 @@ def _compact_item(item: dict[str, Any]) -> dict[str, Any]:
         "required_evidence": list(item.get("required_evidence") or [])[:6],
         "false_positive_notes": list(item.get("false_positive_notes") or [])[:4],
         "payload_excerpt": str(item.get("payload_excerpt") or "")[:700],
+        "references": list(item.get("references") or [])[:4],
         "nuclei_tags": list(item.get("nuclei_tags") or [])[:8],
     }
 
@@ -433,6 +434,9 @@ def render_knowledge_packet(packet: dict[str, Any], *, max_chars: int = 3200) ->
             line += "；证据要求：" + "；".join(str(value) for value in evidence[:3])
         if item.get("payload_excerpt"):
             line += "；方法摘录：" + str(item["payload_excerpt"])[:360]
+        references = item.get("references") or []
+        if references:
+            line += "；参考：" + " | ".join(str(value) for value in references[:2])
         if used + len(line) + 1 > max_chars:
             break
         lines.append(line)

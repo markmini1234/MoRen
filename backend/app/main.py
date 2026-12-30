@@ -71,17 +71,20 @@ from .hypothesis_engine import (
 from .knowledge_benchmark import list_evaluation_runs, run_knowledge_evaluation
 from .knowledge_store import (
     bulk_review_knowledge_items,
+    count_knowledge_items_for_source,
     create_knowledge_item,
     create_knowledge_relation,
     get_knowledge_item,
     import_knowledge,
     import_knowledge_sources,
+    knowledge_facets,
     knowledge_overview,
     list_knowledge_page,
     list_knowledge_relations,
     list_knowledge_sources,
     review_knowledge_item,
 )
+from .knowledge_upload import import_uploaded_knowledge
 from .learning_engine import list_learning_records
 from .live_sources import list_live_sources, query_live_sources
 from .mcp_catalog import MCP_CATALOG
@@ -112,6 +115,7 @@ from .models import (
     KnowledgeRelationCreate,
     KnowledgeReviewRequest,
     KnowledgeSourceImportRequest,
+    KnowledgeUploadRequest,
     McpServerCreate,
     McpServerBindingUpdate,
     McpServerUpdate,
@@ -134,7 +138,11 @@ from .report import (
     render_markdown_report,
     render_sarif_report,
 )
-from .scheduler import run_due_schedules, schedule_time
+from .scheduler import (
+    run_due_intel_connectors,
+    run_due_schedules,
+    schedule_time,
+)
 from .scope import extract_targets, validate_targets
 from .security import (
     TOKEN_COOKIE,
@@ -230,6 +238,7 @@ STEERABLE_TASK_MODES = {"web", "source", "autonomous"}
 async def automation_loop() -> None:
     while True:
         await run_due_schedules(orchestrator)
+        await run_due_intel_connectors()
         await asyncio.sleep(15)
 
 
@@ -1977,9 +1986,22 @@ async def get_knowledge_overview() -> dict[str, Any]:
     return knowledge_overview()
 
 
+@app.get("/api/knowledge/facets")
+async def get_knowledge_facets(
+    kind: str = Query(min_length=1, max_length=40),
+) -> dict[str, Any]:
+    return knowledge_facets(kind)
+
+
 @app.get("/api/knowledge/sources")
 async def get_knowledge_sources() -> list[dict[str, Any]]:
-    return list_knowledge_sources()
+    return [
+        {
+            **source,
+            "item_count": count_knowledge_items_for_source(source["id"]),
+        }
+        for source in list_knowledge_sources()
+    ]
 
 
 @app.get("/api/knowledge/live-sources")
@@ -2013,6 +2035,8 @@ async def get_knowledge_items(
     query: str | None = Query(default=None, max_length=200),
     kind: str | None = Query(default=None, max_length=40),
     status: str | None = Query(default=None, max_length=40),
+    fp_kind: str | None = Query(default=None, max_length=60),
+    fp_source: str | None = Query(default=None, max_length=120),
     offset: int = Query(default=0, ge=0, le=10_000_000),
     limit: int = Query(default=50, ge=1, le=200),
 ) -> list[dict[str, Any]]:
@@ -2020,6 +2044,8 @@ async def get_knowledge_items(
         query=query,
         kind=kind,
         status=status,
+        fp_kind=fp_kind,
+        fp_source=fp_source,
         limit=limit,
         offset=offset,
     )
@@ -2183,6 +2209,19 @@ async def import_knowledge_items(payload: KnowledgeImportRequest) -> dict[str, A
         license_note=payload.license_note.strip(),
         items=[item.model_dump() for item in payload.items],
     )
+
+
+@app.post("/api/knowledge/upload")
+async def upload_knowledge_file(payload: KnowledgeUploadRequest) -> dict[str, Any]:
+    try:
+        return import_uploaded_knowledge(
+            kind=payload.kind,
+            filename=payload.filename.strip(),
+            content_base64=payload.content_base64,
+            source_name=payload.source_name,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.get("/api/knowledge/relations")

@@ -9437,7 +9437,7 @@ class NativeOrchestrator:
                     (get_task(task_id) or {}).get("coverage") or {}
                 ).get("target_contract") or {}
                 remaining_for_workers = (
-                    int(total_budget - (time.monotonic() - started_ts))
+                    int(total_budget - (time.monotonic() - started_ts) - 120)
                     if total_budget
                     else timeout_seconds
                 )
@@ -9557,6 +9557,8 @@ class NativeOrchestrator:
                     exit_code = pass_result.get("exit_code")
                     reply_text = str(pass_result.get("reply") or "")
                     if (
+                        not timed_out
+                        and
                         exit_code not in (0, None)
                         and not reply_text.strip()
                         and not pass_result.get("steering")
@@ -9589,6 +9591,7 @@ class NativeOrchestrator:
                             "id": worker["id"],
                             "label": worker["label"],
                             "ok": True,
+                            "status": "timed_out" if timed_out else "completed",
                             "timed_out": timed_out,
                             "exit_code": exit_code,
                             "thread_id": str(pass_result.get("thread_id") or ""),
@@ -9596,6 +9599,127 @@ class NativeOrchestrator:
                             "merged_findings": merged,
                         }
                     )
+                timed_out_workers = [
+                    item
+                    for item in worker_summaries
+                    if item.get("ok")
+                    and item.get("timed_out")
+                    and item.get("thread_id")
+                ]
+                if timed_out_workers:
+                    remaining_budget = (
+                        int(total_budget - (time.monotonic() - started_ts))
+                        if total_budget
+                        else 0
+                    )
+                    if not total_budget or remaining_budget > 45:
+                        recovery_timeout = (
+                            min(90, max(30, remaining_budget - 20))
+                            if total_budget
+                            else 90
+                        )
+                        add_event(
+                            task_id,
+                            "agent",
+                            "超时 Worker 收尾",
+                            (
+                                f"{len(timed_out_workers)} 个 Worker 到达时间上限，"
+                                f"进行 {recovery_timeout}s 有界收尾补报。"
+                            ),
+                            {"workers": [item["id"] for item in timed_out_workers]},
+                        )
+
+                        async def _recover_worker(
+                            worker: dict[str, Any],
+                            summary: dict[str, Any],
+                        ) -> dict[str, Any]:
+                            try:
+                                pass_result = await run_codex_agent(
+                                    (
+                                        "上一轮 Worker 已到时间上限被终止。请立即基于已收集的流量与发现，"
+                                        "调用 report_finding 补报尚未登记的真实发现，并简要总结；"
+                                        "不要开始新的探测。最终回复 JSON（summary+findings）。"
+                                    ),
+                                    cwd=str(Path(workspace) / str(worker["id"])),
+                                    sandbox="read-only",
+                                    model=codex_model or None,
+                                    timeout_seconds=recovery_timeout,
+                                    mcp_env={
+                                        "AIPENTEST_TASK_ID": task_id,
+                                        "AIPENTEST_WORKER": str(worker["id"]),
+                                    },
+                                    python_bin=sys.executable,
+                                    on_event=_worker_event(worker),
+                                    output_schema=None,
+                                    resume_thread=str(summary.get("thread_id") or ""),
+                                    steering_provider=None,
+                                )
+                            except (RuntimeError, OSError, ValueError) as exc:
+                                return {
+                                    "worker": worker["id"],
+                                    "ok": False,
+                                    "error": str(exc)[:300],
+                                }
+                            return {
+                                "worker": worker["id"],
+                                "ok": True,
+                                **pass_result,
+                            }
+
+                        worker_specs_by_id = {
+                            str(worker["id"]): worker
+                            for worker in parallel_workers
+                        }
+                        recovery_raw = await asyncio.gather(
+                            *[
+                                _recover_worker(
+                                    worker_specs_by_id[str(item["id"])],
+                                    item,
+                                )
+                                for item in timed_out_workers
+                            ],
+                            return_exceptions=True,
+                        )
+                        for summary_item, raw in zip(
+                            timed_out_workers, recovery_raw
+                        ):
+                            if isinstance(raw, Exception):
+                                summary_item["recovery"] = {
+                                    "ok": False,
+                                    "error": str(raw)[:300],
+                                }
+                                continue
+                            if not raw.get("ok"):
+                                summary_item["recovery"] = {
+                                    "ok": False,
+                                    "error": str(raw.get("error") or "")[:300],
+                                }
+                                continue
+                            rec = {
+                                key: value
+                                for key, value in raw.items()
+                                if key not in {"worker", "ok"}
+                            }
+                            rec_reply = str(rec.get("reply") or "")
+                            rec_merged = _merge_codex_reply(rec_reply)
+                            rec_thread = str(rec.get("thread_id") or "")
+                            if rec_thread:
+                                summary_item["thread_id"] = rec_thread
+                            summary_item["recovery"] = {
+                                "ok": True,
+                                "timed_out": bool(rec.get("timed_out")),
+                                "exit_code": rec.get("exit_code"),
+                                "reply_chars": len(rec_reply),
+                                "merged_findings": rec_merged,
+                            }
+                            if rec_reply:
+                                add_event(
+                                    task_id,
+                                    "agent",
+                                    f"Worker {summary_item['label']} 收尾",
+                                    rec_reply[:800],
+                                    {"worker": summary_item["id"]},
+                                )
                 if not any_ok:
                     raise RuntimeError(
                         "全部并行 Worker 均失败："
@@ -9608,8 +9732,10 @@ class NativeOrchestrator:
                     task_id,
                     "agent",
                     "并行专职 Worker 完成",
-                    f"{sum(1 for item in worker_summaries if item.get('ok'))}/"
-                    f"{len(worker_summaries)} 个 Worker 正常返回，"
+                    f"{len(worker_summaries)} 个 Worker 返回：正常 "
+                    f"{sum(1 for item in worker_summaries if item.get('status') == 'completed')}，"
+                    f"超时 {sum(1 for item in worker_summaries if item.get('status') == 'timed_out')}，"
+                    f"失败 {sum(1 for item in worker_summaries if not item.get('ok'))}，"
                     f"用时 {int(time.monotonic() - started_ts)}s",
                     {
                         "workers": [
@@ -9908,8 +10034,10 @@ class NativeOrchestrator:
                 reason="Codex 结束：已按实际流量归档入口 Intent",
             )
             worker_note = (
-                f"并行 Worker {sum(1 for item in worker_summaries if item.get('ok'))}/"
-                f"{len(worker_summaries)} 正常，"
+                f"并行 Worker {len(worker_summaries)} 个：正常 "
+                f"{sum(1 for item in worker_summaries if item.get('status') == 'completed')}、"
+                f"超时 {sum(1 for item in worker_summaries if item.get('status') == 'timed_out')}、"
+                f"失败 {sum(1 for item in worker_summaries if not item.get('ok'))}，"
                 if worker_summaries
                 else ""
             )
