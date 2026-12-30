@@ -1,32 +1,117 @@
-# 墨刃 (MoRen) · AI 渗透测试平台
+<h1 align="center">墨刃 · MoRen</h1>
 
-> **Native Agent · Evidence First · Authorized Only · Zero Telemetry**
+<p align="center">
+  <b>让 AI 渗透测试，有证据地思考。</b>
+</p>
 
-🌐 **官方网站**：[https://mr.bigmouse.me](https://mr.bigmouse.me)  
-𝕏 **作者 X (Twitter)**：[@dahaozi130](https://x.com/dahaozi130)  
-🔒 **隐私承诺**：[PRIVACY.md](PRIVACY.md)（默认零遥测、零静默上报） · **开源协议**：AGPL-3.0-only
+<p align="center">
+  开源、零遥测、本地单进程运行的 AI 渗透测试工作台。<br>
+  将多引擎 Agent 协同、真实安全工具链与严格证据门禁结合，<br>
+  专为合法授权的攻防演练与企业安全评估打造。
+</p>
 
----
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-9a7b4f" alt="License: AGPL-3.0"></a>
+  <a href="PRIVACY.md"><img src="https://img.shields.io/badge/telemetry-zero-2e7d5b" alt="Zero Telemetry"></a>
+  <a href="https://mr.bigmouse.me"><img src="https://img.shields.io/badge/website-mr.bigmouse.me-1a1917" alt="Website"></a>
+  <a href="https://x.com/dahaozi130"><img src="https://img.shields.io/badge/X-@dahaozi130-1a1917" alt="Author X"></a>
+</p>
 
-**墨刃** 是一个轻量、可验证、可审计的开源 AI 渗透测试工作台。单进程本地运行（FastAPI + SQLite + React），不依赖重型底座，将多引擎 Agent 协同、真实安全工具链与严格证据门禁结合，专为**合法授权**的攻防演练与企业安全评估打造。
+<p align="center">
+  <a href="https://mr.bigmouse.me">官方网站</a>&emsp;
+  <a href="https://x.com/dahaozi130">作者 X (@dahaozi130)</a>&emsp;
+  <a href="#快速开始">快速开始</a>&emsp;
+  <a href="PRIVACY.md">零遥测承诺</a>&emsp;
+  <a href="docs/architecture.md">架构文档</a>
+</p>
 
-![墨刃系统架构图](docs/assets/aipentest-architecture.svg)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/01-home-dark.png">
+    <img src="docs/assets/readme/01-home-warm.png" width="100%" alt="墨刃工作台主界面（自动适配 GitHub 暗色/亮色主题）">
+  </picture>
+</p>
 
-## 核心能力
+## 工作方式
 
-- **三执行引擎 + 7 角色 DAG**：支持 **Codex Lead Agent（默认）/ Agent Loop / Native 流水线** 三引擎与并行问题域 Worker，按持久化 DAG 分工协作；支持运行中纠偏（Steering）、操作员问答与多轮追问。
-- **证据优先（Evidence First）**：内置 `VerificationSpec` 多步验证与严格门禁（自动拒绝 `404/410` 及状态不匹配误报）；`CONFIRMED` 发现必须由独立 `Evidence Verifier` 复核并绑定脱敏后的 `baseline / proof / verification` 原始流量，证据不完整自动降级为 `NEEDS_REVIEW`。
-- **黑盒 · 白盒 · SPA · OOB 全链路**：覆盖同源侦察、JS/OpenAPI 静态 API Recon、HTML 表单与 `multipart/base64` 文件上传探测、受控 Playwright `browser_verify`、OOB 盲打回连、L2 双身份越权对比，以及隔离快照白盒源码审计与 SCA 自动记录。
-- **安全护栏与参数级审批**：任务冻结授权范围快照；安全读取自动放行，状态变更与注入/XSS/SSRF 等风险载荷精确绑定规范化参数哈希进入人工审批；主模型禁用宿主机 Shell，本地命令仅在无网、只读、非 root 的 Docker 沙箱 `sandbox_exec` 中执行；内置 WAF 变异梯度与蜜罐自动隔离。
-- **统一工具链与知识中枢**：原生编排 `Nuclei / Semgrep / Nmap / ZAP / CodeQL`、内置 218 个审计内化技能包与 16 个提示词包（支持自定义导入与只读 MCP）；知识中枢支持 NVD / CISA KEV / EPSS / OSV 实时情报查询、TargetContract 与 9 类问题域覆盖矩阵，支持一键复测差异与 **Markdown / JSON / SARIF 2.1.0** 导出。
-- **开箱即用 & 零遥测**：支持无模型确定性基线或接入任意 OpenAI-compatible 模型；内置黑金暗夜 / 暖金白昼主题与中英双语 UI；纯本地存储，帮助页可一键生成脱敏诊断信息用于提交 GitHub Issue。
+<table>
+  <tr>
+    <td width="33%" valign="top">
+      <b>1. 划定授权边界</b><br><br>
+      选定授权单位并冻结范围快照与预算。所有请求、API Recon、表单上传与浏览器验证都会在唯一边界门禁强制校验，绝不越界。
+    </td>
+    <td width="33%" valign="top">
+      <b>2. 多引擎并行推进</b><br><br>
+      内置 <b>Codex Lead（默认）/ Agent Loop / Native</b> 三引擎与并行问题域 Worker，调度 Nuclei、Semgrep、Playwright、OOB Oracle 与 218+ 技能包协同探测。
+    </td>
+    <td width="33%" valign="top">
+      <b>3. 证据裁决与交付</b><br><br>
+      高危载荷精确绑定参数哈希等待人工审批；<code>CONFIRMED</code> 必须经 <code>VerificationSpec</code> 与独立 <b>Evidence Verifier</b> 复核，输出脱敏原始流量与 MD / JSON / SARIF 报告。
+    </td>
+  </tr>
+</table>
+
+## 为什么是墨刃
+
+- **有证据才确认，绝不“嘴炮报洞”。** 模型只能提出探针与分析，永远不能把候选直接改写为 `CONFIRMED`。内置 `VerificationSpec` 多步验证门禁（自动拒绝 `404/410` 及状态不匹配误报），每条确认发现必须绑定脱敏后的 `baseline / proof / verification` 原始流量。
+- **高危动作你说了算。** 安全读取自动执行；写操作与 SQLi / XSS / SSRF / 上传等高危载荷精确绑定规范化参数哈希，改动任意字段都需重新审批。主模型禁用宿主机 Shell，本地分析命令仅在无网、只读、非 root 的 Docker 沙箱 `sandbox_exec` 中运行。
+- **黑盒、白盒、SPA 与盲打全链路。** 覆盖同源侦察、JS/OpenAPI 静态解析、HTML 表单与 `multipart/base64` 文件上传探测、受控 Playwright `browser_verify`、OOB 盲打回连、L2 双身份越权对比、白盒源码隔离审计与 SCA 自动记录。
+- **未测不等于安全，过程完全透明。** 资产图 × 探索图 × 9 类问题域覆盖矩阵清晰呈现已测、发现与缺口；工具未安装或模型报错绝不伪装成功，运行中支持随时纠偏（Steering）与多轮追问。
+- **你的数据只留在你的机器。** 单进程 FastAPI + SQLite，无云端账号、无后台埋点（见 [PRIVACY.md](PRIVACY.md)）；帮助页可一键导出脱敏诊断信息用于安全提交 GitHub Issue。
+
+## 界面一览
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/02-findings-dark.png">
+        <img src="docs/assets/readme/02-findings-warm.png" width="100%" alt="成果与资产台账">
+      </picture>
+      <sub><b>成果与资产</b> · 指纹去重、脱敏流量绑定与 SARIF 导出</sub>
+    </td>
+    <td width="50%" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/03-tasks-dark.png">
+        <img src="docs/assets/readme/03-tasks-warm.png" width="100%" alt="任务中心与一键复测">
+      </picture>
+      <sub><b>任务中心</b> · 多引擎追踪、覆盖矩阵与一键复测差异</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/04-knowledge-dark.png">
+        <img src="docs/assets/readme/04-knowledge-warm.png" width="100%" alt="漏洞知识中枢">
+      </picture>
+      <sub><b>知识中枢</b> · NVD / KEV / EPSS 实时查询与规则审核流转</sub>
+    </td>
+    <td width="50%" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/05-approvals-dark.png">
+        <img src="docs/assets/readme/05-approvals-warm.png" width="100%" alt="审批与审计日志">
+      </picture>
+      <sub><b>审批与审计</b> · 参数哈希审批门禁与全量操作审计</sub>
+    </td>
+  </tr>
+</table>
+
+## 对比传统方式
+
+| 传统扫描 / 普通套壳 LLM | 使用墨刃 (MoRen) |
+|---|---|
+| 动辄误报几十条，没有原始报文根本没法复现 | 每条 `CONFIRMED` 绑定脱敏原始流量与独立验证器裁决 |
+| 给 AI 开 Shell 怕扫挂业务或越界打到外站 | 冻结授权快照 + 参数哈希人工审批 + 无网只读研究沙箱 |
+| 扫完只给一份静态列表，不知道哪些模块根本没测 | 9 类问题域覆盖矩阵 + 资产/探索双图，明确“未测不等于安全” |
+| 依赖重型 K8s / PG 集群，或者必须上传数据到第三方云 | 单进程 FastAPI + SQLite 本地运行，零遥测、AGPL-3.0 开源 |
+| 修复后重测靠人肉逐条翻历史记录 | 一键同配置复测，按漏洞指纹自动对比已修复/持续存在/新增 |
 
 ## 快速开始
 
 环境要求：**Node.js 22+**、**Python 3.11+**、[`uv`](https://docs.astral.sh/uv/)（Docker 与 Playwright 仅在启用研究沙箱、STDIO MCP 或浏览器验证时可选）。
 
 ```bash
-# 1. 克隆仓库
+# 1. 克隆项目
 git clone https://github.com/markmini1234/MoRen.git && cd MoRen
 
 # 2. 一键安装依赖、构建前端并启动本地服务（默认 http://127.0.0.1:8000）
@@ -36,31 +121,20 @@ git clone https://github.com/markmini1234/MoRen.git && cd MoRen
 ./scripts/install-toolchain.sh --all && ./scripts/doctor.sh
 ```
 
-- **零依赖体验**：首次启动自带「本地授权靶场」（`http://127.0.0.1:8000/lab/demo`），在对话页点击「本地靶场演示」即可跑通完整证据链（3 条 `CONFIRMED` + 4 条 `NEEDS_REVIEW`）。
-- **模型配置**：在侧栏底部「设置」添加 OpenAI-compatible 模型档案（API Key 仅保存在本机 SQLite，不回传明文），也可通过复制 `.env.example` 为 `.env` 配置环境变量。
-- **API 文档**：启动后访问 <http://127.0.0.1:8000/docs>。
-
-## 常用命令
-
-```bash
-make dev         # 开发模式（FastAPI 热重载 + Vite）
-make test        # 后端 pytest + 前端构建检查
-make e2e         # Playwright 端到端测试
-make benchmark   # 准确率与覆盖率基准评测
-make backup      # 创建 SQLite 安全备份（恢复：./scripts/restore.sh <file>）
-```
-
-## 安全边界与隐私
-
-- **严格授权范围**：每次请求前校验授权快照，禁止越界目标、目录回溯、伪造 Host 与云元数据地址（`169.254.0.0/16`）；不自动跟随重定向，不自动执行爆破、DoS 或 L4 主机破坏。
-- **本地加固**：默认仅绑定 `127.0.0.1`；API 令牌 `0600` + `HttpOnly / SameSite=Strict` Cookie；强制 Host / Origin 与 SSRF 内网拦截；证据自动脱敏凭据。
-- **零遥测承诺**：除你显式配置的模型 API、授权测试目标与手动触发的情报/MCP 集成外，无任何后台回连。详见 [PRIVACY.md](PRIVACY.md)。
+- **零依赖演练**：首次启动自带本地授权靶场 `http://127.0.0.1:8000/lab/demo`，在对话页点击「本地靶场演示」即可跑通完整证据链（3 条 `CONFIRMED` + 4 条 `NEEDS_REVIEW`）。
+- **模型与双语**：在侧栏底部「设置」添加任意 OpenAI-compatible 模型档案（无模型时运行确定性基线）；界面支持 **黑金暗夜 / 暖金白昼** 主题与 **中/英双语** 切换。
+- **常用命令**：`make dev`（热重载）· `make test`（单测与构建）· `make e2e` · `make benchmark` · `make backup`。
 
 ## 进阶文档
 
-详细设计与审计记录请参阅 `docs/` 目录：
-
-- [系统架构与上游映射](docs/architecture.md) · [Agent 团队边界](docs/agent-team.md) · [资产图 × 探索图](docs/dual-graph.md)
-- [流量证据规范](docs/traffic-evidence.md) · [受控研究沙箱](docs/research-sandbox.md) · [工具链安装与排错](docs/toolchain.md)
-- [MCP 与 Agent 集成](docs/mcp-agent-integration.md) · [漏洞知识中枢演进](docs/knowledge-evolution-plan.md) · [基准评测基线](docs/benchmark-baseline.md)
-- [开源能力包审计](docs/upstream-capability-audit.md) · [第三方开源声明](THIRD_PARTY_NOTICES.md)
+<p>
+  <a href="docs/architecture.md">系统架构</a> ·
+  <a href="docs/agent-team.md">Agent 团队边界</a> ·
+  <a href="docs/dual-graph.md">资产×探索双图</a> ·
+  <a href="docs/traffic-evidence.md">流量证据规范</a> ·
+  <a href="docs/research-sandbox.md">研究沙箱</a> ·
+  <a href="docs/toolchain.md">工具链说明</a> ·
+  <a href="docs/mcp-agent-integration.md">MCP 集成</a> ·
+  <a href="PRIVACY.md">零遥测承诺</a> ·
+  <a href="THIRD_PARTY_NOTICES.md">第三方声明</a>
+</p>
