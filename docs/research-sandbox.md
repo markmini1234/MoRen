@@ -27,10 +27,11 @@ Docker 容器固定使用：
 
 ## 前置条件
 
-必须安装 Docker，并提前准备本地镜像：
+必须安装 Docker，并提前准备本地镜像。默认镜像包含离线载荷生成与解析工具：
 
 ```sh
-docker pull python:3.12-slim
+./scripts/fetch-sandbox-vendor.sh
+docker build -t aipentest/sandbox:payload docker/sandbox
 ```
 
 可通过 `AIPENTEST_SANDBOX_IMAGE` 指定包含编译器、反编译工具或语言运行时的自定义镜像。平台不会自动拉取镜像；Docker 或镜像缺失时会返回明确的 blocked 结果。

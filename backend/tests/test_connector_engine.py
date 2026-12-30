@@ -283,6 +283,136 @@ async def test_pocindex_connector_merges_poc_links_into_existing_vulnerability(
     assert second["enrichment"] == {"matched": 1, "updated": 0, "links_added": 0}
 
 
+async def test_nvd_connector_uses_time_window_cursor_and_pagination(
+    tmp_path, monkeypatch
+) -> None:
+    _configure(tmp_path, monkeypatch)
+    real_client = httpx.AsyncClient
+    requested: list[dict[str, str]] = []
+
+    def cve_entry(cve_id: str, published: str, modified: str) -> dict:
+        return {
+            "cve": {
+                "id": cve_id,
+                "sourceIdentifier": "cve@mitre.org",
+                "published": published,
+                "lastModified": modified,
+                "vulnStatus": "Awaiting Analysis",
+                "descriptions": [
+                    {"lang": "en", "value": f"{cve_id} test vulnerability."}
+                ],
+                "metrics": {},
+                "weaknesses": [],
+                "configurations": [],
+                "references": [],
+            }
+        }
+
+    pages = {
+        "pubStartDate": [
+            {
+                "totalResults": 2,
+                "vulnerabilities": [
+                    cve_entry(
+                        "CVE-2026-100001",
+                        "2026-12-30T01:00:00.000",
+                        "2026-12-30T01:00:00.000",
+                    )
+                ],
+            },
+            {
+                "totalResults": 2,
+                "vulnerabilities": [
+                    cve_entry(
+                        "CVE-2026-100002",
+                        "2026-12-30T02:00:00.000",
+                        "2026-12-30T02:00:00.000",
+                    )
+                ],
+            },
+        ],
+        "lastModStartDate": [
+            {
+                "totalResults": 1,
+                "vulnerabilities": [
+                    cve_entry(
+                        "CVE-2026-100003",
+                        "2026-01-01T00:00:00.000",
+                        "2026-12-30T03:00:00.000",
+                    )
+                ],
+            }
+        ],
+    }
+
+    def client_factory(*args, **kwargs):
+        def handler(request: httpx.Request) -> httpx.Response:
+            params = dict(request.url.params)
+            requested.append(params)
+            key = (
+                "pubStartDate"
+                if "pubStartDate" in params
+                else "lastModStartDate"
+            )
+            page_index = int(params.get("startIndex") or 0)
+            payload = pages[key][min(page_index, len(pages[key]) - 1)]
+            return httpx.Response(
+                200,
+                content=json.dumps(payload).encode(),
+                headers={"content-type": "application/json"},
+            )
+
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_client(*args, **kwargs)
+
+    async def instant(_: float) -> None:
+        return None
+
+    monkeypatch.setattr("app.connector_engine.asyncio.sleep", instant)
+    monkeypatch.setattr("app.connector_engine.httpx.AsyncClient", client_factory)
+    connector = connector_module.create_connector(
+        name="NVD Window Test",
+        kind="nvd",
+        url="https://services.nvd.nist.gov/rest/json/cves/2.0?resultsPerPage=100",
+        trust_level=5,
+        license_note="public data",
+        enabled=True,
+        auto_publish=True,
+    )
+
+    result = await connector_module.run_connector(connector["id"])
+
+    assert result is not None
+    assert result["connector"]["last_status"] == "completed"
+    assert result["imported"]["inserted"] == 3
+    cursor = result["connector"]["cursor"]
+    assert cursor["last_synced_at"]
+    pub_params = [params for params in requested if "pubStartDate" in params]
+    mod_params = [
+        params for params in requested if "lastModStartDate" in params
+    ]
+    assert len(pub_params) == 2
+    assert len(mod_params) == 1
+    assert pub_params[0]["resultsPerPage"] == "2000"
+    assert pub_params[0]["startIndex"] == "0"
+    assert pub_params[1]["startIndex"] == "1"
+    assert pub_params[0]["pubStartDate"] == mod_params[0]["lastModStartDate"]
+    assert pub_params[0]["pubEndDate"] == mod_params[0]["lastModEndDate"]
+    items, total = knowledge_module.list_knowledge_page(
+        query="CVE-2026-100001",
+        kind="vulnerability",
+        status="active",
+    )
+    assert total == 1
+    assert items[0]["external_id"] == "CVE-2026-100001"
+
+    requested.clear()
+    second = await connector_module.run_connector(connector["id"])
+    assert second is not None
+    second_pub = [params for params in requested if "pubStartDate" in params][0]
+    assert second_pub["pubStartDate"][:19] == cursor["last_synced_at"][:19]
+
+
 async def test_connector_failure_is_persisted_explicitly(tmp_path, monkeypatch) -> None:
     _configure(tmp_path, monkeypatch)
     _mock_kev(monkeypatch, status=503)
@@ -525,17 +655,18 @@ async def test_official_connectors_merge_into_an_existing_active_cve(
             }
         ]
     }
-    responses = {
-        "https://cisa.example.test/kev.json": kev_payload,
-        "https://nvd.example.test/cves": nvd_payload,
-    }
     real_client = httpx.AsyncClient
 
     def client_factory(*args, **kwargs):
         def handler(request: httpx.Request) -> httpx.Response:
+            payload = (
+                kev_payload
+                if "cisa.example.test" in str(request.url)
+                else nvd_payload
+            )
             return httpx.Response(
                 200,
-                content=json.dumps(responses[str(request.url)]).encode(),
+                content=json.dumps(payload).encode(),
                 headers={"content-type": "application/json"},
             )
 

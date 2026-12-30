@@ -3369,6 +3369,14 @@ def _codex_worker_prompt(
         "每验证一条漏洞立即 report_finding（附 exchange_id 或 oob_token）；"
         "单轮内尽量完成本域清账，最后回复 JSON（summary+findings）。"
     )
+    lines.append(
+        "PoC 获取策略（N-day / 特定组件漏洞优先走这条链，通用 Web 漏洞直接自写并验证）："
+        "① 先 knowledge_query 查本地指纹/CVE/Payload 知识；"
+        "② 遇到具体 CVE 或依赖漏洞需要现成 PoC 时，用 poc_lookup(query=CVE-xxx 或产品+漏洞描述) 拉取公开 PoC 正文与脚本参考；"
+        "若怀疑是刚披露的新 CVE 而本地未收录，用 knowledge_query(..., include_live=true) 实时查询最新 CVE 情报；"
+        "③ 找不到现成 PoC 时，根据目标接口契约、参数语义和 CWE 原理自己构造 payload，"
+        "公开 PoC 也要改写成当前目标的请求并用 verify_spec/probe 验证后才能 report_finding。"
+    )
     return "\n".join(lines)
 
 

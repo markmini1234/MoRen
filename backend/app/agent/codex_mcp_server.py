@@ -7,6 +7,8 @@ Env: AIPENTEST_TASK_ID
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import concurrent.futures
 import hashlib
 import json
@@ -24,6 +26,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 import httpx
 
 from ..agent.request_spec import (
+    MAX_RAW_BODY_BYTES,
     PlannedProbe,
     decode_upload_files,
     summarize_upload_files,
@@ -82,6 +85,7 @@ from .oob_oracle import get_oob
 from .sandbox_exec import (
     DEFAULT_TIMEOUT_SECONDS as SANDBOX_DEFAULT_TIMEOUT_SECONDS,
     MAX_TIMEOUT_SECONDS as SANDBOX_MAX_TIMEOUT_SECONDS,
+    read_sandbox_workspace_file,
     run_artifact_analysis,
     run_sandbox_command,
 )
@@ -240,9 +244,23 @@ def _tool_defs() -> list[dict[str, Any]]:
                         "type": "string",
                         "description": "原始请求体文本（配合 content_type 做 XML/JSON 原始注入、XXE 等）",
                     },
+                    "body_base64": {
+                        "type": "string",
+                        "description": (
+                            "原始二进制请求体的 Base64 编码（用于反序列化字节流、T3/RMI、二进制 payload 等，"
+                            "配合任意 content_type，如 application/x-java-serialized-object、application/octet-stream）"
+                        ),
+                    },
+                    "workspace_path": {
+                        "type": "string",
+                        "description": (
+                            "直接读取本任务 sandbox_exec 在 /workspace 下生成的文件作为请求体"
+                            "（如 ysoserial 生成的 payload.bin），免去手工转 Base64"
+                        ),
+                    },
                     "content_type": {
                         "type": "string",
-                        "description": "配合 raw_body 的 Content-Type，如 application/xml",
+                        "description": "请求体 Content-Type（支持任意类型及参数，如 application/xml、application/x-java-serialized-object、text/plain;charset=UTF-8）",
                     },
                     "files": {
                         "type": "array",
@@ -304,6 +322,8 @@ def _tool_defs() -> list[dict[str, Any]]:
                                 "headers": {"type": "object"},
                                 "body": {},
                                 "raw_body": {"type": "string"},
+                                "body_base64": {"type": "string"},
+                                "workspace_path": {"type": "string"},
                                 "content_type": {"type": "string"},
                                 "files": {
                                     "type": "array",
@@ -346,6 +366,8 @@ def _tool_defs() -> list[dict[str, Any]]:
                     "headers": {"type": "object"},
                     "body": {},
                     "raw_body": {"type": "string"},
+                    "body_base64": {"type": "string"},
+                    "workspace_path": {"type": "string"},
                     "content_type": {"type": "string"},
                     "session": {"type": "string"},
                     "token": {"type": "string"},
@@ -430,10 +452,13 @@ def _tool_defs() -> list[dict[str, Any]]:
         {
             "name": "sandbox_exec",
             "description": (
-                "在当前任务的隔离 Docker 沙箱中执行本地分析命令。"
-                "容器无网络、非 root、只读根文件系统；/workspace 可写，"
-                "源码任务会把源码快照只读挂载到 /source。"
-                "仅用于代码分析、编译、反编译和本地脚本原型，不能向目标发包或访问宿主文件。"
+                "在离线 Docker 沙箱（无网络、只读根文件系统、/workspace 可写）中执行脚本/命令，"
+                "容器无网络、非 root、只读根文件系统；/workspace 可写，源码任务会把源码快照只读挂载到 /source。"
+                "用于生成反序列化 payload（Java ysoserial、.NET ysoserial.net、PHP phpggc、Python pickle）、"
+                "离线哈希/JWT 计算与本地原型。把产物写入 /workspace"
+                "（如 java -jar /opt/payload-tools/ysoserial.jar CommonsCollections6 'id' > payload.bin），"
+                "返回的 workspace_files 含文件路径与 content_base64；随后在 probe / verify_spec 中用 "
+                "workspace_path 发送给授权目标，不能直接在容器里向目标发包。"
             ),
             "inputSchema": {
                 "type": "object",
@@ -536,7 +561,8 @@ def _tool_defs() -> list[dict[str, Any]]:
             "name": "knowledge_query",
             "description": (
                 "查询 AP 本地知识中枢中的指纹、规则、Playbook、Payload、CVE 与验证器。"
-                "只返回紧凑知识包，不执行任何外部请求。"
+                "默认只返回本地紧凑知识包；include_live=true 时同时实时查询在线 CVE 情报源"
+                "（NVD、OSV、CISA KEV、EPSS、GitHub Advisory、CVE Project 等）。"
             ),
             "inputSchema": {
                 "type": "object",
@@ -553,6 +579,38 @@ def _tool_defs() -> list[dict[str, Any]]:
                         ),
                     },
                     "limit": {"type": "integer", "minimum": 1, "maximum": 8},
+                    "include_live": {
+                        "type": "boolean",
+                        "description": "为 true 时联网实时查询最新 CVE 情报（用于本地未收录的新 CVE）",
+                    },
+                },
+            },
+        },
+        {
+            "name": "poc_lookup",
+            "description": (
+                "查找 PoC 正文与公开利用脚本（本地知识中枢索引 + PoC Index 仓库 + "
+                "0day Rubbish 仓库 + Exploit-DB raw + GitHub 搜索，返回可读文本与代码片段）。"
+                "用法：knowledge_query 只有链接没有正文、或本地找不到 PoC 时调用；"
+                "返回的代码只作参考，改写成 probe / verify_spec 请求验证，不要直接执行外部脚本。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "CVE 编号（如 CVE-2024-12345）、产品名或漏洞关键词",
+                    },
+                    "url": {
+                        "type": "string",
+                        "description": "可选：指定要抓取正文的 PoC / 公告 / GitHub URL（可与 query 一起或单独使用）",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 6,
+                        "description": "返回候选条数，默认 4",
+                    },
                 },
             },
         },
@@ -688,7 +746,8 @@ def _tool_defs() -> list[dict[str, Any]]:
                 "支持在 baseline/probe 中使用 extract（如 {\"token\":\"json:authentication.token\"}）提取变量，"
                 "并在后续步骤的 path/query/headers/body 中通过 {{token}} 复用，用于多步因果验证。"
                 "baseline/probe/follow_up_read 均支持 files（multipart/form-data，含 content_base64 二进制文件），"
-                "可完成“上传 -> 回读”闭环验证。"
+                "也支持 body_base64 或 workspace_path（直接读取 sandbox_exec 在 /workspace 生成的二进制 payload 文件）"
+                "配合任意 content_type，可完成二进制反序列化/序列化攻击与“上传 -> 回读”闭环验证。"
                 "所有请求均过范围/审批/预算门禁；未通过或仅状态码断言时返回具体反证，且绝不阻断发现落库。"
             ),
             "inputSchema": {
@@ -699,11 +758,11 @@ def _tool_defs() -> list[dict[str, Any]]:
                     "category": {"type": "string"},
                     "baseline": {
                         "type": "object",
-                        "description": "可选对照组请求 {method, path, query, headers, body, files, session, extract}",
+                        "description": "可选对照组请求 {method, path, query, headers, body, body_base64, workspace_path, content_type, files, session, extract}",
                     },
                     "probe": {
                         "type": "object",
-                        "description": "必填实验请求 {method, path, query, headers, body, files, session, extract}；files 每项 {field,filename,content|content_base64,content_type}",
+                        "description": "必填实验请求 {method, path, query, headers, body, body_base64, workspace_path, content_type, files, session, extract}；files 每项 {field,filename,content|content_base64,content_type}",
                     },
                     "follow_up_read": {
                         "type": "object",
@@ -1010,7 +1069,7 @@ def _sandbox_analyze(
             }
         try:
             artifact_bytes = read_traffic_exchange_body(exchange)
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:
             return {"blocked": True, "reason": str(exc)}
         filename = (
             Path(urlsplit(str(exchange.get("url") or "")).path).name
@@ -1138,6 +1197,48 @@ def _execute_probe_item(
     )
     body_arg = args.get("body")
     raw_body_arg = args.get("raw_body")
+    binary_body: bytes | None = None
+    body_source_label = ""
+    workspace_path_arg = str(args.get("workspace_path") or "").strip()
+    body_base64_arg = str(args.get("body_base64") or "").strip()
+    if body_base64_arg and workspace_path_arg:
+        return {
+            "blocked": True,
+            "reason": "body_base64 与 workspace_path 不能同时提供",
+        }
+    if (body_base64_arg or workspace_path_arg) and (
+        raw_body_arg is not None or body_arg is not None or args.get("files")
+    ):
+        return {
+            "blocked": True,
+            "reason": "body_base64 / workspace_path 不能与 body / raw_body / files 混用",
+        }
+    if workspace_path_arg:
+        try:
+            binary_body = read_sandbox_workspace_file(
+                str(task["id"]), workspace_path_arg
+            )
+        except (ValueError, OSError) as exc:
+            return {"blocked": True, "reason": str(exc)}
+        body_source_label = f"workspace:{workspace_path_arg}"
+    elif body_base64_arg:
+        try:
+            binary_body = base64.b64decode(
+                "".join(body_base64_arg.split()), validate=True
+            )
+        except (ValueError, binascii.Error):
+            return {"blocked": True, "reason": "body_base64 不是合法 Base64"}
+        if len(binary_body) > MAX_RAW_BODY_BYTES:
+            return {
+                "blocked": True,
+                "reason": f"二进制请求体超过 {MAX_RAW_BODY_BYTES} 字节上限",
+            }
+        body_source_label = "body_base64"
+    if binary_body is not None and method in {"GET", "HEAD", "OPTIONS"}:
+        return {
+            "blocked": True,
+            "reason": f"{method} 请求不能携带二进制请求体",
+        }
     if raw_body_arg is None and body_arg is not None:
         if method in {"GET", "HEAD", "OPTIONS"} and isinstance(body_arg, dict):
             for key, value in body_arg.items():
@@ -1148,6 +1249,11 @@ def _execute_probe_item(
         elif body_arg is not None:
             raw_body_arg = str(body_arg)
     content_type = str(args.get("content_type") or "").strip()
+    if content_type and (
+        len(content_type) > 200
+        or any(ord(char) < 32 or ord(char) == 127 for char in content_type)
+    ):
+        return {"blocked": True, "reason": "content_type 格式无效"}
     extra_headers = args.get("headers")
     headers: dict[str, str] = {}
     if isinstance(extra_headers, dict):
@@ -1171,33 +1277,48 @@ def _execute_probe_item(
     spec_content_type = (
         content_type.split(";", 1)[0].strip().lower() or None
     )
-    if spec_content_type not in {
-        "application/json",
-        "application/x-www-form-urlencoded",
-        "text/plain",
-    }:
-        spec_content_type = None
-    spec_body: Any = None
-    if method not in {"GET", "HEAD", "OPTIONS"} and raw_body_arg is not None:
-        spec_body = str(raw_body_arg)
+    header_content_type = next(
+        (value for key, value in headers.items() if key.lower() == "content-type"),
+        None,
+    )
     probe_kwargs: dict[str, Any] = {
         "method": method,
         "path": path,
         "purpose": "codex tool call",
         "query": params,
-        "body": spec_body,
     }
-    if spec_body is not None and spec_content_type == "application/json":
-        try:
-            probe_kwargs["body"] = json.loads(str(raw_body_arg))
-            probe_kwargs["content_type"] = "application/json"
-        except ValueError:
-            probe_kwargs["content_type"] = "text/plain"
-    elif spec_body is not None and spec_content_type == "application/x-www-form-urlencoded":
-        probe_kwargs["body"] = dict(parse_qsl(str(raw_body_arg), keep_blank_values=True))
-        probe_kwargs["content_type"] = "application/x-www-form-urlencoded"
-    elif spec_body is not None:
-        probe_kwargs["content_type"] = "text/plain"
+    if binary_body is not None:
+        probe_kwargs["body_base64"] = base64.b64encode(binary_body).decode("ascii")
+        probe_kwargs["content_type"] = (
+            spec_content_type
+            or (
+                header_content_type.split(";", 1)[0].strip().lower()
+                if header_content_type
+                else None
+            )
+            or "application/octet-stream"
+        )
+    else:
+        normalized_spec_ct = (
+            header_content_type.split(";", 1)[0].strip().lower()
+            if not content_type and header_content_type
+            else spec_content_type
+        )
+        spec_body: Any = None
+        if method not in {"GET", "HEAD", "OPTIONS"} and raw_body_arg is not None:
+            spec_body = str(raw_body_arg)
+        probe_kwargs["body"] = spec_body
+        if spec_body is not None and normalized_spec_ct == "application/json":
+            try:
+                probe_kwargs["body"] = json.loads(str(raw_body_arg))
+                probe_kwargs["content_type"] = "application/json"
+            except ValueError:
+                probe_kwargs["content_type"] = "text/plain"
+        elif spec_body is not None and normalized_spec_ct == "application/x-www-form-urlencoded":
+            probe_kwargs["body"] = dict(parse_qsl(str(raw_body_arg), keep_blank_values=True))
+            probe_kwargs["content_type"] = "application/x-www-form-urlencoded"
+        elif spec_body is not None:
+            probe_kwargs["content_type"] = normalized_spec_ct or "text/plain"
 
     try:
         probe = PlannedProbe(**probe_kwargs)
@@ -1229,7 +1350,24 @@ def _execute_probe_item(
             if key.lower() != "content-type"
         }
     elif content_type:
+        headers = {
+            key: value
+            for key, value in headers.items()
+            if key.lower() != "content-type"
+        }
         headers["Content-Type"] = content_type
+    if binary_body is not None:
+        effective_content_type = (
+            content_type
+            or header_content_type
+            or "application/octet-stream"
+        )
+        headers = {
+            key: value
+            for key, value in headers.items()
+            if key.lower() != "content-type"
+        }
+        headers["Content-Type"] = effective_content_type
 
     form_data: dict[str, str] = {}
     if multipart_files and isinstance(body_arg, dict):
@@ -1245,17 +1383,16 @@ def _execute_probe_item(
         if multipart_files:
             request_kwargs["data"] = form_data or None
             request_kwargs["files"] = multipart_files
+        elif binary_body is not None and method not in {"GET", "HEAD", "OPTIONS"}:
+            request_kwargs["content"] = binary_body
         elif raw_body_arg is not None and method not in {"GET", "HEAD", "OPTIONS"}:
-            request_kwargs["content"] = str(raw_body_arg)
-            if "Content-Type" not in headers and not content_type:
-                request_kwargs["headers"] = {
-                    **headers,
-                    "Content-Type": (
-                        "application/json"
-                        if str(raw_body_arg).lstrip().startswith(("{", "["))
-                        else "text/plain"
-                    ),
-                }
+            request_kwargs["content"] = str(raw_body_arg).encode("utf-8")
+            if not any(key.lower() == "content-type" for key in headers):
+                headers["Content-Type"] = (
+                    "application/json"
+                    if str(raw_body_arg).lstrip().startswith(("{", "["))
+                    else "text/plain"
+                )
         resp = client.request(method, url, **request_kwargs)
     duration_ms = int((time.monotonic() - started) * 1000)
     effective_url = str(resp.request.url)
@@ -1282,7 +1419,7 @@ def _execute_probe_item(
             ensure_ascii=False,
         )
     else:
-        request_body_text = resp.request.content.decode("utf-8", errors="replace")
+        request_body_text = resp.request.content
     exchange = record_traffic_exchange(
         task_id=task["id"],
         organization_id=task["organization_id"],
@@ -2420,6 +2557,23 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             return {
                 "error": "knowledge_query 至少需要 product、version、cwe、text 之一"
             }
+        if args.get("include_live"):
+            from ..knowledge_query import query_research_knowledge
+
+            return asyncio.run(
+                query_research_knowledge(
+                    "vulnerability_research",
+                    KnowledgeQuerySpec(
+                        product=lookup_values[0],
+                        version=lookup_values[1],
+                        cwe=lookup_values[2],
+                        text=lookup_values[3],
+                        limit=max(1, min(int(args.get("limit") or 5), 8)),
+                        include_live=True,
+                        domains=domain_tuple,
+                    ),
+                )
+            )
         return resolve_stage_knowledge(
             role_id="vulnerability_research",
             stage_id="research",
@@ -2438,6 +2592,18 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     domains=domain_tuple,
                 ),
             ),
+        )
+    if name == "poc_lookup":
+        from .poc_lookup import poc_lookup
+
+        query = str(args.get("query") or "")
+        url = str(args.get("url") or "")
+        if not query.strip() and not url.strip():
+            return {"error": "poc_lookup 至少需要 query 或 url 之一"}
+        return poc_lookup(
+            query,
+            url=url,
+            limit=max(1, min(int(args.get("limit") or 4), 6)),
         )
     if name == "browser_recon":
         from .browser_probe import run_browser_recon
@@ -2762,6 +2928,8 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 )
             elif isinstance(req.body, dict):
                 request_body = json.dumps(req.body, ensure_ascii=False)
+            elif req.body_base64:
+                request_body = base64.b64decode(req.body_base64)
             else:
                 request_body = str(req.body or "")
             ex = record_traffic_exchange(
@@ -2789,6 +2957,9 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     scopes=scopes,
                     client=client,
                     session_resolver=lambda sid: _resolve_session(task, sid),
+                    workspace_reader=lambda relative: read_sandbox_workspace_file(
+                        str(task_id), relative
+                    ),
                     guard_fn=_guard_spec,
                     record_fn=_record_spec,
                 )

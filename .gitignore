@@ -21,3 +21,6 @@ third_party/*
 __pycache__/
 *.pyc
 website/
+
+# payload sandbox build vendor archives (local only)
+docker/sandbox/vendor/

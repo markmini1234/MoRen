@@ -17,6 +17,7 @@ export type ViewId =
   | "intel"
   | "organizations"
   | "tools"
+  | "environment"
   | "automation"
   | "help"
   | "settings";
@@ -1014,6 +1015,81 @@ export interface BootstrapData {
   overview: Overview;
   organization_overviews: Record<string, Overview>;
   tools: ToolInfo[];
+}
+
+export interface KnowledgePackJob {
+  id: string;
+  pack_id: string;
+  version: string;
+  status: "queued" | "running" | "completed" | "failed";
+  phase: string;
+  processed: number;
+  item_count: number;
+  result: {
+    pack_id: string;
+    version: string;
+    processed: number;
+    inserted: number;
+    updated: number;
+    skipped: number;
+    invalid: number;
+    matchers: number;
+    duration_ms: number;
+  } | null;
+  error: string;
+  started_at: number;
+  updated_at: number;
+}
+
+export interface KnowledgePack {
+  id: string;
+  name: string;
+  version: string;
+  kind: string;
+  file: string;
+  url: string;
+  mirrors: string[];
+  sha256: string;
+  size: number;
+  item_count: number;
+  source_name: string;
+  source_kind: string;
+  source_url: string;
+  trust_level: number;
+  license_note: string;
+  description: string;
+  status: "missing" | "installed" | "update_available";
+  installed_version: string;
+  installed_at: string;
+}
+
+export interface KnowledgePackStatus {
+  installed: Array<Record<string, unknown>>;
+  default_manifest_url: string;
+  manifest_url_source: "env" | "config" | "";
+  active_manifest_url: string;
+  manifest_error: string;
+  packs: KnowledgePack[];
+  knowledge: KnowledgeOverview;
+  fingerprint_matchers: number;
+  jobs: KnowledgePackJob[];
+  environment: {
+    sandbox: {
+      docker_installed: boolean;
+      docker_running: boolean;
+      image: string;
+      image_ready: boolean;
+      status: string;
+      detail: string;
+    };
+    tools: Array<{
+      id: string;
+      name: string;
+      status: string;
+      available: boolean;
+      detail: string;
+    }>;
+  };
 }
 
 

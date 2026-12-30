@@ -20,6 +20,7 @@ RequestContentType = Literal[
     "application/x-www-form-urlencoded",
     "text/plain",
 ]
+MAX_RAW_BODY_BYTES = 2 * 1024 * 1024
 FORBIDDEN_REQUEST_HEADERS = {
     "connection",
     "content-length",
@@ -232,7 +233,8 @@ class HttpRequestSpec(BaseModel):
     query: dict[str, str | int | float | bool] = Field(default_factory=dict, max_length=40)
     headers: dict[str, str] = Field(default_factory=dict, max_length=30)
     body: dict[str, Any] | list[Any] | str | None = None
-    content_type: RequestContentType | None = None
+    body_base64: str = Field(default="", max_length=3 * 1024 * 1024)
+    content_type: str | None = Field(default=None, max_length=200)
     auth_profile_id: str = Field(default="", max_length=80)
 
     @field_validator("method", mode="before")
@@ -246,7 +248,15 @@ class HttpRequestSpec(BaseModel):
         if value is None:
             return None
         normalized = str(value).split(";", 1)[0].strip().lower()
-        return normalized or None
+        if not normalized:
+            return None
+        if (
+            any(ord(char) < 32 or ord(char) > 126 for char in normalized)
+            or not re.fullmatch(r"[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+", normalized)
+            or len(normalized) > 200
+        ):
+            raise ValueError("Content-Type 无效")
+        return normalized
 
     @field_validator("auth_profile_id")
     @classmethod
@@ -307,8 +317,28 @@ class HttpRequestSpec(BaseModel):
 
     @model_validator(mode="after")
     def validate_body(self) -> HttpRequestSpec:
-        if self.body is not None and self.method in {"GET", "HEAD", "OPTIONS"}:
+        if (self.body is not None or self.body_base64) and self.method in {
+            "GET",
+            "HEAD",
+            "OPTIONS",
+        }:
             raise ValueError(f"{self.method} 请求不能携带请求体")
+        if self.body is not None and self.body_base64:
+            raise ValueError("body 与 body_base64 不能同时提供")
+        if self.body_base64:
+            compact = "".join(self.body_base64.split())
+            try:
+                decoded = base64.b64decode(compact, validate=True)
+            except (ValueError, binascii.Error) as exc:
+                raise ValueError("body_base64 不是合法 Base64") from exc
+            if len(decoded) > MAX_RAW_BODY_BYTES:
+                raise ValueError(
+                    f"二进制请求体超过 {MAX_RAW_BODY_BYTES} 字节上限"
+                )
+            self.body_base64 = compact
+            if self.content_type is None:
+                self.content_type = "application/octet-stream"
+            return self
         if self.content_type is None:
             if self.body is None:
                 return self
@@ -340,6 +370,8 @@ class HttpRequestSpec(BaseModel):
         return self
 
     def encoded_body(self) -> bytes | None:
+        if self.body_base64:
+            return base64.b64decode(self.body_base64)
         if self.body is None:
             return None
         if isinstance(self.body, str):
@@ -393,6 +425,11 @@ class HttpRequestSpec(BaseModel):
                 self.body
                 if isinstance(self.body, str)
                 else json.dumps(self.body, ensure_ascii=False)
+            )
+        elif self.body_base64:
+            decoded = base64.b64decode(self.body_base64)
+            parts.append(
+                decoded.decode("utf-8", errors="ignore")
             )
         raw_text = "\n".join(parts)
         decoded_text = unquote(unquote(unescape(raw_text)))

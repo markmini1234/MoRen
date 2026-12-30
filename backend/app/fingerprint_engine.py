@@ -789,57 +789,102 @@ def _matcher_entries_for_payload(
     return rows
 
 
+def _write_fingerprint_matchers(
+    connection: Any, item_ids: list[str], *, replace: bool
+) -> int:
+    unique_ids = list(dict.fromkeys(item_ids))
+    if not unique_ids:
+        return 0
+    if replace:
+        for offset in range(0, len(unique_ids), 400):
+            chunk = unique_ids[offset : offset + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            connection.execute(
+                f"DELETE FROM fingerprint_matcher_fts WHERE rowid IN ("
+                f"SELECT id FROM fingerprint_matchers "
+                f"WHERE knowledge_item_id IN ({placeholders}))",
+                chunk,
+            )
+            connection.execute(
+                f"DELETE FROM fingerprint_matchers "
+                f"WHERE knowledge_item_id IN ({placeholders})",
+                chunk,
+            )
+    else:
+        existing: set[str] = set()
+        for offset in range(0, len(unique_ids), 400):
+            chunk = unique_ids[offset : offset + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            existing.update(
+                str(row[0])
+                for row in connection.execute(
+                    f"SELECT DISTINCT knowledge_item_id FROM fingerprint_matchers "
+                    f"WHERE knowledge_item_id IN ({placeholders})",
+                    chunk,
+                )
+            )
+        unique_ids = [item_id for item_id in unique_ids if item_id not in existing]
+        if not unique_ids:
+            return 0
+    rows: dict[str, tuple[str, str]] = {}
+    for offset in range(0, len(unique_ids), 400):
+        chunk = unique_ids[offset : offset + 400]
+        placeholders = ",".join("?" for _ in chunk)
+        for row in connection.execute(
+            f"SELECT id, payload_json, product FROM knowledge_items "
+            f"WHERE kind = 'fingerprint' AND id IN ({placeholders})",
+            chunk,
+        ):
+            rows[str(row["id"])] = (
+                str(row["payload_json"] or "{}"),
+                str(row["product"] or ""),
+            )
+    created = 0
+    for item_id in unique_ids:
+        row = rows.get(item_id)
+        if not row:
+            continue
+        try:
+            payload = json.loads(row[0])
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        for engine, entry in _matcher_entries_for_payload(payload):
+            match_key = (
+                f"{entry.get('hash_type') or 'mmh3'}:{entry.get('value') or ''}"
+                if engine == "favicon"
+                else ""
+            )
+            matcher_json = json.dumps(
+                entry, ensure_ascii=False, separators=(",", ":")
+            )
+            cursor = connection.execute(
+                "INSERT INTO fingerprint_matchers "
+                "(knowledge_item_id, engine, match_key, matcher_json, product) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (item_id, engine, match_key, matcher_json, row[1]),
+            )
+            connection.execute(
+                "INSERT INTO fingerprint_matcher_fts(rowid, tokens) VALUES (?, ?)",
+                (int(cursor.lastrowid), " ".join(_matcher_tokens(matcher_json))),
+            )
+            created += 1
+    return created
+
+
 def ensure_fingerprint_matchers(item_ids: list[str]) -> int:
     if not item_ids:
         return 0
-    created = 0
     with transaction() as connection:
-        for item_id in item_ids:
-            existing = connection.execute(
-                "SELECT 1 FROM fingerprint_matchers WHERE knowledge_item_id = ? LIMIT 1",
-                (item_id,),
-            ).fetchone()
-            if existing:
-                continue
-            row = connection.execute(
-                "SELECT payload_json, product FROM knowledge_items WHERE id = ?",
-                (item_id,),
-            ).fetchone()
-            if not row:
-                continue
-            try:
-                payload = json.loads(row["payload_json"] or "{}")
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(payload, dict):
-                continue
-            for engine, entry in _matcher_entries_for_payload(payload):
-                match_key = (
-                    f"{entry.get('hash_type') or 'mmh3'}:{entry.get('value') or ''}"
-                    if engine == "favicon"
-                    else ""
-                )
-                matcher_json = json.dumps(
-                    entry, ensure_ascii=False, separators=(",", ":")
-                )
-                cursor = connection.execute(
-                    "INSERT INTO fingerprint_matchers "
-                    "(knowledge_item_id, engine, match_key, matcher_json, product) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (
-                        item_id,
-                        engine,
-                        match_key,
-                        matcher_json,
-                        str(row["product"] or ""),
-                    ),
-                )
-                connection.execute(
-                    "INSERT INTO fingerprint_matcher_fts(rowid, tokens) VALUES (?, ?)",
-                    (int(cursor.lastrowid), " ".join(_matcher_tokens(matcher_json))),
-                )
-                created += 1
-    return created
+        return _write_fingerprint_matchers(connection, item_ids, replace=False)
+
+
+def replace_fingerprint_matchers(item_ids: list[str]) -> int:
+    if not item_ids:
+        return 0
+    with transaction() as connection:
+        return _write_fingerprint_matchers(connection, item_ids, replace=True)
 
 
 def _ensure_matcher_search_index() -> None:

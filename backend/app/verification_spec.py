@@ -9,6 +9,9 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
 import json
 import re
 from typing import Any, Callable, Literal
@@ -44,12 +47,9 @@ class SpecRequest(BaseModel):
     query: dict[str, str] = Field(default_factory=dict)
     headers: dict[str, str] = Field(default_factory=dict)
     body: dict[str, Any] | str | None = None
-    content_type: Literal[
-        "application/json",
-        "application/x-www-form-urlencoded",
-        "text/plain",
-        "multipart/form-data",
-    ] | None = None
+    body_base64: str = ""
+    workspace_path: str = Field(default="", max_length=240)
+    content_type: str | None = None
     files: list[dict[str, Any]] = Field(default_factory=list, max_length=10)
     session: str = Field(default="", max_length=120)
     extract: dict[str, str] = Field(default_factory=dict)
@@ -76,14 +76,59 @@ class SpecRequest(BaseModel):
             decode_upload_files(value)
         return value
 
+    @field_validator("content_type", mode="before")
+    @classmethod
+    def _normalize_content_type(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        normalized = cleaned.split(";", 1)[0].strip().lower()
+        if not normalized:
+            return None
+        if (
+            len(cleaned) > 200
+            or any(ord(char) < 32 or ord(char) > 126 for char in cleaned)
+            or not re.fullmatch(r"[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+", normalized)
+        ):
+            raise ValueError("Content-Type 无效")
+        return cleaned
+
     @model_validator(mode="after")
     def _check_upload_combination(self) -> SpecRequest:
+        if self.body is not None and self.body_base64:
+            raise ValueError("body 与 body_base64 不能同时提供")
+        if self.body_base64 and self.workspace_path:
+            raise ValueError("body_base64 与 workspace_path 不能同时提供")
+        if (self.body_base64 or self.workspace_path) and self.files:
+            raise ValueError("files 模式下不能同时提供 body_base64 / workspace_path")
+        if self.body is not None and self.workspace_path:
+            raise ValueError("body 与 workspace_path 不能同时提供")
+        if self.workspace_path:
+            from .agent.sandbox_exec import _resolve_workspace_relative
+
+            _resolve_workspace_relative(self.workspace_path)
+        if self.body_base64:
+            compact = "".join(self.body_base64.split())
+            try:
+                raw = base64.b64decode(compact, validate=True)
+            except (ValueError, binascii.Error) as exc:
+                raise ValueError("body_base64 不是合法 Base64") from exc
+            if len(raw) > 2 * 1024 * 1024:
+                raise ValueError("body_base64 超过 2MiB 上限")
+            self.body_base64 = compact
+        if (self.body_base64 or self.workspace_path) and self.method in {"GET", "HEAD", "OPTIONS"}:
+            raise ValueError(f"{self.method} 请求不能携带请求体")
         if self.files:
             if self.method in {"GET", "HEAD", "OPTIONS"}:
                 raise ValueError("files 仅支持 POST/PUT/PATCH 等可携带请求体的方法")
             if self.body is not None and not isinstance(self.body, dict):
                 raise ValueError("files 模式下 body 必须是表单字段对象或为空")
-        if self.content_type == "multipart/form-data" and not self.files:
+        if (
+            self.content_type
+            and self.content_type.split(";", 1)[0].strip().lower()
+            == "multipart/form-data"
+            and not self.files
+        ):
             raise ValueError("multipart/form-data 需要提供 files")
         return self
 
@@ -100,6 +145,16 @@ class SpecRequest(BaseModel):
             kwargs["body"] = (
                 dict(self.body) if isinstance(self.body, dict) and self.body else None
             )
+            return PlannedProbe(**kwargs)
+        if self.body_base64:
+            kwargs["body_base64"] = self.body_base64
+            header_ct = next(
+                (v for k, v in self.headers.items() if k.lower() == "content-type"),
+                None,
+            )
+            kwargs["content_type"] = self.content_type or header_ct or "application/octet-stream"
+            return PlannedProbe(**kwargs)
+        if self.workspace_path:
             return PlannedProbe(**kwargs)
         if self.body is not None:
             kwargs["content_type"] = self.content_type or (
@@ -388,6 +443,11 @@ def _evidence_spec_dump(spec: VerificationSpec) -> dict[str, Any]:
         request = data.get(section)
         if isinstance(request, dict) and request.get("files"):
             request["files"] = summarize_upload_files(request["files"])
+        if isinstance(request, dict) and request.get("body_base64"):
+            raw = base64.b64decode(request["body_base64"])
+            request["body_base64"] = (
+                f"<{len(raw)} bytes sha256={hashlib.sha256(raw).hexdigest()[:16]}>"
+            )
     return data
 
 
@@ -398,6 +458,7 @@ async def execute_verification_spec(
     scopes: list[str],
     client: Any,
     session_resolver: Callable[[str], dict[str, Any] | None] | None = None,
+    workspace_reader: Callable[[str], bytes] | None = None,
     guard_fn: Callable[
         [PlannedProbe, dict[str, str], list[dict[str, Any]] | None],
         tuple[bool, dict[str, Any] | None],
@@ -428,6 +489,33 @@ async def execute_verification_spec(
                 for key, value in headers.items()
                 if key.lower() != "content-type"
             }
+        header_ct = next(
+            (value for key, value in headers.items() if key.lower() == "content-type"),
+            None,
+        )
+        if req.workspace_path:
+            if workspace_reader is None:
+                return None, {
+                    "blocked": True,
+                    "reason": f"{label} 当前环境不支持读取沙箱 workspace 文件",
+                }
+            try:
+                workspace_bytes = workspace_reader(req.workspace_path)
+            except (ValueError, OSError) as exc:
+                return None, {"blocked": True, "reason": str(exc)}
+            req = req.model_copy(
+                update={
+                    "body_base64": base64.b64encode(workspace_bytes).decode("ascii"),
+                    "content_type": req.content_type or header_ct or "application/octet-stream",
+                }
+            )
+            header_ct = None
+        elif req.body_base64:
+            req = req.model_copy(
+                update={
+                    "content_type": req.content_type or header_ct or "application/octet-stream",
+                }
+            )
         planned = req.to_planned_probe(f"verification-spec:{label}")
         if guard_fn is not None:
             allowed, block_info = guard_fn(planned, headers, req.files or None)
@@ -444,12 +532,30 @@ async def execute_verification_spec(
                     str(key): str(value) for key, value in req.body.items()
                 }
         elif req.body is not None and req.method not in {"GET", "HEAD", "OPTIONS"}:
-            if isinstance(req.body, dict) and (req.content_type or "application/json") == "application/json":
+            body_content_type = (
+                (req.content_type or "application/json")
+                .split(";", 1)[0]
+                .strip()
+                .lower()
+            )
+            if isinstance(req.body, dict) and body_content_type == "application/json":
                 kwargs["json"] = req.body
             elif isinstance(req.body, dict):
                 kwargs["data"] = req.body
             else:
                 kwargs["content"] = str(req.body).encode("utf-8")
+            if req.content_type and not any(
+                key.lower() == "content-type" for key in headers
+            ):
+                headers["Content-Type"] = req.content_type
+                kwargs["headers"] = headers
+        elif req.body_base64 and req.method not in {"GET", "HEAD", "OPTIONS"}:
+            kwargs["content"] = base64.b64decode(req.body_base64)
+            if req.content_type and not any(
+                key.lower() == "content-type" for key in headers
+            ):
+                headers["Content-Type"] = req.content_type
+                kwargs["headers"] = headers
         resp = await client.request(req.method, url, **kwargs)
         spec_resp = SpecResponse(
             method=req.method,
@@ -484,6 +590,7 @@ async def execute_verification_spec(
                 "query": _render_value(req.query, extracted_vars),
                 "headers": _render_value(req.headers, extracted_vars),
                 "body": _render_value(req.body, extracted_vars),
+                "body_base64": _render_string(req.body_base64, extracted_vars),
                 "files": _render_value(req.files, extracted_vars),
             }
         )

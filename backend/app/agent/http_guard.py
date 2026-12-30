@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 from typing import Any
@@ -51,6 +52,10 @@ def evaluate_http_probe_guard(
         "query": dict(probe.query),
         "body": probe.body,
     }
+    if probe.body_base64:
+        raw_body = base64.b64decode(probe.body_base64)
+        arguments["body_base64_sha256"] = hashlib.sha256(raw_body).hexdigest()
+        arguments["body_base64_size"] = len(raw_body)
     merged_headers = {
         str(k): str(v)
         for k, v in {**(probe.headers or {}), **(extra_headers or {})}.items()

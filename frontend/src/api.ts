@@ -21,6 +21,7 @@ import type {
   KnowledgeLiveProvider,
   KnowledgeLiveQueryResponse,
   KnowledgeOverview,
+  KnowledgePackStatus,
   KnowledgeSource,
   KnowledgeUploadResult,
   LearningRecord,
@@ -542,6 +543,29 @@ export const endpoints = {
   deleteModelProfile: (id: string) =>
     api<{ deleted: boolean }>(`/api/model-profiles/${id}`, { method: "DELETE" }),
   knowledgeOverview: () => api<KnowledgeOverview>("/api/knowledge/overview"),
+  knowledgePackStatus: (manifestUrl = "") =>
+    api<KnowledgePackStatus>(
+      `/api/knowledge/packs/status${
+        manifestUrl ? `?manifest_url=${encodeURIComponent(manifestUrl)}` : ""
+      }`,
+    ),
+  updateKnowledgePackManifest: (manifestUrl: string) =>
+    api<{ manifest_url: string; generated_at: string; packs: unknown[] }>(
+      "/api/knowledge/packs/manifest",
+      {
+        method: "PUT",
+        body: JSON.stringify({ manifest_url: manifestUrl }),
+      },
+    ),
+  installKnowledgePack: (packId: string, manifestUrl = "") =>
+    api<KnowledgePackStatus["jobs"][number]>("/api/knowledge/packs/install", {
+      method: "POST",
+      body: JSON.stringify({ pack_id: packId, manifest_url: manifestUrl }),
+    }),
+  knowledgePackJob: (jobId: string) =>
+    api<KnowledgePackStatus["jobs"][number]>(
+      `/api/knowledge/packs/jobs/${encodeURIComponent(jobId)}`,
+    ),
   knowledgeItems: (payload: {
     query?: string;
     kind?: string;

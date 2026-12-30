@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 
-LATEST_SCHEMA_VERSION = 44
+LATEST_SCHEMA_VERSION = 45
 
 
 @dataclass(frozen=True)
@@ -1105,6 +1105,20 @@ PRUNE_UNCONNECTED_SOURCES_MIGRATION = Migration(
 )
 
 
+NVD_CONNECTOR_WINDOW_MIGRATION = Migration(
+    version=45,
+    name="nvd_connector_window",
+    statements=(
+        """
+        UPDATE knowledge_connectors
+        SET url = 'https://services.nvd.nist.gov/rest/json/cves/2.0'
+        WHERE kind = 'nvd'
+          AND url LIKE 'https://services.nvd.nist.gov/rest/json/cves/2.0?%'
+        """,
+    ),
+)
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     INDEX_MIGRATION,
     DUAL_GRAPH_MIGRATION,
@@ -1149,6 +1163,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     ASSET_RISK_MIGRATION,
     KNOWLEDGE_FACET_INDEX_MIGRATION,
     PRUNE_UNCONNECTED_SOURCES_MIGRATION,
+    NVD_CONNECTOR_WINDOW_MIGRATION,
 )
 
 

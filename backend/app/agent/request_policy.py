@@ -130,7 +130,12 @@ def request_approval_action(request: PlannedProbe) -> str:
         details.append(
             "请求头 " + ", ".join(sorted(request.headers))
         )
-    if request.body is not None:
+    if request.body_base64:
+        details.append(
+            f"二进制请求体 {request.content_type or 'application/octet-stream'}"
+            f" {len(request.encoded_body() or b'')}B"
+        )
+    elif request.body is not None:
         if isinstance(request.body, dict):
             details.append(
                 "请求体字段 "
@@ -153,7 +158,7 @@ def request_audit_payload(request: PlannedProbe) -> dict[str, Any]:
         "header_names": sorted(request.headers),
         "body_sha256": (
             hashlib.sha256(request.encoded_body() or b"").hexdigest()
-            if request.body is not None
+            if request.body is not None or request.body_base64
             else ""
         ),
         "request_key": request.canonical_key,

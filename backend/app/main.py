@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -59,6 +60,7 @@ from .coverage_matrix import (
     task_coverage_matrix,
 )
 from .db import audit, fetch_one, initialize_database
+from .environment_status import environment_status
 from .fingerprint_engine import (
     list_fingerprint_observations,
     match_knowledge_for_task,
@@ -85,6 +87,15 @@ from .knowledge_store import (
     review_knowledge_item,
 )
 from .knowledge_upload import import_uploaded_knowledge
+from .knowledge_packs import (
+    fetch_manifest as fetch_knowledge_pack_manifest,
+    get_pack_job,
+    list_pack_jobs,
+    list_packs,
+    pack_status,
+    save_default_manifest_url,
+    start_pack_install,
+)
 from .learning_engine import list_learning_records
 from .live_sources import list_live_sources, query_live_sources
 from .mcp_catalog import MCP_CATALOG
@@ -112,6 +123,8 @@ from .models import (
     KnowledgeImportRequest,
     KnowledgeItemCreate,
     KnowledgeLiveQueryRequest,
+    KnowledgePackInstallRequest,
+    KnowledgePackManifestUpdate,
     KnowledgeRelationCreate,
     KnowledgeReviewRequest,
     KnowledgeSourceImportRequest,
@@ -2222,6 +2235,106 @@ async def upload_knowledge_file(payload: KnowledgeUploadRequest) -> dict[str, An
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/knowledge/packs/status")
+async def get_knowledge_pack_status(
+    manifest_url: str = Query(default="", max_length=1000),
+) -> dict[str, Any]:
+    """返回知识包安装状态与远端可下载包列表。"""
+    overview = knowledge_overview()
+    installed = pack_status()
+    target_manifest = manifest_url.strip() or installed["manifest_url"]
+    manifest: dict[str, Any] | None = None
+    manifest_error = ""
+    if target_manifest:
+        try:
+            manifest = await fetch_knowledge_pack_manifest(target_manifest)
+        except (
+            httpx.HTTPError,
+            OSError,
+            ValueError,
+            KeyError,
+            json.JSONDecodeError,
+        ) as exc:
+            manifest_error = str(exc)
+    counts = fetch_one(
+        "SELECT COUNT(*) AS total FROM fingerprint_matchers"
+    )
+    environment = await asyncio.to_thread(environment_status)
+    return {
+        "installed": installed["installed"],
+        "default_manifest_url": installed["manifest_url"],
+        "manifest_url_source": (
+            "env"
+            if str(os.environ.get("AIPENTEST_KNOWLEDGE_PACK_URL", "")).strip()
+            else ("config" if installed["manifest_url"] else "")
+        ),
+        "active_manifest_url": target_manifest,
+        "manifest_error": manifest_error,
+        "packs": list_packs(manifest, manifest_error=manifest_error),
+        "knowledge": overview,
+        "fingerprint_matchers": int((counts or {}).get("total") or 0),
+        "jobs": list_pack_jobs(10),
+        "environment": environment,
+    }
+
+
+@app.put("/api/knowledge/packs/manifest")
+async def update_knowledge_pack_manifest(
+    payload: KnowledgePackManifestUpdate,
+) -> dict[str, Any]:
+    try:
+        manifest = await fetch_knowledge_pack_manifest(payload.manifest_url.strip())
+        save_default_manifest_url(payload.manifest_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"拉取知识包清单失败：{exc}") from exc
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"无法读取本地知识包清单：{exc}") from exc
+    except (KeyError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail=f"知识包清单格式无效：{exc}") from exc
+    return {
+        "manifest_url": manifest["manifest_url"],
+        "generated_at": manifest.get("generated_at", ""),
+        "packs": list_packs(manifest),
+    }
+
+
+@app.post("/api/knowledge/packs/install", status_code=202)
+async def install_knowledge_pack(
+    payload: KnowledgePackInstallRequest,
+) -> dict[str, Any]:
+    try:
+        manifest_url = payload.manifest_url.strip() or pack_status()["manifest_url"]
+        manifest = await fetch_knowledge_pack_manifest(manifest_url)
+        target = next(
+            (pack for pack in manifest["packs"] if pack["id"] == payload.pack_id),
+            None,
+        )
+        if target is None:
+            raise ValueError(f"清单中不存在知识包：{payload.pack_id}")
+        return start_pack_install(target)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (httpx.HTTPError, OSError) as exc:
+        raise HTTPException(status_code=502, detail=f"拉取知识包清单失败：{exc}") from exc
+
+
+@app.get("/api/knowledge/packs/jobs")
+async def get_knowledge_pack_jobs(
+    limit: int = Query(default=20, ge=1, le=100),
+) -> list[dict[str, Any]]:
+    return list_pack_jobs(limit)
+
+
+@app.get("/api/knowledge/packs/jobs/{job_id}")
+async def get_knowledge_pack_job(job_id: str) -> dict[str, Any]:
+    job = get_pack_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="知识包任务不存在")
+    return job
 
 
 @app.get("/api/knowledge/relations")

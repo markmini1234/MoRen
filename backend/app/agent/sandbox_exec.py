@@ -17,7 +17,7 @@ from typing import Any
 from ..config import config
 
 
-DEFAULT_SANDBOX_IMAGE = "python:3.12-slim"
+DEFAULT_SANDBOX_IMAGE = "aipentest/sandbox:payload"
 DEFAULT_TIMEOUT_SECONDS = 30
 MAX_TIMEOUT_SECONDS = 180
 MAX_COMMAND_CHARS = 8000
@@ -27,7 +27,71 @@ DOCKER_TIMEOUT_SECONDS = 10
 _IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@:-]{0,255}$")
 SANDBOX_TOOLS_DIR = Path(__file__).resolve().parent / "sandbox_tools"
 MAX_ARTIFACT_BYTES = 20 * 1024 * 1024
+MAX_WORKSPACE_READ_BYTES = 2 * 1024 * 1024
 ARTIFACT_MODES = {"auto", "binary", "zip", "image", "js", "pdf"}
+
+
+def _task_workspace(task_id: str) -> Path:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,120}", str(task_id or "")):
+        raise ValueError("任务 ID 不符合沙箱目录约束")
+    return (
+        (config.workspaces_dir / str(task_id)).resolve()
+        / "sandbox"
+        / "workspace"
+    ).resolve()
+
+
+def _resolve_workspace_relative(relative_path: str) -> Path:
+    cleaned = str(relative_path or "").strip()
+    if cleaned.startswith("/"):
+        if not cleaned.startswith("/workspace/"):
+            raise ValueError("workspace 路径必须是 /workspace 下的相对路径")
+        cleaned = cleaned[len("/workspace/"):]
+    if cleaned.startswith("workspace/"):
+        cleaned = cleaned[len("workspace/"):]
+    relative = Path(cleaned)
+    if not cleaned or relative.is_absolute() or ".." in relative.parts:
+        raise ValueError("workspace 路径必须是 /workspace 下的相对路径")
+    return relative
+
+
+def read_sandbox_workspace_file(task_id: str, relative_path: str) -> bytes:
+    workspace = _task_workspace(task_id)
+    relative = _resolve_workspace_relative(relative_path)
+    candidate = workspace / relative
+    if candidate.is_symlink():
+        raise ValueError(f"沙箱路径是符号链接，拒绝读取：{relative_path}")
+    target = candidate.resolve()
+    if workspace not in target.parents and target != workspace:
+        raise ValueError("workspace 路径超出当前任务沙箱目录")
+    if not target.exists():
+        raise ValueError(f"沙箱文件中不存在：{relative_path}（容器内路径 /workspace/{relative}）")
+    if not target.is_file():
+        raise ValueError(f"沙箱路径不是普通文件：{relative_path}")
+    size = target.stat().st_size
+    if size > MAX_WORKSPACE_READ_BYTES:
+        raise ValueError(
+            f"沙箱文件 {size} 字节，超过 {MAX_WORKSPACE_READ_BYTES} 字节读取上限"
+        )
+    return target.read_bytes()
+
+
+def _workspace_snapshot(workspace: Path) -> dict[str, tuple[int, int]]:
+    snapshot: dict[str, tuple[int, int]] = {}
+    if not workspace.is_dir():
+        return snapshot
+    for path in workspace.rglob("*"):
+        try:
+            if path.is_symlink() or not path.is_file():
+                continue
+            stat = path.stat()
+            snapshot[path.relative_to(workspace).as_posix()] = (
+                stat.st_mtime_ns,
+                stat.st_size,
+            )
+        except OSError:
+            continue
+    return snapshot
 
 
 def _bounded_reader(
@@ -222,6 +286,7 @@ def run_sandbox_command(
     runs = sandbox_root / "runs"
     workspace.mkdir(parents=True, exist_ok=True)
     runs.mkdir(parents=True, exist_ok=True)
+    before_snapshot = _workspace_snapshot(workspace)
 
     source_path = source_snapshot.expanduser().resolve() if source_snapshot else None
     if source_path is not None and not source_path.is_dir():
@@ -366,12 +431,45 @@ def run_sandbox_command(
 
     response_stdout, stdout_response_truncated = _response_text(stdout_text)
     response_stderr, stderr_response_truncated = _response_text(stderr_text)
-    return {
+    after_snapshot = _workspace_snapshot(workspace)
+    changed_paths = sorted(
+        path
+        for path, meta in after_snapshot.items()
+        if before_snapshot.get(path) != meta
+    )[:30]
+    workspace_files: list[dict[str, Any]] = []
+    import base64 as _base64
+
+    for relative in changed_paths:
+        file_path = (workspace / relative).resolve()
+        if workspace not in file_path.parents:
+            continue
+        size = after_snapshot[relative][1]
+        item: dict[str, Any] = {
+            "workspace_path": relative,
+            "sandbox_path": f"/workspace/{relative}",
+            "size": size,
+        }
+        if size <= MAX_WORKSPACE_READ_BYTES:
+            data = file_path.read_bytes()
+            item["sha256"] = hashlib.sha256(data).hexdigest()
+            item["content_base64"] = _base64.b64encode(data).decode("ascii")
+        workspace_files.append(item)
+    response = {
         **{key: value for key, value in record.items() if key not in {"stdout", "stderr"}},
         "stdout": response_stdout,
         "stderr": response_stderr,
         "response_truncated": stdout_response_truncated or stderr_response_truncated,
+        "workspace_files": workspace_files,
+        "workspace_hint": (
+            "新写入/修改的 /workspace 文件可直接在 probe / probe_batch / verify_spec 的 "
+            "workspace_path 中引用（例如 workspace_path=\"payload.bin\"），"
+            "也可用其 content_base64 作为 body_base64。"
+            if workspace_files
+            else ""
+        ),
     }
+    return response
 
 
 def run_artifact_analysis(

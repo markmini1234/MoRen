@@ -5,9 +5,10 @@ import hashlib
 import json
 import os
 import re
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 
@@ -35,6 +36,10 @@ MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 MAX_IMPORT_ITEMS = 5000
 MAX_POCINDEX_FILES = 40
 MAX_POCINDEX_LINKS_PER_CVE = 25
+NVD_API_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
+NVD_RESULTS_PER_PAGE = 2000
+NVD_MAX_PAGES = 50
+NVD_MAX_WINDOW_DAYS = 120
 KNOWLEDGE_KINDS = {"cwe", "vulnerability", "fingerprint", "rule", "validator", "playbook"}
 
 
@@ -823,6 +828,10 @@ async def _fetch_payload(url: str, kind: str = "") -> tuple[bytes, str]:
     for attempt in range(3):
         try:
             headers = {"User-Agent": "AIPentest-Knowledge-Connector/0.2"}
+            if kind == "nvd":
+                api_key = os.environ.get("NVD_API_KEY", "").strip()
+                if api_key:
+                    headers["apiKey"] = api_key
             if kind == "github_advisory" or urlsplit(url).hostname == "api.github.com":
                 headers["Accept"] = "application/vnd.github+json"
                 token = (
@@ -1105,6 +1114,210 @@ async def _run_pocindex_connector(connector: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _parse_iso_utc(value: Any) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def _nvd_watermark(entries: list[dict[str, Any]], field: str) -> datetime | None:
+    latest: datetime | None = None
+    for entry in entries:
+        cve = entry.get("cve") if isinstance(entry, dict) else None
+        if not isinstance(cve, dict):
+            continue
+        parsed = _parse_iso_utc(cve.get(field))
+        if parsed and (latest is None or parsed > latest):
+            latest = parsed
+    return latest
+
+
+async def _fetch_nvd_window(
+    base_url: str,
+    start_param: str,
+    end_param: str,
+    since: datetime,
+    until: datetime,
+) -> tuple[list[dict[str, Any]], bool]:
+    """拉取一个 NVD 时间窗口（按 startIndex 翻页），返回 (vulnerabilities, truncated)。"""
+    delay = 0.7 if os.environ.get("NVD_API_KEY", "").strip() else 6.5
+    vulnerabilities: list[dict[str, Any]] = []
+    start_index = 0
+    truncated = False
+    for page in range(NVD_MAX_PAGES):
+        if page:
+            await asyncio.sleep(delay)
+        params = {
+            start_param: since.strftime("%Y-%m-%dT%H:%M:%S.000+00:00"),
+            end_param: until.strftime("%Y-%m-%dT%H:%M:%S.000+00:00"),
+            "resultsPerPage": NVD_RESULTS_PER_PAGE,
+            "startIndex": start_index,
+        }
+        _, text = await _fetch_payload(f"{base_url}?{urlencode(params)}", "nvd")
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ConnectorError(f"NVD 响应不是合法 JSON：{exc.msg}") from exc
+        page_items = payload.get("vulnerabilities") if isinstance(payload, dict) else None
+        if not isinstance(page_items, list):
+            raise ConnectorError("NVD 响应缺少 vulnerabilities 数组")
+        vulnerabilities.extend(page_items)
+        total = int(payload.get("totalResults") or 0)
+        start_index += len(page_items)
+        if not page_items or start_index >= total:
+            break
+        if page == NVD_MAX_PAGES - 1:
+            truncated = True
+    return vulnerabilities, truncated
+
+
+async def _run_nvd_connector(connector: dict[str, Any]) -> dict[str, Any]:
+    base_url = NVD_API_URL
+    parts = urlsplit(connector["url"])
+    if parts.scheme and parts.netloc and parts.path:
+        base_url = f"{parts.scheme}://{parts.netloc}{parts.path}"
+    now = datetime.now(UTC)
+    cursor = connector.get("cursor") or {}
+    since = _parse_iso_utc(cursor.get("last_synced_at")) or (now - timedelta(hours=24))
+    if since >= now:
+        since = now - timedelta(hours=1)
+    if now - since > timedelta(days=NVD_MAX_WINDOW_DAYS):
+        since = now - timedelta(days=NVD_MAX_WINDOW_DAYS)
+
+    published, published_truncated = await _fetch_nvd_window(
+        base_url, "pubStartDate", "pubEndDate", since, now
+    )
+    # NVD 无 API Key 时限制 5 请求/30 秒，窗口切换也必须留出间隔。
+    await asyncio.sleep(
+        0.7 if os.environ.get("NVD_API_KEY", "").strip() else 6.5
+    )
+    modified, modified_truncated = await _fetch_nvd_window(
+        base_url, "lastModStartDate", "lastModEndDate", since, now
+    )
+
+    merged: dict[str, dict[str, Any]] = {}
+    for entry in published + modified:
+        cve = entry.get("cve") if isinstance(entry, dict) else None
+        cve_id = str(cve.get("id") or "") if isinstance(cve, dict) else ""
+        if cve_id:
+            merged[cve_id] = entry
+
+    all_vulns = list(merged.values())
+    totals = {"inserted": 0, "updated": 0, "skipped": 0, "conflicts": 0}
+    item_ids: list[str] = []
+    source_id = ""
+    document_id = ""
+    for offset in range(0, len(all_vulns), MAX_IMPORT_ITEMS):
+        chunk = all_vulns[offset:offset + MAX_IMPORT_ITEMS]
+        items = _parse_nvd({"vulnerabilities": chunk}, base_url)
+        if not items:
+            continue
+        imported = import_knowledge(
+            source_name=connector["name"],
+            source_kind=f"connector:{connector['kind']}",
+            source_url=base_url,
+            trust_level=connector["trust_level"],
+            license_note=connector["license_note"],
+            items=items,
+            collect_ids=True,
+            merge_official_updates=True,
+        )
+        for key in totals:
+            totals[key] += int(imported.get(key) or 0)
+        item_ids.extend(imported.pop("item_ids", []))
+        source_id = str(imported.get("source_id") or source_id)
+        document_id = str(imported.get("document_id") or document_id)
+    quality_gate = _auto_activate_quality_gate(item_ids, connector)
+
+    next_sync = now
+    if published_truncated:
+        watermark = _nvd_watermark(published, "published")
+        if watermark and watermark < next_sync:
+            next_sync = watermark
+    if modified_truncated:
+        watermark = _nvd_watermark(modified, "lastModified")
+        if watermark and watermark < next_sync:
+            next_sync = watermark
+    if next_sync <= since:
+        next_sync = since + timedelta(minutes=1)
+
+    raw_document: dict[str, Any] | None = None
+    if source_id:
+        summary = json.dumps(
+            {
+                "connector": connector["name"],
+                "window_start": since.isoformat(),
+                "window_end": now.isoformat(),
+                "published": len(published),
+                "modified": len(modified),
+                "cves": len(merged),
+                "imported": totals,
+                "truncated": published_truncated or modified_truncated,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        ).encode()
+        stored = _store_raw_document(
+            source_id=source_id,
+            connector=connector,
+            raw=summary,
+            text=summary.decode(),
+        )
+        raw_document = {
+            "id": stored["id"],
+            "content_hash": stored["content_hash"],
+            "storage_path": stored["storage_path"],
+        }
+
+    _mark_connector_run(
+        connector["id"],
+        status="completed",
+        cursor={
+            "last_synced_at": next_sync.isoformat(),
+            "window_start": since.isoformat(),
+            "item_count": len(merged),
+            "inserted": totals["inserted"],
+            "updated": totals["updated"],
+        },
+    )
+    audit(
+        "proj_default",
+        "本地操作员",
+        "knowledge_connector.completed",
+        "knowledge_connector",
+        connector["id"],
+        {
+            "kind": connector["kind"],
+            "window_start": since.isoformat(),
+            "window_end": now.isoformat(),
+            "published": len(published),
+            "modified": len(modified),
+            "items": len(merged),
+            "inserted": totals["inserted"],
+            "updated": totals["updated"],
+            "auto_activated": quality_gate["activated"],
+            "truncated": published_truncated or modified_truncated,
+        },
+    )
+    updated = get_connector(connector["id"])
+    if updated is None:
+        raise RuntimeError("Connector 运行后无法读取")
+    return {
+        "connector": updated,
+        "imported": {
+            "source_id": source_id,
+            "document_id": document_id,
+            **totals,
+        },
+        "quality_gate": quality_gate,
+        "raw_document": raw_document,
+    }
+
+
 _RUNNING_CONNECTORS: set[str] = set()
 
 
@@ -1126,6 +1339,8 @@ async def _run_connector(connector: dict[str, Any]) -> dict[str, Any]:
     try:
         if connector["kind"] == "pocindex":
             return await _run_pocindex_connector(connector)
+        if connector["kind"] == "nvd":
+            return await _run_nvd_connector(connector)
         raw, text = await _fetch_payload(connector["url"], connector["kind"])
         try:
             payload = json.loads(text)

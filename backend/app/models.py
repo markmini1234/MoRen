@@ -539,6 +539,20 @@ class KnowledgeUploadRequest(BaseModel):
     source_name: str = Field(default="", max_length=160)
 
 
+class KnowledgePackInstallRequest(BaseModel):
+    manifest_url: str = Field(default="", max_length=1000)
+    pack_id: str = Field(min_length=1, max_length=120)
+
+
+class KnowledgePackManifestUpdate(BaseModel):
+    manifest_url: str = Field(default="", max_length=1000)
+
+    @field_validator("manifest_url")
+    @classmethod
+    def strip_manifest_url(cls, value: str) -> str:
+        return value.strip()
+
+
 class KnowledgeReviewRequest(BaseModel):
     decision: Literal["approve", "reject", "return", "activate", "deprecate"]
     reviewer: str = Field(default="本地操作员", min_length=1, max_length=80)

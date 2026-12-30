@@ -9,6 +9,7 @@ import { Sidebar } from "./components/Sidebar";
 import { BoardPage } from "./pages/BoardPage";
 import { AutomationPage } from "./pages/AutomationPage";
 import { FindingsPage } from "./pages/FindingsPage";
+import { EnvironmentPage } from "./pages/EnvironmentPage";
 import { KnowledgePage } from "./pages/KnowledgePage";
 import { ApprovalsPage, HelpPage } from "./pages/MorePages";
 import { OrganizationsPage } from "./pages/OrganizationsPage";
@@ -39,6 +40,7 @@ const views: ViewId[] = [
   "intel",
   "organizations",
   "tools",
+  "environment",
   "automation",
   "help",
   "settings",
@@ -665,6 +667,8 @@ export default function App() {
     content = <ApprovalsPage organizationId={selectedOrgId} />;
   } else if (view === "intel") {
     content = <KnowledgePage />;
+  } else if (view === "environment") {
+    content = <EnvironmentPage />;
   } else if (view === "organizations") {
     content = (
       <OrganizationsPage

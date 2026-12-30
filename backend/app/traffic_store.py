@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import re
@@ -79,8 +80,24 @@ def _request_body_text(body: str | bytes | None, content_type: str) -> str:
     if body is None:
         return ""
     if isinstance(body, bytes):
-        if not content_type.lower().startswith(TEXT_CONTENT_TYPES):
-            return f"<binary body: {len(body)} bytes>"
+        if not body:
+            return ""
+        try:
+            body.decode("utf-8")
+            is_text = b"\x00" not in body[:4096]
+        except UnicodeDecodeError:
+            is_text = False
+        if not is_text:
+            digest = hashlib.sha256(body).hexdigest()
+            encoded = (
+                base64.b64encode(body).decode("ascii")
+                if len(body) <= 65536
+                else ""
+            )
+            return (
+                f"<binary body: {len(body)} bytes sha256={digest} "
+                f"body_base64={encoded}>"
+            )
         return _redact_text(body.decode("utf-8", errors="replace"))[:8_000]
     return _redact_text(body)[:8_000]
 
@@ -146,7 +163,17 @@ def record_traffic_exchange(
             host,
             url,
             json.dumps(_safe_headers(request_headers or {}), ensure_ascii=False),
-            _request_body_text(request_body, content_type),
+            _request_body_text(
+                request_body,
+                next(
+                    (
+                        str(value)
+                        for key, value in (request_headers or {}).items()
+                        if str(key).lower() == "content-type"
+                    ),
+                    "",
+                ),
+            ),
             response_status,
             json.dumps(_safe_headers(response_headers), ensure_ascii=False),
             content_type,

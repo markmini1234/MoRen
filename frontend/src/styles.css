@@ -11137,3 +11137,382 @@ a {
   background: rgba(181, 69, 58, 0.12);
   color: #a6342a;
 }
+
+/* Data & runtime */
+.env-overview {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.env-stat {
+  display: grid;
+  gap: 4px;
+  padding: 14px 15px;
+}
+
+.env-stat svg {
+  margin-bottom: 4px;
+  color: var(--gold);
+}
+
+.env-stat span {
+  color: #7d766b;
+  font-size: 9px;
+  letter-spacing: 0.04em;
+}
+
+.env-stat strong {
+  color: #ddd4c4;
+  font-size: 22px;
+  font-weight: 600;
+  line-height: 1.15;
+}
+
+.env-stat small {
+  display: -webkit-box;
+  overflow: hidden;
+  color: #6b655c;
+  font-size: 8px;
+  line-height: 1.55;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.env-panel {
+  display: grid;
+  gap: 13px;
+  margin-bottom: 12px;
+  padding: 18px 19px;
+}
+
+.env-intro {
+  margin: 0;
+  color: #7c756b;
+  font-size: 10px;
+  line-height: 1.7;
+}
+
+.env-badge {
+  padding: 4px 8px;
+  border: 1px solid var(--gold-line);
+  border-radius: 6px;
+  color: var(--gold-bright);
+  background: var(--gold-soft);
+  font-size: 8px;
+  white-space: nowrap;
+}
+
+.env-manifest-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 10px;
+}
+
+.env-pack-list {
+  display: grid;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.env-pack-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 13px;
+  border-bottom: 1px solid var(--line);
+}
+
+.env-pack-row:last-child {
+  border-bottom: 0;
+}
+
+.env-pack-row.missing,
+.env-pack-row.update_available {
+  background: rgba(208, 170, 97, 0.025);
+}
+
+.env-pack-main {
+  display: grid;
+  min-width: 0;
+  gap: 3px;
+}
+
+.env-pack-kind {
+  color: var(--gold);
+  font-size: 8px;
+  letter-spacing: 0.05em;
+}
+
+.env-pack-main strong {
+  color: #cfc6b7;
+  font-size: 12px;
+}
+
+.env-pack-main small {
+  color: #6d665d;
+  font-size: 9px;
+}
+
+.env-pack-main p {
+  margin: 2px 0 0;
+  color: #746e64;
+  font-size: 9px;
+  line-height: 1.55;
+}
+
+.env-pack-action {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+}
+
+.env-pack-status {
+  padding: 3px 7px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  color: #837c71;
+  font-size: 8px;
+  white-space: nowrap;
+}
+
+.env-pack-status.installed {
+  color: #7fc09c;
+  border-color: rgba(105, 180, 141, 0.25);
+  background: var(--green-soft);
+}
+
+.env-pack-status.update_available {
+  color: var(--gold-bright);
+  border-color: var(--gold-line);
+  background: var(--gold-soft);
+}
+
+.env-empty {
+  display: grid;
+  justify-items: center;
+  gap: 7px;
+  padding: 26px 18px;
+  border: 1px dashed var(--line);
+  border-radius: 10px;
+  color: #756f66;
+  text-align: center;
+}
+
+.env-empty svg {
+  color: var(--gold);
+}
+
+.env-empty strong {
+  color: #a9a092;
+  font-size: 11px;
+}
+
+.env-empty p {
+  max-width: 560px;
+  margin: 0;
+  font-size: 9px;
+  line-height: 1.6;
+}
+
+.env-job-list {
+  display: grid;
+  gap: 8px;
+  padding-top: 11px;
+  border-top: 1px solid var(--line);
+}
+
+.env-job-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(120px, 0.6fr);
+  align-items: center;
+  gap: 12px;
+}
+
+.env-job-row strong {
+  display: block;
+  color: #b8afa0;
+  font-size: 10px;
+}
+
+.env-job-row small {
+  color: #6d665d;
+  font-size: 8px;
+}
+
+.env-job-row progress {
+  width: 100%;
+  height: 6px;
+  accent-color: var(--gold);
+}
+
+.env-job-error {
+  color: #de8c7f;
+  font-size: 8px;
+}
+
+.env-columns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.env-sandbox-state {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.015);
+}
+
+.env-sandbox-state svg {
+  flex: 0 0 auto;
+  color: #8a8378;
+}
+
+.env-sandbox-state.ready svg {
+  color: var(--green);
+}
+
+.env-sandbox-state strong {
+  display: block;
+  color: #bdb4a5;
+  font-size: 11px;
+}
+
+.env-sandbox-state small {
+  display: block;
+  margin-top: 2px;
+  color: #746e64;
+  font-size: 9px;
+  line-height: 1.5;
+}
+
+.env-command {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.18);
+  color: #8f877a;
+}
+
+.env-command svg {
+  flex: 0 0 auto;
+  color: var(--gold);
+}
+
+.env-command code {
+  min-width: 0;
+  overflow-x: auto;
+  font-size: 9px;
+  white-space: nowrap;
+}
+
+.env-tool-list {
+  display: grid;
+  gap: 2px;
+}
+
+.env-tool-row {
+  display: grid;
+  grid-template-columns: 8px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 4px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.045);
+  font-size: 9px;
+}
+
+.env-tool-row:last-child {
+  border-bottom: 0;
+}
+
+.env-tool-row i {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #7c756a;
+}
+
+.env-tool-row.ok i {
+  background: var(--green);
+}
+
+.env-tool-row strong {
+  color: #a69e91;
+  font-weight: 520;
+}
+
+.env-tool-row span {
+  color: #746e64;
+  font-size: 8px;
+}
+
+.env-tool-row.ok span {
+  color: #79bd99;
+}
+
+.env-installed-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.env-installed-list > div {
+  display: grid;
+  gap: 2px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.env-installed-list strong {
+  color: #b9b0a1;
+  font-size: 10px;
+}
+
+.env-installed-list span {
+  color: var(--gold-bright);
+  font-size: 8px;
+}
+
+.env-installed-list small {
+  color: #6c665d;
+  font-size: 8px;
+}
+
+@media (max-width: 980px) {
+  .env-overview {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .env-columns {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 640px) {
+  .env-overview,
+  .env-installed-list {
+    grid-template-columns: 1fr;
+  }
+
+  .env-manifest-form {
+    grid-template-columns: 1fr;
+  }
+
+  .env-pack-row {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+}

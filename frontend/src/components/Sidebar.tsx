@@ -14,6 +14,7 @@ import {
   Settings,
   TimerReset,
   Wrench,
+  ServerCog,
 } from "lucide-react";
 import { useI18n } from "../i18n";
 import type { Organization, Overview, ViewId } from "../types";
@@ -38,6 +39,7 @@ const primaryNav: NavItemDef[] = [
 
 const resourceNav: NavItemDef[] = [
   { id: "intel", zh: "知识中枢", en: "Knowledge Hub", icon: Database },
+  { id: "environment", zh: "数据与环境", en: "Data & Runtime", icon: ServerCog },
   { id: "automation", zh: "自动化", en: "Automation", icon: TimerReset },
 ];
 

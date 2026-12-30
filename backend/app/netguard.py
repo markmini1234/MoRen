@@ -43,7 +43,7 @@ def _allow_private() -> bool:
     return os.environ.get("AIPENTEST_ALLOW_PRIVATE_ENDPOINTS", "") == "1"
 
 
-def _check_ip(address: str) -> None:
+def _check_ip(address: str, *, allow_loopback: bool = True) -> None:
     ip = ipaddress.ip_address(address.split("%", 1)[0])
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
         ip = ip.ipv4_mapped
@@ -51,6 +51,8 @@ def _check_ip(address: str) -> None:
     if ip.is_link_local or ip.is_unspecified or ip.is_multicast or ip.is_reserved:
         raise ValueError(f"出站端点不允许指向链路本地/保留地址：{ip}")
     if ip.is_loopback:
+        if not allow_loopback:
+            raise ValueError(f"出站端点不允许指向环回地址：{ip}")
         return  # local models (e.g. Ollama) and local MCP servers stay usable
     if ip.is_private and not _allow_private():
         raise ValueError(
@@ -58,7 +60,7 @@ def _check_ip(address: str) -> None:
         )
 
 
-def assert_safe_endpoint(url: str) -> None:
+def assert_safe_endpoint(url: str, *, allow_loopback: bool = True) -> None:
     """SSRF guard for platform-initiated requests (MCP servers, model APIs).
 
     Unresolvable hostnames pass here (the request itself will fail); every resolved
@@ -71,7 +73,7 @@ def assert_safe_endpoint(url: str) -> None:
     if is_quarantined(url):
         raise ValueError(f"出站端点已被隔离（疑似蜜罐）：{host}")
     try:
-        _check_ip(host)
+        _check_ip(host, allow_loopback=allow_loopback)
         return
     except ValueError as exc:
         if "出站端点" in str(exc):
@@ -81,4 +83,4 @@ def assert_safe_endpoint(url: str) -> None:
     except socket.gaierror:
         return
     for info in infos:
-        _check_ip(str(info[4][0]))
+        _check_ip(str(info[4][0]), allow_loopback=allow_loopback)

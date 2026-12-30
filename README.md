@@ -134,6 +134,7 @@ git clone https://github.com/markmini1234/MoRen.git && cd MoRen
   <a href="docs/traffic-evidence.md">流量证据规范</a> ·
   <a href="docs/research-sandbox.md">研究沙箱</a> ·
   <a href="docs/toolchain.md">工具链说明</a> ·
+  <a href="docs/knowledge-packs.md">知识包与环境安装</a> ·
   <a href="docs/mcp-agent-integration.md">MCP 集成</a> ·
   <a href="PRIVACY.md">零遥测承诺</a> ·
   <a href="THIRD_PARTY_NOTICES.md">第三方声明</a>
