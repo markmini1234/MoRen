@@ -65,6 +65,22 @@
   <tr>
     <td width="50%" align="center">
       <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/06-execution-dark.png">
+        <img src="docs/assets/readme/06-execution-warm.png" width="100%" alt="原始执行轨与证据面板">
+      </picture>
+      <sub><b>原始执行轨</b> · 阶段 DAG、实时执行轨迹、证据面板与多格式导出</sub>
+    </td>
+    <td width="50%" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/07-board-dark.png">
+        <img src="docs/assets/readme/07-board-warm.png" width="100%" alt="协作画板与资产探索双图">
+      </picture>
+      <sub><b>协作画板</b> · 多角色编排关系图、证据簇与资产×探索双图</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/02-findings-dark.png">
         <img src="docs/assets/readme/02-findings-warm.png" width="100%" alt="成果与资产台账">
       </picture>
