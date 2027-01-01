@@ -7,6 +7,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
+        curl \
+        jq \
         unzip \
         openjdk-21-jre-headless \
         mono-runtime \
@@ -26,6 +28,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 RUN pip install --no-cache-dir \
+    requests \
+    httpx \
     pyjwt \
     cryptography \
     Pillow \

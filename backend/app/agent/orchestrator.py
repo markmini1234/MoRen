@@ -115,6 +115,7 @@ from ..store import (
     find_pending_scoped_tool_approval,
     find_rejected_scoped_tool_approval,
     finish_agent_run,
+    get_agent_session,
     get_auth_profile_secret,
     get_events,
     get_mcp_server_secret,
@@ -758,6 +759,67 @@ def _hydrate_probe_auth(
                     update={"control": control}
                 )
         hydrated.append(probe.model_copy(update=update) if update else probe)
+    return hydrated
+
+
+def _session_headers(
+    session: dict[str, Any],
+    headers: dict[str, str],
+) -> dict[str, str]:
+    merged = {**dict(session.get("headers") or {}), **headers}
+    cookie_header = "; ".join(
+        f"{name}={value}"
+        for name, value in (session.get("cookies") or {}).items()
+        if name
+    )
+    if cookie_header:
+        merged = {
+            name: value
+            for name, value in merged.items()
+            if name.lower() != "cookie"
+        }
+        merged["Cookie"] = cookie_header
+    return merged
+
+
+def _hydrate_session_auth(
+    task_id: str,
+    probes: list[PlannedProbe],
+) -> list[PlannedProbe]:
+    """用任务内登录会话补全 Cookie/Authorization，供复核器重放鉴权请求。"""
+
+    hydrated: list[PlannedProbe] = []
+    for probe in probes:
+        current = probe
+        if probe.session_id:
+            session = get_agent_session(task_id, probe.session_id)
+            if session is None:
+                raise ValueError(
+                    f"会话 {probe.session_id} 不存在，无法复用登录态重放"
+                )
+            current = current.model_copy(
+                update={"headers": _session_headers(session, current.headers)}
+            )
+        validation = current.validation
+        if validation is not None and validation.control.session_id:
+            control_session = get_agent_session(
+                task_id, validation.control.session_id
+            )
+            if control_session is None:
+                raise ValueError(
+                    f"对照会话 {validation.control.session_id} 不存在，无法重放"
+                )
+            control = validation.control.model_copy(
+                update={
+                    "headers": _session_headers(
+                        control_session, validation.control.headers
+                    )
+                }
+            )
+            current = current.model_copy(
+                update={"validation": validation.model_copy(update={"control": control})}
+            )
+        hydrated.append(current)
     return hydrated
 
 
@@ -1901,6 +1963,7 @@ def _promote_verified_agent_finding(
 async def _agent_verify_with_retests(
     client: Any,
     *,
+    task_id: str = "",
     finding: dict[str, Any],
     matches: list[dict[str, Any]],
     identities: dict[str, dict[str, str]],
@@ -1959,12 +2022,14 @@ async def _agent_verify_with_retests(
         # 对幂等 GET/HEAD/OPTIONS 规约，由 Verifier 在条件具备时独立重放验真
         probe_method = str((raw_spec.get("probe") or {}).get("method") or "GET").upper()
         baseline_method = str((raw_spec.get("baseline") or {}).get("method") or "GET").upper()
+        spec_uses_session = bool(
+            (raw_spec.get("probe") or {}).get("session")
+            or (raw_spec.get("baseline") or {}).get("session")
+        )
         is_idempotent = (
             probe_method in {"GET", "HEAD", "OPTIONS"}
             and baseline_method in {"GET", "HEAD", "OPTIONS"}
             and raw_spec.get("follow_up_read") is None
-            and not (raw_spec.get("probe") or {}).get("session")
-            and not (raw_spec.get("baseline") or {}).get("session")
         )
         replay_note = ""
         if is_idempotent and client is not None:
@@ -1977,9 +2042,24 @@ async def _agent_verify_with_retests(
                     target=target,
                     scopes=[target],
                     client=client,
+                    session_resolver=(
+                        (lambda sid: get_agent_session(task_id, sid))
+                        if task_id
+                        else None
+                    ),
                 )
                 if replay_res.get("verified") and replay_res.get("rigorous", True):
                     replay_note = "（已独立重放复核一致）"
+                elif replay_res.get("blocked") and spec_uses_session:
+                    return {
+                        "status": "needs_review",
+                        "validator": "verification-spec-replay",
+                        "cwe": str(raw_spec.get("cwe") or ""),
+                        "reason": (
+                            "验证规约使用登录会话重放，但会话已失效："
+                            + str(replay_res.get("reason") or "会话不可用")
+                        ),
+                    }
                 elif not replay_res.get("blocked"):
                     return {
                         "status": "needs_review",
@@ -2594,6 +2674,11 @@ async def _run_effect_probes(
             [effect_request],
             headers_by_profile,
         )
+        if effect_request.session_id:
+            if get_agent_session(task["id"], effect_request.session_id) is None:
+                continue
+            hydrated = _hydrate_session_auth(task["id"], hydrated)
+        effect_request = hydrated[0]
         pages = await _execute_probe_requests(
             target=target,
             scope_snapshot=task["scope_snapshot"],
@@ -10211,6 +10296,7 @@ class NativeOrchestrator:
                 matches = _findings_matching_exchanges(finding, traffic_index)
                 verdict = await _agent_verify_with_retests(
                     verify_client,
+                    task_id=task_id,
                     finding=finding,
                     matches=matches,
                     identities=identities,
@@ -10811,6 +10897,19 @@ class NativeOrchestrator:
                 }
                 continue
             probe = PlannedProbe.model_validate(replay["spec"])
+            if probe.session_id and get_agent_session(
+                task["id"], probe.session_id
+            ) is None:
+                candidate.status = "NEEDS_REVIEW"
+                candidate.evidence["independent_replay"] = {
+                    "status": "not_replayed",
+                    "reason": (
+                        f"会话 {probe.session_id} 已不存在，"
+                        "无法复用登录态重放。"
+                    ),
+                }
+                continue
+            probe = _hydrate_session_auth(task["id"], [probe])[0]
             if not replay.get("safe") and not self._replay_has_session_approval(
                 task,
                 target=target,

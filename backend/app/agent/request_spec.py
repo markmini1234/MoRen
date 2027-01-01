@@ -236,6 +236,7 @@ class HttpRequestSpec(BaseModel):
     body_base64: str = Field(default="", max_length=3 * 1024 * 1024)
     content_type: str | None = Field(default=None, max_length=200)
     auth_profile_id: str = Field(default="", max_length=80)
+    session_id: str = Field(default="", max_length=80)
 
     @field_validator("method", mode="before")
     @classmethod
@@ -261,6 +262,11 @@ class HttpRequestSpec(BaseModel):
     @field_validator("auth_profile_id")
     @classmethod
     def strip_auth_profile_id(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("session_id")
+    @classmethod
+    def strip_session_id(cls, value: str) -> str:
         return value.strip()
 
     @field_validator("path")

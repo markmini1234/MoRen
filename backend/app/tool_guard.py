@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import sqlite3
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Literal
 
 
@@ -56,6 +58,84 @@ DANGEROUS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+_KIND_ORDER = {
+    "deny_target": 0,
+    "lab_allowed_target": 1,
+    "dangerous_pattern": 2,
+    "destructive_read": 3,
+}
+
+
+def _default_rules() -> tuple[dict[str, Any], ...]:
+    rules: list[dict[str, Any]] = []
+    for marker in DENY_TARGET_MARKERS:
+        rules.append(
+            {
+                "kind": "deny_target",
+                "pattern": marker,
+                "rule": "forbidden_target_marker",
+                "reason": f"工具调用被硬规则拒绝：目标或参数包含禁止标记 {marker}",
+                "hint": "",
+                "lab_only": 0,
+            }
+        )
+    for marker in LAB_ALLOWED_TARGET_MARKERS:
+        rules.append(
+            {
+                "kind": "lab_allowed_target",
+                "pattern": marker,
+                "rule": "forbidden_target_marker",
+                "reason": f"工具调用被硬规则拒绝：目标或参数包含禁止标记 {marker}",
+                "hint": "本地 loopback 靶场档可直接测试；其他目标请改用上传接口或 HTTP 读取。",
+                "lab_only": 1,
+            }
+        )
+    for rule, pattern in DANGEROUS_PATTERNS:
+        rules.append(
+            {
+                "kind": "dangerous_pattern",
+                "pattern": pattern.pattern,
+                "rule": rule,
+                "reason": f"工具调用被硬规则拒绝：命中危险动作规则 {rule}",
+                "hint": "",
+                "lab_only": 0,
+            }
+        )
+    for marker in DENY_DESTRUCTIVE_READ_MARKERS:
+        rules.append(
+            {
+                "kind": "destructive_read",
+                "pattern": marker,
+                "rule": "destructive_read",
+                "reason": (
+                    "工具调用被硬规则拒绝：只读方法可能触发破坏性副作用"
+                    "（如初始化或清空数据）"
+                ),
+                "hint": (
+                    "该端点可能属于状态变更路径：靶场档可直接改用 POST/参数确认；"
+                    "非靶场请改用不会触发初始化/清空的只读端点，或先申请人工授权。"
+                ),
+                "lab_only": 1,
+            }
+        )
+    return tuple(rules)
+
+
+@lru_cache(maxsize=64)
+def _compiled_pattern(pattern: str) -> re.Pattern[str]:
+    return re.compile(pattern)
+
+
+def _load_guard_rules() -> list[dict[str, Any]]:
+    try:
+        from .store import list_guard_rules
+
+        rows = list_guard_rules()
+    except sqlite3.OperationalError:
+        rows = []
+    return rows or [dict(rule) for rule in _default_rules()]
+
+
 def evaluate_tool_guard(
     *,
     tool_id: str,
@@ -67,46 +147,32 @@ def evaluate_tool_guard(
     lab_mode: bool = False,
 ) -> ToolGuardDecision:
     combined = f"{target}\n{arguments_text}".lower()
-    for marker in DENY_TARGET_MARKERS:
-        if marker in combined:
-            return ToolGuardDecision(
-                decision="deny",
-                tool_id=tool_id,
-                action_level=action_level,
-                rule="forbidden_target_marker",
-                reason=f"工具调用被硬规则拒绝：目标或参数包含禁止标记 {marker}",
-            )
-    if not lab_mode:
-        for marker in LAB_ALLOWED_TARGET_MARKERS:
-            if marker in combined:
-                return ToolGuardDecision(
-                    decision="deny",
-                    tool_id=tool_id,
-                    action_level=action_level,
-                    rule="forbidden_target_marker",
-                    reason=f"工具调用被硬规则拒绝：目标或参数包含禁止标记 {marker}",
-                )
-    for rule, pattern in DANGEROUS_PATTERNS:
-        if pattern.search(combined):
-            return ToolGuardDecision(
-                decision="deny",
-                tool_id=tool_id,
-                action_level=action_level,
-                rule=rule,
-                reason=f"工具调用被硬规则拒绝：命中危险动作规则 {rule}",
-            )
-    if not lab_mode and any(
-        marker in combined for marker in DENY_DESTRUCTIVE_READ_MARKERS
-    ):
+    rules = sorted(
+        _load_guard_rules(),
+        key=lambda rule: _KIND_ORDER.get(str(rule.get("kind") or ""), 9),
+    )
+    for rule in rules:
+        pattern = str(rule.get("pattern") or "")
+        if not pattern:
+            continue
+        if bool(rule.get("lab_only")) and lab_mode:
+            continue
+        if rule.get("kind") == "dangerous_pattern":
+            matched = _compiled_pattern(pattern).search(combined) is not None
+        else:
+            matched = pattern.lower() in combined
+        if not matched:
+            continue
+        reason = str(rule.get("reason") or "工具调用被硬规则拒绝")
+        hint = str(rule.get("hint") or "").strip()
+        if hint:
+            reason = f"{reason}；{hint}"
         return ToolGuardDecision(
             decision="deny",
             tool_id=tool_id,
             action_level=action_level,
-            rule="destructive_read",
-            reason=(
-                "工具调用被硬规则拒绝：只读方法可能触发破坏性副作用"
-                "（如初始化或清空数据），人工审批也不放行"
-            ),
+            rule=str(rule.get("rule") or "forbidden_target_marker"),
+            reason=reason,
         )
     if action_level >= 3 and approval_rejected:
         return ToolGuardDecision(

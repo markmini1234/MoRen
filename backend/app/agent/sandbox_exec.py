@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -29,6 +30,12 @@ SANDBOX_TOOLS_DIR = Path(__file__).resolve().parent / "sandbox_tools"
 MAX_ARTIFACT_BYTES = 20 * 1024 * 1024
 MAX_WORKSPACE_READ_BYTES = 2 * 1024 * 1024
 ARTIFACT_MODES = {"auto", "binary", "zip", "image", "js", "pdf"}
+PROXY_PORT = 18080
+PROXY_ALIAS = "aipentest-proxy"
+PROXY_SCRIPT = Path(__file__).resolve().with_name("sandbox_proxy.py")
+PROXY_LOG_DIR = "proxy"
+PROXY_LOG_FILE = "egress.jsonl"
+_ENDPOINT_RE = re.compile(r"^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+):([0-9]{1,5})$")
 
 
 def _task_workspace(task_id: str) -> Path:
@@ -181,7 +188,8 @@ def build_sandbox_docker_command(
     uid: int | None = None,
     gid: int | None = None,
     network: str = "none",
-    allowed_hosts: tuple[str, ...] = (),
+    network_name: str = "",
+    proxy_url: str = "",
 ) -> list[str]:
     sandbox_uid = os.getuid() if uid is None else uid
     sandbox_gid = os.getgid() if gid is None else gid
@@ -227,17 +235,19 @@ def build_sandbox_docker_command(
     if network == "none":
         args.extend(["--network", "none"])
     else:
-        # 受控出网仅用于本地 loopback 靶场：容器经 host-gateway 访问宿主靶场。
-        args.extend(["--network", "bridge"])
-        seen: set[str] = set()
-        for host in allowed_hosts:
-            host = str(host or "").strip()
-            if not host or host in seen:
-                continue
-            seen.add(host)
-            args.extend(["--add-host", f"{host}:host-gateway"])
-        if "host.docker.internal" not in seen:
-            args.extend(["--add-host", "host.docker.internal:host-gateway"])
+        if not network_name:
+            raise ValueError("受控出网必须指定内部网络名")
+        args.extend(["--network", network_name])
+        if proxy_url:
+            for name in (
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "http_proxy",
+                "https_proxy",
+            ):
+                args.extend(["--env", f"{name}={proxy_url}"])
+            args.extend(["--env", "NO_PROXY="])
+            args.extend(["--env", "no_proxy="])
     if source_snapshot is not None:
         args.extend([
             "--volume",
@@ -263,6 +273,228 @@ def _response_text(value: str, limit: int = MAX_RESPONSE_CHARS) -> tuple[str, bo
     return value[:limit], len(value) > limit
 
 
+def _docker_control(
+    docker: str,
+    args: list[str],
+    *,
+    timeout: int = DOCKER_TIMEOUT_SECONDS,
+) -> tuple[int, str]:
+    try:
+        completed = subprocess.run(
+            [docker, *args],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            env=_docker_environment(),
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return 124, f"docker {args[0] if args else ''} 超过 {timeout} 秒未返回"
+    return completed.returncode, completed.stderr.decode("utf-8", errors="replace").strip()
+
+
+def _endpoint_parts(endpoint: str) -> tuple[str, int]:
+    matched = _ENDPOINT_RE.fullmatch(str(endpoint or "").strip())
+    if not matched:
+        raise ValueError(f"沙箱授权目标必须是 host:port：{endpoint}")
+    host = matched.group(1).strip("[]")
+    port = int(matched.group(2))
+    if not 1 <= port <= 65535:
+        raise ValueError(f"沙箱授权目标端口无效：{endpoint}")
+    return host, port
+
+
+def _proxy_add_hosts(endpoints: tuple[str, ...]) -> list[str]:
+    hosts: list[str] = []
+    for endpoint in endpoints:
+        host, _ = _endpoint_parts(endpoint)
+        try:
+            ipaddress.ip_address(host)
+            continue
+        except ValueError:
+            pass
+        if (
+            host != "localhost"
+            and host != "host.docker.internal"
+            and "." in host
+            and not host.endswith((".local", ".internal", ".test", ".lab"))
+        ):
+            continue
+        if host not in hosts:
+            hosts.append(host)
+    return hosts
+
+
+def _start_lab_egress_proxy(
+    *,
+    docker: str,
+    run_id: str,
+    image: str,
+    proxy_dir: Path,
+    endpoints: tuple[str, ...],
+    uid: int,
+    gid: int,
+) -> tuple[dict[str, Any] | None, str]:
+    if not PROXY_SCRIPT.is_file():
+        return None, f"沙箱出网代理脚本缺失：{PROXY_SCRIPT}"
+    try:
+        for endpoint in endpoints:
+            _endpoint_parts(endpoint)
+    except ValueError as exc:
+        return None, str(exc)
+    network_name = f"aipentest-egress-{run_id}"
+    proxy_name = f"aipentest-proxy-{run_id}"
+    proxy_dir.mkdir(parents=True, exist_ok=True)
+    proxy_dir.chmod(0o700)
+    log_path = proxy_dir / PROXY_LOG_FILE
+    log_path.write_text("", encoding="utf-8")
+    log_path.chmod(0o600)
+    code, error = _docker_control(
+        docker, ["network", "create", "--internal", network_name]
+    )
+    if code != 0:
+        return None, f"创建沙箱内部网络失败：{error or code}"
+    args = [
+        "run",
+        "-d",
+        "--rm",
+        "--init",
+        "--name",
+        proxy_name,
+        "--pull",
+        "never",
+        "--read-only",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--memory",
+        "192m",
+        "--cpus",
+        "0.5",
+        "--pids-limit",
+        "64",
+        "--user",
+        f"{uid}:{gid}",
+        "--tmpfs",
+        "/tmp:rw,nosuid,nodev,size=16m",
+        "--add-host",
+        "host.docker.internal:host-gateway",
+    ]
+    for host in _proxy_add_hosts(endpoints):
+        args.extend(["--add-host", f"{host}:host-gateway"])
+    args.extend([
+        "--volume",
+        f"{PROXY_SCRIPT}:/opt/aipentest-proxy/sandbox_proxy.py:ro",
+        "--tmpfs",
+        "/var/log/aipentest-proxy:rw,nosuid,nodev,size=64m",
+        "--env",
+        "PYTHONDONTWRITEBYTECODE=1",
+        image,
+        "python",
+        "/opt/aipentest-proxy/sandbox_proxy.py",
+        "--listen",
+        f"0.0.0.0:{PROXY_PORT}",
+        "--log",
+        f"/var/log/aipentest-proxy/{PROXY_LOG_FILE}",
+        "--rewrite-loopback",
+    ])
+    for endpoint in endpoints:
+        args.extend(["--allow", endpoint])
+    code, error = _docker_control(docker, args, timeout=60)
+    if code != 0:
+        _docker_control(docker, ["rm", "-f", proxy_name])
+        _docker_control(docker, ["network", "rm", network_name])
+        return None, f"启动沙箱出网代理失败：{error or code}"
+    code, error = _docker_control(
+        docker,
+        ["network", "connect", "--alias", PROXY_ALIAS, network_name, proxy_name],
+    )
+    if code != 0:
+        _docker_control(docker, ["rm", "-f", proxy_name])
+        _docker_control(docker, ["network", "rm", network_name])
+        return None, f"接入沙箱内部网络失败：{error or code}"
+    probe = [
+        "exec",
+        proxy_name,
+        "python",
+        "-c",
+        (
+            "import socket; "
+            f"s=socket.create_connection(('127.0.0.1',{PROXY_PORT}),0.5); "
+            "s.close()"
+        ),
+    ]
+    for _ in range(30):
+        code, _ = _docker_control(docker, probe, timeout=3)
+        if code == 0:
+            return (
+                {
+                    "network": network_name,
+                    "proxy_name": proxy_name,
+                    "proxy_url": f"http://{PROXY_ALIAS}:{PROXY_PORT}",
+                    "log_path": log_path,
+                },
+                "",
+            )
+        time.sleep(0.1)
+    _docker_control(docker, ["rm", "-f", proxy_name])
+    _docker_control(docker, ["network", "rm", network_name])
+    return None, "沙箱出网代理启动后未在 3 秒内就绪"
+
+
+def _stop_lab_egress_proxy(docker: str, info: dict[str, Any]) -> None:
+    _docker_control(docker, ["rm", "-f", str(info.get("proxy_name") or "")])
+    _docker_control(docker, ["network", "rm", str(info.get("network") or "")])
+
+
+def _collect_lab_egress_log(docker: str, info: dict[str, Any]) -> None:
+    proxy_name = str(info.get("proxy_name") or "")
+    log_path = Path(str(info.get("log_path") or ""))
+    if not proxy_name or not log_path:
+        return
+    try:
+        with log_path.open("wb") as handle:
+            subprocess.run(
+                [
+                    docker,
+                    "exec",
+                    proxy_name,
+                    "cat",
+                    f"/var/log/aipentest-proxy/{PROXY_LOG_FILE}",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=handle,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+                env=_docker_environment(),
+                check=False,
+            )
+    except (OSError, subprocess.TimeoutExpired):
+        return
+
+
+def _egress_log_summary(path: Path) -> dict[str, int]:
+    summary = {"allowed": 0, "denied": 0, "failed": 0}
+    if not path.is_file():
+        return summary
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not entry.get("allowed"):
+            summary["denied"] += 1
+        elif int(entry.get("status") or 0) > 0:
+            summary["allowed"] += 1
+        else:
+            summary["failed"] += 1
+    return summary
+
+
 def run_sandbox_command(
     *,
     task_id: str,
@@ -272,12 +504,12 @@ def run_sandbox_command(
     runtime_root: Path | None = None,
     image: str | None = None,
     network: str = "none",
-    allowed_hosts: tuple[str, ...] = (),
+    allowed_endpoints: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,120}", task_id):
         raise ValueError("任务 ID 不符合沙箱目录约束")
-    if network not in {"none", "lab-bridge"}:
-        raise ValueError("sandbox 网络模式仅支持 none 或 lab-bridge")
+    if network not in {"none", "lab-egress"}:
+        raise ValueError("sandbox 网络模式仅支持 none 或 lab-egress")
     command = command.strip()
     if not command:
         raise ValueError("sandbox 命令不能为空")
@@ -320,7 +552,7 @@ def run_sandbox_command(
         "command": command,
         "image": resolved_image,
         "timeout_seconds": timeout_seconds,
-        "network": "none" if network == "none" else "bridge(lab)",
+        "network": "none" if network == "none" else "proxy(lab)",
         "workspace": "/workspace",
         "source_snapshot": "/source" if source_path else "",
         "status": "blocked",
@@ -335,6 +567,8 @@ def run_sandbox_command(
         "stdout_sha256": "",
         "stderr_sha256": "",
         "output_path": str(record_path),
+        "egress_log_path": "",
+        "egress": {"allowed": 0, "denied": 0, "failed": 0},
         "error": "",
     }
 
@@ -357,6 +591,35 @@ def run_sandbox_command(
         record["response_truncated"] = False
         return record
 
+    proxy_info: dict[str, Any] | None = None
+    network_name = ""
+    proxy_url = ""
+    if network == "lab-egress":
+        if not allowed_endpoints:
+            record["duration_ms"] = int((time.monotonic() - started) * 1000)
+            record["error"] = "受控出网缺少授权目标，已拒绝启动沙箱"
+            _write_run_record(record_path, record)
+            record["response_truncated"] = False
+            return record
+        proxy_info, proxy_error = _start_lab_egress_proxy(
+            docker=docker,
+            run_id=run_id,
+            image=resolved_image,
+            proxy_dir=sandbox_root / PROXY_LOG_DIR,
+            endpoints=allowed_endpoints,
+            uid=os.getuid(),
+            gid=os.getgid(),
+        )
+        if proxy_info is None:
+            record["duration_ms"] = int((time.monotonic() - started) * 1000)
+            record["error"] = proxy_error
+            _write_run_record(record_path, record)
+            record["response_truncated"] = False
+            return record
+        network_name = str(proxy_info["network"])
+        proxy_url = str(proxy_info["proxy_url"])
+        record["egress_log_path"] = str(proxy_info["log_path"])
+
     docker_command = build_sandbox_docker_command(
         docker=docker,
         container_name=container_name,
@@ -364,8 +627,9 @@ def run_sandbox_command(
         workspace=workspace,
         command=command,
         source_snapshot=source_path,
-        network="none" if network == "none" else "bridge",
-        allowed_hosts=allowed_hosts,
+        network=network,
+        network_name=network_name,
+        proxy_url=proxy_url,
     )
     stdout_bytes = bytearray()
     stderr_bytes = bytearray()
@@ -430,6 +694,9 @@ def run_sandbox_command(
         if process is not None and process.poll() is None:
             _remove_container(docker, container_name)
             _terminate_process(process)
+        if proxy_info is not None:
+            _collect_lab_egress_log(docker, proxy_info)
+            _stop_lab_egress_proxy(docker, proxy_info)
 
     stdout_text = stdout_bytes.decode("utf-8", errors="replace")
     stderr_text = stderr_bytes.decode("utf-8", errors="replace")
@@ -447,6 +714,8 @@ def run_sandbox_command(
         "stderr_sha256": hashlib.sha256(stderr_bytes).hexdigest(),
         "error": error,
     })
+    if proxy_info is not None:
+        record["egress"] = _egress_log_summary(Path(proxy_info["log_path"]))
     _write_run_record(record_path, record)
 
     response_stdout, stdout_response_truncated = _response_text(stdout_text)

@@ -107,3 +107,62 @@ def test_tool_guard_exposes_allow_ask_deny_decisions() -> None:
     assert ask.approval_required is True
     assert denied.decision == "deny"
     assert denied.rule == "recursive_delete"
+
+
+def test_tool_guard_uses_db_rule_and_hint(monkeypatch) -> None:
+    from app import store as store_module
+
+    monkeypatch.setattr(
+        store_module,
+        "list_guard_rules",
+        lambda: [
+            {
+                "kind": "destructive_read",
+                "pattern": "danger-x",
+                "rule": "destructive_read",
+                "reason": "命中数据库规则",
+                "hint": "改用只读端点",
+                "lab_only": 0,
+            }
+        ],
+    )
+
+    decision = evaluate_tool_guard(
+        tool_id="http-probe",
+        action_level=1,
+        target="https://example.com",
+        arguments_text="danger-x",
+    )
+
+    assert decision.decision == "deny"
+    assert "命中数据库规则" in decision.reason
+    assert "改用只读端点" in decision.reason
+
+
+def test_tool_guard_lab_mode_skips_lab_only_rules(monkeypatch) -> None:
+    from app import store as store_module
+
+    monkeypatch.setattr(
+        store_module,
+        "list_guard_rules",
+        lambda: [
+            {
+                "kind": "destructive_read",
+                "pattern": "state_change:get",
+                "rule": "destructive_read",
+                "reason": "命中数据库规则",
+                "hint": "",
+                "lab_only": 1,
+            }
+        ],
+    )
+
+    decision = evaluate_tool_guard(
+        tool_id="http-probe",
+        action_level=1,
+        target="http://127.0.0.1:3000",
+        arguments_text='{"risk_signals": ["state_change:GET"]}',
+        lab_mode=True,
+    )
+
+    assert decision.decision == "allow"

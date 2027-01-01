@@ -506,6 +506,12 @@ def _replay_contract(probe: PlannedProbe) -> dict[str, Any]:
             ),
             "spec": None,
         }
+    if probe.session_id:
+        return {
+            "safe": True,
+            "reason": "案例使用任务内登录会话重放，Cookie/Authorization 由会话表注入。",
+            "spec": probe.model_dump(mode="json"),
+        }
     if probe.method not in IDEMPOTENT_READ_METHODS:
         # 非幂等请求不允许 Verifier 无条件自动重放；但仍保留可重放定义，
         # 由重放阶段要求存在已批准的人工会话授权后才执行。
@@ -1249,6 +1255,7 @@ def build_effect_probe(probe: PlannedProbe) -> PlannedProbe | None:
         ),
         purpose=f"验证 {probe.semantic or '受控写入'} 是否真正生效",
         auth_profile_id=probe.auth_profile_id,
+        session_id=probe.session_id,
     )
 
 

@@ -1,3 +1,4 @@
+import json
 import threading
 from dataclasses import replace
 
@@ -211,6 +212,56 @@ def test_sandbox_exec_records_tool_execution(monkeypatch) -> None:
     assert recorded["tool_id"] == "sandbox-exec"
     assert recorded["action_level"] == 3
     assert recorded["status"] == "COMPLETED"
+
+
+def test_authorized_sandbox_endpoints_cover_target_and_scope_ports() -> None:
+    task = {
+        "target": "https://example.test",
+        "scope_snapshot": ["http://127.0.0.1:3000/path", "https://api.test"],
+    }
+
+    assert mcp._authorized_sandbox_endpoints(task) == (
+        "example.test:443",
+        "127.0.0.1:3000",
+        "api.test:443",
+    )
+
+
+def test_record_sandbox_egress_persists_traffic(tmp_path, monkeypatch) -> None:
+    log_path = tmp_path / "egress.jsonl"
+    log_path.write_text(
+        json.dumps(
+            {
+                "allowed": True,
+                "method": "POST",
+                "url": "http://127.0.0.1:3000/login",
+                "status": 200,
+                "duration_ms": 12,
+                "request_headers": {"content-type": "application/json"},
+                "response_headers": {"content-type": "application/json"},
+                "request_body_base64": "eyJ1IjoiYSJ9",
+                "response_body_base64": "b2s=",
+                "response_truncated": False,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    captured = []
+    monkeypatch.setattr(
+        mcp, "record_traffic_exchange", lambda **kwargs: captured.append(kwargs)
+    )
+
+    recorded = mcp._record_sandbox_egress(
+        {"id": "task_1", "organization_id": "org_1"},
+        {"egress_log_path": str(log_path)},
+    )
+
+    assert recorded == 1
+    assert captured[0]["tool_id"] == "sandbox-egress"
+    assert captured[0]["method"] == "POST"
+    assert captured[0]["request_body"] == b'{"u":"a"}'
+    assert captured[0]["response_body"] == b"ok"
 
 
 def test_probe_race_fires_concurrent_burst_and_reports_anomaly(monkeypatch) -> None:

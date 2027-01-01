@@ -50,8 +50,23 @@ def test_fresh_database_reaches_latest_schema_version(tmp_path: Path) -> None:
         "approval_grants",
         "agent_capability_scopes",
         "asset_observations",
+        "guard_rules",
     } <= tables
     assert "asset_risk" in asset_columns
+
+
+def test_guard_rules_migration_seeds_defaults(tmp_path: Path) -> None:
+    db_path = tmp_path / "guard-rules.db"
+    migrate_database(db_path)
+    connection = sqlite3.connect(db_path)
+    rows = connection.execute(
+        "SELECT kind, pattern, lab_only FROM guard_rules"
+    ).fetchall()
+    connection.close()
+
+    assert ("deny_target", "169.254.169.254", 0) in rows
+    assert ("lab_allowed_target", "file://", 1) in rows
+    assert ("destructive_read", "state_change:get", 1) in rows
 
 
 def test_unlimited_budget_migration_zeroes_legacy_settings(tmp_path: Path) -> None:

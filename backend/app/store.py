@@ -4500,3 +4500,14 @@ def get_agent_evidence(
     if row is None:
         return None
     return json.loads(row["payload_json"] or "{}")
+
+
+def list_guard_rules(*, enabled_only: bool = True) -> list[dict[str, Any]]:
+    query = (
+        "SELECT id, kind, pattern, rule, reason, hint, lab_only, enabled "
+        "FROM guard_rules"
+    )
+    if enabled_only:
+        query += " WHERE enabled = 1"
+    query += " ORDER BY id"
+    return [dict(row) for row in fetch_all(query)]

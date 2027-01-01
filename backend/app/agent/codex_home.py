@@ -196,4 +196,12 @@ def codex_home_env() -> dict[str, str]:
         docker_config = host / ".docker"
         if docker_config.is_dir():
             env["DOCKER_CONFIG"] = str(docker_config)
+        if not os.environ.get("DOCKER_HOST"):
+            for socket_path in (
+                host / ".colima" / "default" / "docker.sock",
+                host / ".docker" / "run" / "docker.sock",
+            ):
+                if socket_path.exists():
+                    env["DOCKER_HOST"] = f"unix://{socket_path}"
+                    break
     return env

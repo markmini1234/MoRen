@@ -11,7 +11,6 @@ import base64
 import binascii
 import concurrent.futures
 import hashlib
-import ipaddress
 import json
 import os
 import re
@@ -280,33 +279,93 @@ def _payload_repeat_observe(key: str, status_code: int, body: bytes) -> None:
                 _PAYLOAD_REPEAT.pop(stale, None)
 
 
-def _authorized_sandbox_hosts(task: dict[str, Any]) -> tuple[str, ...]:
-    """从任务目标与授权范围提取可用于 --add-host 的主机名（IP 字面量跳过）。"""
+def _authorized_sandbox_endpoints(task: dict[str, Any]) -> tuple[str, ...]:
+    """从任务目标与授权范围提取 host:port 白名单，供沙箱出网代理强制执行。"""
 
-    hosts: list[str] = []
+    endpoints: list[str] = []
 
     def _add(value: str) -> None:
-        text = str(value or "").strip().lower()
-        if not text:
+        text = str(value or "").strip()
+        if not text or "*" in text:
             return
         try:
             parsed = urlsplit(text if "://" in text else f"//{text}")
             host = (parsed.hostname or "").strip()
+            explicit_port = parsed.port
         except ValueError:
             return
         if not host:
             return
-        try:
-            ipaddress.ip_address(host)
-            return  # IP 字面量无法用 --add-host 映射，改用 host.docker.internal 访问
-        except ValueError:
-            pass
-        hosts.append(host)
+        if explicit_port:
+            ports = [explicit_port]
+        elif parsed.scheme == "https":
+            ports = [443]
+        elif parsed.scheme == "http":
+            ports = [80]
+        else:
+            ports = [80, 443]
+        for port in ports:
+            formatted = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+            endpoints.append(formatted)
 
     _add(str(task.get("target") or ""))
     for scope in task.get("scope_snapshot") or []:
         _add(str(scope))
-    return tuple(dict.fromkeys(hosts))
+    return tuple(dict.fromkeys(endpoints))
+
+
+def _record_sandbox_egress(task: dict[str, Any], result: dict[str, Any]) -> int:
+    path = Path(str(result.get("egress_log_path") or ""))
+    if not path.is_file():
+        return 0
+    recorded = 0
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if recorded >= 200:
+            break
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not entry.get("allowed") or int(entry.get("status") or 0) <= 0:
+            continue
+        method = str(entry.get("method") or "GET").upper()
+        url = str(entry.get("url") or "")
+        if method == "CONNECT":
+            url = f"https://{url}/"
+            response_body = b""
+            request_body: bytes | None = None
+        elif url.startswith(("http://", "https://")):
+            response_body = base64.b64decode(entry.get("response_body_base64") or "")
+            request_body = base64.b64decode(entry.get("request_body_base64") or "")
+        else:
+            continue
+        response_headers = {
+            str(key): str(value)
+            for key, value in (entry.get("response_headers") or {}).items()
+        }
+        request_headers = {
+            str(key): str(value)
+            for key, value in (entry.get("request_headers") or {}).items()
+        }
+        record_traffic_exchange(
+            task_id=str(task["id"]),
+            organization_id=str(task["organization_id"]),
+            tool_id="sandbox-egress",
+            method=method,
+            url=url,
+            response_status=int(entry.get("status") or 0),
+            response_headers=response_headers,
+            response_body=response_body,
+            response_truncated=bool(entry.get("response_truncated")),
+            duration_ms=int(entry.get("duration_ms") or 0),
+            content_type=response_headers.get("content-type", ""),
+            request_headers=request_headers,
+            request_body=request_body,
+        )
+        recorded += 1
+    return recorded
 
 
 def _tool_defs() -> list[dict[str, Any]]:
@@ -1058,21 +1117,21 @@ def _sandbox_exec(task: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
         return {"blocked": True, "reason": str(exc)}
 
     sandbox_network = "none"
-    allowed_hosts: tuple[str, ...] = ()
+    allowed_endpoints: tuple[str, ...] = ()
     lab_egress = lab_mode and (
         os.environ.get("AIPENTEST_SANDBOX_LAB_EGRESS", "") == "1"
         or bool((task.get("task_config") or {}).get("sandbox_lab_egress"))
     )
     if lab_egress:
-        sandbox_network = "lab-bridge"
-        allowed_hosts = _authorized_sandbox_hosts(task)
+        sandbox_network = "lab-egress"
+        allowed_endpoints = _authorized_sandbox_endpoints(task)
         add_event(
             task["id"],
             "tool",
             "沙箱受控出网已启用（lab）",
-            "容器可通过 host.docker.internal 访问本地靶场；该模式不做公网白名单，"
-            "仅用于可丢弃的本地 loopback 靶场。",
-            {"network": "bridge(lab)", "allowed_hosts": list(allowed_hosts)},
+            "沙箱接入内部网络，只能经白名单代理访问授权目标的 host:port；"
+            "公网直连被切断，仅用于可丢弃的本地 loopback 靶场。",
+            {"network": "proxy(lab)", "allowed_endpoints": list(allowed_endpoints)},
         )
 
     result = run_sandbox_command(
@@ -1081,8 +1140,9 @@ def _sandbox_exec(task: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
         timeout_seconds=timeout_seconds,
         source_snapshot=source_snapshot,
         network=sandbox_network,
-        allowed_hosts=allowed_hosts,
+        allowed_endpoints=allowed_endpoints,
     )
+    result["egress_recorded"] = _record_sandbox_egress(task, result)
     status_map = {
         "completed": "COMPLETED",
         "failed": "FAILED",
@@ -1105,6 +1165,8 @@ def _sandbox_exec(task: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
             "network": result.get("network") or "none",
             "workspace": "/workspace",
             "source_snapshot": result.get("source_snapshot") or "",
+            "egress": result.get("egress") or {},
+            "egress_recorded": result["egress_recorded"],
             "stdout_truncated": bool(result.get("stdout_truncated")),
             "stderr_truncated": bool(result.get("stderr_truncated")),
             "stdout_total_bytes": int(result.get("stdout_total_bytes") or 0),
@@ -1123,7 +1185,7 @@ def _sandbox_exec(task: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
         (
             f"{result.get('image') or ''} · exit {result.get('exit_code')} · "
             f"{int(result.get('duration_ms') or 0)} ms · "
-            f"{'受控出网(host.docker.internal)' if sandbox_network != 'none' else '无网络'}"
+            f"{'白名单出网代理' if sandbox_network != 'none' else '无网络'}"
             if result.get("status") != "blocked"
             else str(result.get("error") or "研究沙箱不可用")
         ),
@@ -1133,6 +1195,7 @@ def _sandbox_exec(task: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
             "run_id": result.get("run_id") or "",
             "status": result.get("status") or "",
             "output_path": result.get("output_path") or "",
+            "egress_recorded": result["egress_recorded"],
         },
     )
     response = {
@@ -1405,6 +1468,8 @@ def _execute_probe_item(
         "purpose": "codex tool call",
         "query": params,
     }
+    if session_id and not session_id.startswith("auth:"):
+        probe_kwargs["session_id"] = session_id
     if binary_body is not None:
         probe_kwargs["body_base64"] = base64.b64encode(binary_body).decode("ascii")
         probe_kwargs["content_type"] = (

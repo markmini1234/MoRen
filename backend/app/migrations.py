@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 
-LATEST_SCHEMA_VERSION = 45
+LATEST_SCHEMA_VERSION = 46
 
 
 @dataclass(frozen=True)
@@ -1119,6 +1119,70 @@ NVD_CONNECTOR_WINDOW_MIGRATION = Migration(
 )
 
 
+GUARD_RULES_MIGRATION = Migration(
+    version=46,
+    name="guard_rules",
+    statements=(
+        """
+        CREATE TABLE IF NOT EXISTS guard_rules (
+          id TEXT PRIMARY KEY,
+          kind TEXT NOT NULL,
+          pattern TEXT NOT NULL,
+          rule TEXT NOT NULL,
+          reason TEXT NOT NULL,
+          hint TEXT NOT NULL DEFAULT '',
+          lab_only INTEGER NOT NULL DEFAULT 0,
+          enabled INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_guard_rules_kind ON guard_rules(kind, enabled)",
+        """
+        INSERT OR IGNORE INTO guard_rules
+          (id, kind, pattern, rule, reason, hint, lab_only, enabled, created_at)
+        VALUES
+          ('deny-metadata-ip', 'deny_target', '169.254.169.254', 'forbidden_target_marker',
+           '工具调用被硬规则拒绝：目标或参数包含云元数据地址', '', 0, 1, datetime('now')),
+          ('deny-metadata-gcp', 'deny_target', 'metadata.google.internal', 'forbidden_target_marker',
+           '工具调用被硬规则拒绝：目标或参数包含云元数据主机名', '', 0, 1, datetime('now')),
+          ('deny-gopher', 'deny_target', 'gopher://', 'forbidden_target_marker',
+           '工具调用被硬规则拒绝：gopher:// 协议不可用于目标测试', '', 0, 1, datetime('now')),
+          ('lab-file-scheme', 'lab_allowed_target', 'file://', 'forbidden_target_marker',
+           '工具调用被硬规则拒绝：非靶场环境不允许 file:// 目标',
+           '本地 loopback 靶场档可直接测试 file://；其他目标请改用上传接口或 HTTP 读取。',
+           1, 1, datetime('now')),
+          ('danger-recursive-delete', 'dangerous_pattern', '(?i)\\brm\\s+-[a-z]*r[a-z]*f\\b', 'recursive_delete',
+           '工具调用被硬规则拒绝：命中危险动作规则 recursive_delete',
+           '删除类动作不在自动测试范围内；请改用只读接口验证影响。', 0, 1, datetime('now')),
+          ('danger-filesystem-format', 'dangerous_pattern', '(?i)\\bmkfs(?:\\.[a-z0-9]+)?\\b', 'filesystem_format',
+           '工具调用被硬规则拒绝：命中危险动作规则 filesystem_format', '', 0, 1, datetime('now')),
+          ('danger-raw-device', 'dangerous_pattern', '(?i)\\bdd\\s+if=', 'raw_device_write',
+           '工具调用被硬规则拒绝：命中危险动作规则 raw_device_write', '', 0, 1, datetime('now')),
+          ('danger-firewall-flush', 'dangerous_pattern', '(?i)\\biptables\\s+-[a-z]*F\\b', 'firewall_flush',
+           '工具调用被硬规则拒绝：命中危险动作规则 firewall_flush', '', 0, 1, datetime('now')),
+          ('danger-host-power', 'dangerous_pattern', '(?i)\\b(?:shutdown|poweroff|reboot)\\b', 'host_power',
+           '工具调用被硬规则拒绝：命中危险动作规则 host_power', '', 0, 1, datetime('now')),
+          ('danger-fork-bomb', 'dangerous_pattern', ':\\(\\)\\s*\\{', 'fork_bomb',
+           '工具调用被硬规则拒绝：命中危险动作规则 fork_bomb', '', 0, 1, datetime('now')),
+          ('danger-world-writable', 'dangerous_pattern', '(?i)\\bchmod\\s+777\\b', 'world_writable',
+           '工具调用被硬规则拒绝：命中危险动作规则 world_writable', '', 0, 1, datetime('now')),
+          ('danger-sudo', 'dangerous_pattern', '(?i)\\bsudo\\b', 'privilege_escalation',
+           '工具调用被硬规则拒绝：命中危险动作规则 privilege_escalation', '', 0, 1, datetime('now')),
+          ('danger-remote-pipe', 'dangerous_pattern',
+           '(?i)\\b(?:curl|wget)\\b[^\\n|]*\\|\\s*(?:sh|bash)\\b', 'remote_pipe_shell',
+           '工具调用被硬规则拒绝：命中危险动作规则 remote_pipe_shell', '', 0, 1, datetime('now')),
+          ('danger-metadata-curl', 'dangerous_pattern',
+           '(?i)\\b(?:curl|wget)\\b[^\\n]*(?:169\\.254\\.169\\.254|metadata)', 'metadata_access',
+           '工具调用被硬规则拒绝：命中危险动作规则 metadata_access', '', 0, 1, datetime('now')),
+          ('lab-destructive-read', 'destructive_read', 'state_change:get', 'destructive_read',
+           '工具调用被硬规则拒绝：只读方法可能触发破坏性副作用（如初始化或清空数据）',
+           '该端点可能属于状态变更路径：靶场档可直接改用 POST/参数确认；非靶场请改用不会触发初始化/清空的只读端点，或先申请人工授权。',
+           1, 1, datetime('now'))
+        """,
+    ),
+)
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     INDEX_MIGRATION,
     DUAL_GRAPH_MIGRATION,
@@ -1164,6 +1228,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     KNOWLEDGE_FACET_INDEX_MIGRATION,
     PRUNE_UNCONNECTED_SOURCES_MIGRATION,
     NVD_CONNECTOR_WINDOW_MIGRATION,
+    GUARD_RULES_MIGRATION,
 )
 
 

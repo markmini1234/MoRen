@@ -67,3 +67,20 @@ trust_level = "trusted"
     assert '[projects."/tmp/demo"]' in cleaned
     assert "mcp_servers.zhishiku" not in cleaned
     assert "stripe@openai-api-curated" not in cleaned
+
+
+def test_codex_home_env_points_docker_at_host_colima_socket(
+    tmp_path, monkeypatch
+) -> None:
+    _configure(tmp_path, monkeypatch)
+    home = tmp_path / "host-home"
+    socket_path = home / ".colima" / "default" / "docker.sock"
+    socket_path.parent.mkdir(parents=True)
+    socket_path.write_text("", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+
+    env = codex_home.codex_home_env()
+
+    assert env["DOCKER_HOST"] == f"unix://{socket_path}"
+    assert env["HOME"] == str(tmp_path / "codex-home")
