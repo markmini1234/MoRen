@@ -62,9 +62,24 @@ def _resolve_workspace_relative(relative_path: str) -> Path:
     return relative
 
 
-def read_sandbox_workspace_file(task_id: str, relative_path: str) -> bytes:
+def read_sandbox_workspace_file(
+    task_id: str, relative_path: str, workspace_subdir: str = ""
+) -> bytes:
     workspace = _task_workspace(task_id)
     relative = _resolve_workspace_relative(relative_path)
+    if workspace_subdir:
+        subdir = re.sub(r"[^A-Za-z0-9_-]", "_", workspace_subdir.strip())[:120]
+        if subdir:
+            scoped_base = (workspace / "workspaces" / subdir).resolve()
+            scoped = (scoped_base / relative).resolve()
+            if (
+                scoped.is_file()
+                and not scoped.is_symlink()
+                and scoped_base in scoped.parents
+            ):
+                if scoped.stat().st_size > MAX_WORKSPACE_READ_BYTES:
+                    raise ValueError("沙箱文件超过读取上限")
+                return scoped.read_bytes()
     candidate = workspace / relative
     if candidate.is_symlink():
         raise ValueError(f"沙箱路径是符号链接，拒绝读取：{relative_path}")
@@ -335,6 +350,8 @@ def _start_lab_egress_proxy(
     endpoints: tuple[str, ...],
     uid: int,
     gid: int,
+    max_requests: int = 0,
+    initial_requests_used: int = 0,
 ) -> tuple[dict[str, Any] | None, str]:
     if not PROXY_SCRIPT.is_file():
         return None, f"沙箱出网代理脚本缺失：{PROXY_SCRIPT}"
@@ -400,6 +417,10 @@ def _start_lab_egress_proxy(
         f"/var/log/aipentest-proxy/{PROXY_LOG_FILE}",
         "--rewrite-loopback",
     ])
+    if max_requests and int(max_requests) > 0:
+        args.extend(["--max-requests", str(int(max_requests))])
+    if initial_requests_used and int(initial_requests_used) > 0:
+        args.extend(["--initial-requests-used", str(int(initial_requests_used))])
     for endpoint in endpoints:
         args.extend(["--allow", endpoint])
     code, error = _docker_control(docker, args, timeout=60)
@@ -505,6 +526,9 @@ def run_sandbox_command(
     image: str | None = None,
     network: str = "none",
     allowed_endpoints: tuple[str, ...] = (),
+    workspace_subdir: str = "",
+    max_requests: int = 0,
+    initial_requests_used: int = 0,
 ) -> dict[str, Any]:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,120}", task_id):
         raise ValueError("任务 ID 不符合沙箱目录约束")
@@ -532,7 +556,12 @@ def run_sandbox_command(
         else (config.workspaces_dir / task_id).resolve()
     )
     sandbox_root = task_root / "sandbox"
-    workspace = sandbox_root / "workspace"
+    clean_subdir = re.sub(r"[^A-Za-z0-9_-]", "_", workspace_subdir.strip())[:120]
+    workspace = (
+        sandbox_root / "workspaces" / clean_subdir
+        if clean_subdir
+        else sandbox_root / "workspace"
+    )
     runs = sandbox_root / "runs"
     workspace.mkdir(parents=True, exist_ok=True)
     runs.mkdir(parents=True, exist_ok=True)
@@ -609,6 +638,8 @@ def run_sandbox_command(
             endpoints=allowed_endpoints,
             uid=os.getuid(),
             gid=os.getgid(),
+            max_requests=max_requests,
+            initial_requests_used=initial_requests_used,
         )
         if proxy_info is None:
             record["duration_ms"] = int((time.monotonic() - started) * 1000)

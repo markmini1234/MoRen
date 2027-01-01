@@ -137,6 +137,8 @@ def _sanitize_codex_config(text: str) -> str:
     skipping = False
     for line in text.splitlines(keepends=True):
         stripped = line.strip()
+        if stripped.startswith("disable_response_storage"):
+            continue
         if stripped.startswith("[") and not stripped.startswith("[["):
             skipping = any(stripped.startswith(prefix) for prefix in _STRIPPED_TOML_PREFIXES)
         if not skipping:

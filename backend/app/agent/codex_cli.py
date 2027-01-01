@@ -118,6 +118,7 @@ async def run_codex_agent(
     cwd: str,
     sandbox: str = "read-only",
     model: str | None = None,
+    reasoning_effort: str | None = None,
     timeout_seconds: int = 900,
     mcp_env: dict[str, str] | None = None,
     python_bin: str | None = None,
@@ -126,6 +127,10 @@ async def run_codex_agent(
     resume_thread: str | None = None,
     steering_provider: Any = None,
     steering_poll_seconds: float = 3.0,
+    max_turns: int | None = None,
+    allow_builtin_shell: bool = False,
+    ephemeral: bool = False,
+    planner_no_tools: bool = False,
 ) -> dict[str, Any]:
     """以 Codex 作为主 Agent 运行时，通过 stdio MCP 工具网关出手。"""
 
@@ -145,7 +150,13 @@ async def run_codex_agent(
         "-c",
         f'sandbox_mode="{sandbox}"',
         "-c",
-        "features.shell_tool=false",
+        'features.apps=false',
+        "-c",
+        'features.plugins=false',
+        "-c",
+        'features.multi_agent=false',
+        "-c",
+        'include_collaboration_mode_instructions=false',
         "-c",
         'mcp_servers.node_repl={enabled=false, command="/bin/true"}',
         "-c",
@@ -155,16 +166,29 @@ async def run_codex_agent(
         "-c",
         'mcp_servers."chrome-devtools"={enabled=false, command="/bin/true"}',
     ]
+    if planner_no_tools:
+        common_cfg += [
+            "-c",
+            "skills.config=[]",
+            "-c",
+            "features.mcp_lazy_stdio_startup=false",
+        ]
+    if not allow_builtin_shell:
+        common_cfg += [
+            "-c",
+            "features.shell_tool=false",
+            "-c",
+            "features.unified_exec=false",
+            "-c",
+            "features.code_mode_host=false",
+        ]
     if resume_thread:
         args = [
             binary,
             "exec",
             "resume",
-            resume_thread,
             "--json",
             "--skip-git-repo-check",
-            "-c",
-            'approval_policy="never"',
             *common_cfg,
         ]
     else:
@@ -173,33 +197,47 @@ async def run_codex_agent(
             "exec",
             "--json",
             "--skip-git-repo-check",
-            "-c",
-            'approval_policy="never"',
             *common_cfg,
         ]
+    if not allow_builtin_shell:
+        args += ["-c", 'approval_policy="never"']
     mcp_arg = _mcp_config_arg(
         python_bin=interpreter,
         mcp_env={
             "PYTHONPATH": backend_dir,
+            "PYTHONDONTWRITEBYTECODE": "1",
             **(mcp_env or {}),
         },
     )
-    if not resume_thread:
-        args += ["-C", str(workdir)]
-    args += ["-c", mcp_arg]
+    if not planner_no_tools:
+        args += ["-c", mcp_arg]
     if model:
         args += ["-m", model]
+    if reasoning_effort:
+        args += ["-c", f'model_reasoning_effort="{reasoning_effort}"']
+    if ephemeral and not resume_thread:
+        args += ["--ephemeral"]
     if output_schema is not None:
-        schema_path = workdir / "aipentest_output_schema.json"
+        schema_name = (
+            f"aipentest_output_schema_{resume_thread[:12]}.json"
+            if resume_thread
+            else "aipentest_output_schema.json"
+        )
+        schema_path = workdir / schema_name
         schema_path.write_text(
             json.dumps(output_schema, ensure_ascii=False), encoding="utf-8"
         )
         args += ["--output-schema", str(schema_path)]
+    if not resume_thread:
+        args += ["-C", str(workdir)]
+    else:
+        args.append(resume_thread)
     args.append(prompt)
     process = await asyncio.create_subprocess_exec(
         *args,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        stdin=asyncio.subprocess.DEVNULL,
         cwd=str(workdir),
         env={**os.environ, **codex_home_env()},
         start_new_session=True,
@@ -211,11 +249,25 @@ async def run_codex_agent(
         "thread_id": "",
         "usage": {},
         "error_detail": "",
+        "turns": 0,
+        "tool_calls": 0,
     }
+    turn_limit_event = asyncio.Event()
+    turn_failed_event = asyncio.Event()
+
+    def _record_error(raw_msg: Any) -> None:
+        msg = str(raw_msg or "").strip()
+        if not msg or "WARN codex_rollout" in msg or "unrecognized configuration setting" in msg:
+            return
+        prev = str(state.get("error_detail") or "")
+        if not prev or "429" in msg or "Too Many Requests" in msg:
+            state["error_detail"] = msg[:600]
 
     async def _consume_stdout() -> None:
         assert process.stdout is not None
         while True:
+            if turn_limit_event.is_set():
+                break
             raw = await process.stdout.readline()
             if not raw:
                 break
@@ -231,6 +283,7 @@ async def run_codex_agent(
                 state["thread_id"] = str(event.get("thread_id") or "")
             if ev_type == "turn.completed":
                 state["usage"] = event.get("usage") or {}
+                state["turns"] += 1
             if ev_type in {"error", "turn.failed", "task_complete"}:
                 err_obj = event.get("error")
                 msg = (
@@ -238,20 +291,27 @@ async def run_codex_agent(
                     if isinstance(err_obj, dict)
                     else str(err_obj or event.get("message") or "")
                 ).strip()
-                if msg:
-                    state["error_detail"] = msg[:600]
+                _record_error(msg)
+            if ev_type == "turn.failed":
+                turn_failed_event.set()
             if on_event is not None:
                 on_event(event)
             if ev_type != "item.completed":
                 continue
             item = event.get("item") or {}
-            if item.get("type") == "agent_message":
+            item_type = str(item.get("type") or "")
+            if item_type == "agent_message":
                 state["final_messages"].append(str(item.get("text") or ""))
+            elif item_type in {"mcp_tool_call", "command_execution", "tool_call", "function_call", "custom_tool_call"}:
+                state["tool_calls"] = int(state.get("tool_calls") or 0) + 1
+                if max_turns is not None and int(state["tool_calls"]) >= max(1, int(max_turns)):
+                    turn_limit_event.set()
             step = _item_to_step(item)
             if step:
                 state["steps"].append(step)
 
     timed_out = False
+    turn_limit_reached = False
     steering_messages: list[str] = []
     consume_task = asyncio.create_task(_consume_stdout())
     stderr_buffer = bytearray()
@@ -288,16 +348,53 @@ async def run_codex_agent(
     try:
         deadline = time.monotonic() + max(1, timeout_seconds)
         while True:
+            if max_turns is not None and int(state["tool_calls"]) >= max(1, int(max_turns)):
+                turn_limit_reached = True
+                break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 timed_out = True
                 break
             slice_seconds = (
-                min(steering_poll_seconds, remaining) if steering_provider else remaining
+                min(steering_poll_seconds, remaining)
+                if (steering_provider or max_turns)
+                else remaining
             )
-            _done, _pending = await asyncio.wait(
-                {consume_task, wait_task}, timeout=max(0.1, slice_seconds)
-            )
+            if max_turns is not None:
+                limit_wait = asyncio.create_task(turn_limit_event.wait())
+                fail_wait = asyncio.create_task(turn_failed_event.wait())
+                try:
+                    _done, _pending = await asyncio.wait(
+                        {consume_task, wait_task, limit_wait, fail_wait},
+                        timeout=max(0.05, slice_seconds),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    if not limit_wait.done():
+                        limit_wait.cancel()
+                    if not fail_wait.done():
+                        fail_wait.cancel()
+                    await asyncio.gather(limit_wait, fail_wait, return_exceptions=True)
+            else:
+                fail_wait = asyncio.create_task(turn_failed_event.wait())
+                try:
+                    _done, _pending = await asyncio.wait(
+                        {consume_task, wait_task, fail_wait},
+                        timeout=max(0.1, slice_seconds),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    if not fail_wait.done():
+                        fail_wait.cancel()
+                    await asyncio.gather(fail_wait, return_exceptions=True)
+            if turn_failed_event.is_set():
+                break
+            if turn_limit_event.is_set() or (
+                max_turns is not None
+                and int(state["tool_calls"]) >= max(1, int(max_turns))
+            ):
+                turn_limit_reached = True
+                break
             if consume_task.done() and consume_task.exception() is not None:
                 raise consume_task.exception()
             if wait_task.done():
@@ -310,7 +407,7 @@ async def run_codex_agent(
                 if pending_messages:
                     steering_messages = [str(message) for message in pending_messages]
                     break
-        if timed_out or steering_messages:
+        if timed_out or turn_limit_reached or steering_messages or turn_failed_event.is_set():
             await _stop_process_group()
         else:
             _pipe_done, pipe_pending = await asyncio.wait(
@@ -328,16 +425,26 @@ async def run_codex_agent(
     stderr = stderr_bytes.decode("utf-8", errors="replace")
     final_messages = state["final_messages"]
     reply = final_messages[-1].strip() if final_messages else ""
+    stderr_lines = [
+        ln for ln in stderr.splitlines()
+        if ln.strip() and "codex_rollout::list" not in ln
+    ]
+    error_detail = str(state["error_detail"] or "").strip()
+    if not error_detail and process.returncode not in (0, None) and not reply:
+        error_detail = "\n".join(stderr_lines)[-600:]
     return {
         "reply": reply,
         "messages": list(final_messages),
         "steps": state["steps"],
         "thread_id": state["thread_id"],
         "usage": state["usage"],
+        "turns": int(state["turns"]),
+        "tool_calls": int(state.get("tool_calls") or 0),
         "timed_out": timed_out,
+        "turn_limit_reached": turn_limit_reached,
         "steering": steering_messages,
         "exit_code": process.returncode,
         "binary": binary,
-        "error_detail": state["error_detail"],
-        "stderr_tail": stderr[-1500:] if process.returncode else "",
+        "error_detail": error_detail,
+        "stderr_tail": "\n".join(stderr_lines)[-1500:] if process.returncode else "",
     }

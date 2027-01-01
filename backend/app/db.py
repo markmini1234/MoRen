@@ -550,6 +550,7 @@ CREATE TABLE IF NOT EXISTS traffic_exchanges (
   response_preview TEXT NOT NULL DEFAULT '',
   response_truncated INTEGER NOT NULL DEFAULT 0,
   duration_ms INTEGER NOT NULL DEFAULT 0,
+  worker_id TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL
 );
 
@@ -594,6 +595,10 @@ def transaction() -> Iterator[sqlite3.Connection]:
     try:
         yield connection
         connection.commit()
+    except BaseException:
+        if connection.in_transaction:
+            connection.rollback()
+        raise
     finally:
         connection.close()
 

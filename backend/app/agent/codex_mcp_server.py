@@ -40,10 +40,13 @@ from ..knowledge_router import resolve_stage_knowledge
 from ..scope import host_is_loopback_lab, target_is_authorized
 from ..store import (
     add_event,
+    add_exploration_edge,
+    add_payload_repeat_guard,
     create_approval,
     find_approval_grant,
     find_pending_scoped_tool_approval,
     find_rejected_scoped_tool_approval,
+    finish_worker_settling,
     get_auth_profile_secret,
     get_agent_evidence,
     get_agent_session,
@@ -51,18 +54,25 @@ from ..store import (
     get_settings,
     get_source,
     get_task,
+    get_worker_settling,
     list_agent_sessions,
     list_auth_profiles,
     list_findings,
+    list_runtime_intents,
     list_tool_executions,
     merge_agent_session_cookies,
     create_agent_session,
+    mark_worker_settling,
     put_agent_evidence,
+    payload_repeat_count,
     record_tool_execution,
     record_tool_guard_decision,
+    reserve_intent_requests,
+    reserve_intent_tool_call,
     task_has_scoped_tool_approval,
     update_task,
     upsert_finding,
+    upsert_exploration_node,
 )
 from ..tool_guard import evaluate_tool_guard
 from ..traffic_store import (
@@ -105,6 +115,24 @@ _SESSIONS: dict[str, dict[str, Any]] = {}
 _SESSION_SEQ = [0]
 _VERIFIED_SPECS: dict[str, dict[str, Any]] = {}
 _VERIFIED_BROWSER: dict[str, dict[str, Any]] = {}
+_REPEAT_INFLIGHT_GUARD = threading.Lock()
+_REPEAT_INFLIGHT_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _repeat_inflight_lock(task_id: str, worker_id: str, repeat_key: str) -> threading.Lock:
+    key = f"{task_id}|{worker_id}|{repeat_key}"
+    with _REPEAT_INFLIGHT_GUARD:
+        lock = _REPEAT_INFLIGHT_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            if len(_REPEAT_INFLIGHT_LOCKS) > 2048:
+                _REPEAT_INFLIGHT_LOCKS.clear()
+            _REPEAT_INFLIGHT_LOCKS[key] = lock
+        return lock
+
+
+def _worker_finished(task_id: str, worker_id: str) -> bool:
+    return f"{task_id}:{worker_id}" in _FINISHED_WORKERS
 
 DEFAULT_BROWSER_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -220,10 +248,70 @@ def _extract_token(data: Any) -> str:
     return ""
 
 
-# ---- 重复 payload 熔断 -------------------------------------------------
-_PAYLOAD_REPEAT_LOCK = threading.Lock()
-_PAYLOAD_REPEAT: dict[str, dict[str, Any]] = {}
+# ---- Worker settling 与重复 payload 熔断 -------------------------------
+from .sandbox_proxy import response_signature as _response_signature
+
 PAYLOAD_REPEAT_LIMIT = 3
+SETTLING_ALLOWED_TOOLS = frozenset(
+    {"report_finding", "report_fact", "verify_spec", "finish", "get_state"}
+)
+
+
+def _worker_id() -> str:
+    return os.environ.get("AIPENTEST_WORKER", "").strip()
+
+
+def _intent_id(args: dict[str, Any] | None = None) -> str:
+    explicit = str((args or {}).get("intent_id") or "").strip()
+    return explicit or os.environ.get("AIPENTEST_INTENT_ID", "").strip()
+
+
+def _settling_block(name: str, task: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    worker_id = _worker_id()
+    if not worker_id:
+        return None
+    current_task = task or _task()
+    task_id = str(current_task["id"])
+    control = get_worker_settling(task_id, worker_id)
+    if control is None:
+        return None
+    if name == "verify_spec":
+        return None
+    if name in SETTLING_ALLOWED_TOOLS:
+        return None
+    return {
+        "blocked": True,
+        "settling": True,
+        "rule": "worker_settling",
+        "reason": (
+            "已进入收尾阶段，禁止新探测，请立即 report_finding 上报未交证据、"
+            "report_fact 写回结论并用 finish 总结交卷"
+        ),
+    }
+
+
+def _reserve_worker_requests(
+    count: int = 1, *, intent_id: str | None = None
+) -> dict[str, Any] | None:
+    """按当前 Worker 领取的 Intent 原子预占 max_requests 请求预算。"""
+    resolved_intent_id = (intent_id if intent_id is not None else _intent_id()).strip()
+    if not resolved_intent_id:
+        return None
+    allowed, used, max_requests = reserve_intent_requests(resolved_intent_id, count)
+    if allowed:
+        return None
+    return {
+        "blocked": True,
+        "approval_required": False,
+        "rule": "intent_request_budget_exhausted",
+        "intent_id": resolved_intent_id,
+        "requests_used": used,
+        "max_requests": max_requests,
+        "reason": (
+            f"当前意图 HTTP 请求预算已达上限（{used}/{max_requests}），禁止继续发包。"
+            "请立即用已收集证据调用 verify_spec/report_finding 上报，report_fact 总结并结束本意图。"
+        ),
+    }
 
 
 def _payload_repeat_key(
@@ -233,50 +321,78 @@ def _payload_repeat_key(
     probe: PlannedProbe,
     files: list[Any] | None,
 ) -> str:
-    has_payload = (
-        bool(probe.query)
-        or probe.body not in (None, "", {}, [])
-        or bool(probe.body_base64)
-        or bool(files)
-    )
-    if not has_payload:
-        return ""
-    material = {
-        "q": {str(k): str(v) for k, v in (probe.query or {}).items()},
-        "b": probe.body,
-        "bb": probe.body_base64,
-        "f": [str((item or {}).get("filename") or "") for item in (files or [])],
-    }
-    digest = hashlib.sha256(
-        json.dumps(material, sort_keys=True, ensure_ascii=False, default=str).encode(
-            "utf-8"
+    query_text = ""
+    if probe.query:
+        query_text = urlencode(
+            sorted((str(k), str(v)) for k, v in (probe.query or {}).items())
         )
-    ).hexdigest()[:24]
-    worker = os.environ.get("AIPENTEST_WORKER", "") or "main"
-    return f"{task_id}|{worker}|{method}|{path}|{digest}"
+    if probe.body_base64:
+        raw_body = base64.b64decode(probe.body_base64)
+        body_material = raw_body.decode("utf-8", errors="replace")
+    elif isinstance(probe.body, (dict, list)):
+        body_material = json.dumps(probe.body, sort_keys=True, ensure_ascii=False)
+    else:
+        body_material = str(probe.body or "")
+    file_material = json.dumps(
+        [
+            {
+                "field": str((item or {}).get("field") or ""),
+                "filename": str((item or {}).get("filename") or ""),
+                "content": str(
+                    (item or {}).get("content")
+                    or (item or {}).get("content_base64")
+                    or ""
+                )[:4096],
+            }
+            for item in (files or [])
+            if isinstance(item, dict)
+        ],
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    if not (query_text or body_material or (files and file_material != "[]")):
+        return ""
+    normalized_path = path.split("?", 1)[0] or "/"
+    material = (
+        f"{method.upper()}|{normalized_path}|{query_text}|{body_material}|{file_material}"
+    )
+    digest = hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
+    return f"{method.upper()}|{normalized_path}|{digest}"
 
 
-def _payload_repeat_blocked(key: str) -> bool:
-    if not key:
-        return False
-    with _PAYLOAD_REPEAT_LOCK:
-        state = _PAYLOAD_REPEAT.get(key)
-        return bool(state) and int(state.get("count") or 0) >= PAYLOAD_REPEAT_LIMIT
+def _payload_repeat_reason(count: int) -> str:
+    return (
+        f"该 payload 已被服务端原样过滤/忽略（连续 {count} 次响应一致），"
+        "禁止重复发送，请改变注入结构或换端点"
+    )
 
 
-def _payload_repeat_observe(key: str, status_code: int, body: bytes) -> None:
-    if not key:
-        return
-    fingerprint = [int(status_code), len(body), hashlib.sha256(body).hexdigest()[:16]]
-    with _PAYLOAD_REPEAT_LOCK:
-        state = _PAYLOAD_REPEAT.get(key)
-        if state and state.get("fp") == fingerprint:
-            state["count"] = int(state.get("count") or 0) + 1
-        else:
-            _PAYLOAD_REPEAT[key] = {"fp": fingerprint, "count": 1}
-        if len(_PAYLOAD_REPEAT) > 4096:
-            for stale in list(_PAYLOAD_REPEAT)[:1024]:
-                _PAYLOAD_REPEAT.pop(stale, None)
+def _payload_repeat_count(
+    task_id: str, repeat_key: str, *, worker_id: str | None = None
+) -> int:
+    if not repeat_key:
+        return 0
+    return payload_repeat_count(
+        task_id, worker_id if worker_id is not None else _worker_id(), repeat_key
+    )
+
+
+def _payload_repeat_observe(
+    task_id: str,
+    repeat_key: str,
+    status_code: int,
+    body: bytes,
+    *,
+    worker_id: str | None = None,
+) -> int:
+    if not repeat_key:
+        return 0
+    return add_payload_repeat_guard(
+        task_id,
+        worker_id if worker_id is not None else _worker_id(),
+        repeat_key,
+        _response_signature(status_code, body),
+    )
 
 
 def _authorized_sandbox_endpoints(task: dict[str, Any]) -> tuple[str, ...]:
@@ -363,6 +479,7 @@ def _record_sandbox_egress(task: dict[str, Any], result: dict[str, Any]) -> int:
             content_type=response_headers.get("content-type", ""),
             request_headers=request_headers,
             request_body=request_body,
+            worker_id=_worker_id() or None,
         )
         recorded += 1
     return recorded
@@ -930,6 +1047,59 @@ def _tool_defs() -> list[dict[str, Any]]:
             "description": "读取当前任务已记录的端点、发现、会话、8 域覆盖账本（coverage_ledger）与链式深挖线索（follow_up_leads）。",
             "inputSchema": {"type": "object", "properties": {}},
         },
+        {
+            "name": "report_fact",
+            "description": (
+                "向探索图写回一条结构化 Fact（结论 + 已尝试手段 + 未解疑点 + exchange_ids），"
+                "供 Planner 下一轮规划参考。完成或即将结束当前意图前必须调用一次。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "summary": {"type": "string", "description": "一句话核心结论（含目标端点与判断）"},
+                    "conclusion": {"type": "string", "description": "详细结论说明"},
+                    "attempts": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "已尝试的手段/编码/参数/路径列表",
+                    },
+                    "open_questions": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "未解疑点或值得 Planner 后续跟进的方向",
+                    },
+                    "outcome": {
+                        "type": "string",
+                        "enum": ["confirmed", "refuted", "partial", "blocked"],
+                        "default": "partial",
+                    },
+                    "confidence": {
+                        "type": "string",
+                        "enum": ["observed", "inferred"],
+                        "default": "observed",
+                    },
+                    "exchange_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "支撑该结论的关键 traffic exchange_id 列表",
+                    },
+                    "blockers": {"type": "string", "description": "卡点说明（WAF/权限/过滤等）"},
+                },
+                "required": ["summary"],
+            },
+        },
+        {
+            "name": "finish",
+            "description": "当前意图已完成或已进入收尾，确认证据与 Fact 已交回，结束本次 Worker 会话。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "summary": {"type": "string", "description": "本意图执行总结"},
+                    "goal_met": {"type": "boolean", "description": "本意图的 success_criteria 是否已达成"},
+                },
+                "required": ["summary"],
+            },
+        },
     ]
     if not shutil.which("docker"):
         tools = [
@@ -1118,31 +1288,63 @@ def _sandbox_exec(task: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
 
     sandbox_network = "none"
     allowed_endpoints: tuple[str, ...] = ()
-    lab_egress = lab_mode and (
-        os.environ.get("AIPENTEST_SANDBOX_LAB_EGRESS", "") == "1"
-        or bool((task.get("task_config") or {}).get("sandbox_lab_egress"))
+    intent_id = _intent_id(args)
+    allow_egress_default = bool(intent_id) or (
+        os.environ.get("AIPENTEST_SANDBOX_INTENT_EGRESS", "") == "1"
     )
-    if lab_egress:
+    proxy_egress = (
+        allow_egress_default
+        or os.environ.get("AIPENTEST_SANDBOX_LAB_EGRESS", "") == "1"
+        or bool((task.get("task_config") or {}).get("sandbox_lab_egress"))
+    ) and (allow_egress_default or lab_mode)
+    max_requests = 0
+    initial_requests_used = 0
+    if proxy_egress:
+        if intent_id:
+            for intent_row in list_runtime_intents(task["id"], limit=500):
+                if str(intent_row["id"]) == intent_id:
+                    meta = intent_row.get("metadata") or {}
+                    max_requests = max(1, min(int(meta.get("max_requests") or 80), 80))
+                    initial_requests_used = max(0, int(meta.get("requests_used") or 0))
+                    break
+            budget_block = _reserve_worker_requests(0)
+            if budget_block is not None:
+                return budget_block
         sandbox_network = "lab-egress"
         allowed_endpoints = _authorized_sandbox_endpoints(task)
         add_event(
             task["id"],
             "tool",
-            "沙箱受控出网已启用（lab）",
-            "沙箱接入内部网络，只能经白名单代理访问授权目标的 host:port；"
-            "公网直连被切断，仅用于可丢弃的本地 loopback 靶场。",
-            {"network": "proxy(lab)", "allowed_endpoints": list(allowed_endpoints)},
+            "沙箱受控出网已启用（白名单代理）",
+            "沙箱接入内部网络，只能经白名单录制代理访问授权 Scope 内的 host:port；"
+            "公网直连被切断，流量自动入库并受意图请求预算与重复 payload 熔断约束。",
+            {
+                "network": "proxy(allowlist)",
+                "allowed_endpoints": list(allowed_endpoints),
+                "intent_id": intent_id,
+            },
         )
-
     result = run_sandbox_command(
         task_id=task["id"],
         command=command,
-        timeout_seconds=timeout_seconds,
+        timeout_seconds=min(
+            timeout_seconds,
+            max(1, int((task.get("task_config") or {}).get("intent_timeout_remaining") or timeout_seconds)),
+        ),
         source_snapshot=source_snapshot,
         network=sandbox_network,
         allowed_endpoints=allowed_endpoints,
+        workspace_subdir=_worker_id() or intent_id,
+        max_requests=max_requests,
+        initial_requests_used=initial_requests_used,
     )
     result["egress_recorded"] = _record_sandbox_egress(task, result)
+    if intent_id:
+        sandbox_used = int((result.get("egress") or {}).get("allowed") or 0) + int(
+            (result.get("egress") or {}).get("failed") or 0
+        )
+        reserve_intent_requests(intent_id, max(0, sandbox_used))
+        result["intent_requests_used"] = sandbox_used
     status_map = {
         "completed": "COMPLETED",
         "failed": "FAILED",
@@ -1203,7 +1405,7 @@ def _sandbox_exec(task: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
         "tool_execution_id": execution["id"],
         "approval_id": approval_id or "",
     }
-    if sandbox_network != "none":
+    if proxy_egress and sandbox_network != "none":
         response["network_hint"] = (
             "容器内访问本地靶场请用 http://host.docker.internal:<端口>/"
             "；该模式仅供可丢弃本地靶场，请勿用于真实目标。"
@@ -1525,16 +1727,80 @@ def _execute_probe_item(
     if not allowed:
         return guard_result or {"blocked": True, "reason": "门禁拦截"}
 
-    repeat_key = _payload_repeat_key(str(task["id"]), method, path, probe, files_arg)
-    if _payload_repeat_blocked(repeat_key):
+    repeat_key = "" if args.get("_skip_repeat_check") else _payload_repeat_key(
+        str(task["id"]), method, path, probe, files_arg
+    )
+    repeat_count = _payload_repeat_count(str(task["id"]), repeat_key)
+    if repeat_count >= PAYLOAD_REPEAT_LIMIT:
         return {
             "blocked": True,
-            "reason": (
-                "重复 payload 熔断：同一 Worker 对同一端点连续 3 次响应特征完全一致，"
-                "说明该注入结构已被目标过滤或无效。请改变 payload 结构、编码、分隔符或"
-                "大小写，或换相邻端点/参数，不要重复发送相同请求。"
-            ),
+            "circuit_breaker": "payload_repeat",
+            "consecutive_count": repeat_count,
+            "reason": _payload_repeat_reason(repeat_count),
         }
+    inflight_lock = (
+        _repeat_inflight_lock(str(task["id"]), _worker_id(), repeat_key)
+        if repeat_key
+        else None
+    )
+    if inflight_lock is not None:
+        inflight_lock.acquire()
+    try:
+        return _execute_probe_http(
+            task=task,
+            method=method,
+            path=path,
+            params=params,
+            headers=headers,
+            cookies=cookies,
+            content_type=content_type,
+            header_content_type=header_content_type,
+            binary_body=binary_body,
+            raw_body_arg=raw_body_arg,
+            body_arg=body_arg,
+            multipart_files=multipart_files,
+            session_id=session_id,
+            repeat_key=repeat_key,
+            request_timeout=request_timeout,
+            target=target,
+            args=args,
+        )
+    finally:
+        if inflight_lock is not None:
+            inflight_lock.release()
+
+
+def _execute_probe_http(
+    *,
+    task: dict[str, Any],
+    method: str,
+    path: str,
+    params: dict[str, Any],
+    headers: dict[str, str],
+    cookies: dict[str, str],
+    content_type: str,
+    header_content_type: str | None,
+    binary_body: bytes | None,
+    raw_body_arg: Any,
+    body_arg: Any,
+    multipart_files: list[Any],
+    session_id: str,
+    repeat_key: str,
+    request_timeout: float,
+    target: str,
+    args: dict[str, Any],
+) -> dict[str, Any]:
+    repeat_count = _payload_repeat_count(str(task["id"]), repeat_key)
+    if repeat_count >= PAYLOAD_REPEAT_LIMIT:
+        return {
+            "blocked": True,
+            "circuit_breaker": "payload_repeat",
+            "consecutive_count": repeat_count,
+            "reason": _payload_repeat_reason(repeat_count),
+        }
+    intent_budget = _reserve_worker_requests(1)
+    if intent_budget is not None:
+        return intent_budget
 
     url = f"{target}/{path.lstrip('/')}"
     if multipart_files:
@@ -1588,7 +1854,9 @@ def _execute_probe_item(
                     else "text/plain"
                 )
         resp = client.request(method, url, **request_kwargs)
-    _payload_repeat_observe(repeat_key, resp.status_code, resp.content)
+    consecutive_count = _payload_repeat_observe(
+        str(task["id"]), repeat_key, resp.status_code, resp.content
+    )
     duration_ms = int((time.monotonic() - started) * 1000)
     effective_url = str(resp.request.url)
     sent_headers = dict(resp.request.headers)
@@ -1629,6 +1897,7 @@ def _execute_probe_item(
         content_type=resp.headers.get("content-type", ""),
         request_headers=request_headers_meta,
         request_body=request_body_text or None,
+        worker_id=_worker_id() or None,
     )
     resp_cookies = {str(k): str(v) for k, v in resp.cookies.items()}
     response_session = session_id
@@ -2034,9 +2303,51 @@ def _waf_probe(task: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def _current_worker_intent(task_id: str) -> dict[str, Any] | None:
+    worker_id = _worker_id()
+    if not worker_id:
+        return None
+    intent_id = _intent_id()
+    for row in list_runtime_intents(task_id, status="RUNNING", limit=100):
+        if str(row.get("source") or "") != "codex-planner":
+            continue
+        if intent_id and str(row.get("id")) == intent_id:
+            return row
+        if str(row.get("worker_id") or "") == worker_id:
+            return row
+    return None
+
+
 def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    if os.environ.get("AIPENTEST_PLANNER") == "1":
+        return {
+            "blocked": True,
+            "rule": "planner_no_tools",
+            "reason": "Planner 仅输出 JSON 决策，禁止调用探测工具",
+        }
     task = _task()
     task_id = task["id"]
+    settling_block = _settling_block(name, task)
+    if settling_block is not None:
+        return settling_block
+    if name not in {"report_finding", "report_fact", "verify_spec", "finish", "get_state"}:
+        intent_row = _current_worker_intent(task_id)
+        if intent_row is not None:
+            meta = intent_row.get("metadata") or {}
+            cap = max(1, min(int(meta.get("max_turns") or 25), 25))
+            ok, used, cap = reserve_intent_tool_call(str(intent_row["id"]), cap)
+            if not ok:
+                return {
+                    "blocked": True,
+                    "rule": "intent_turn_budget_exhausted",
+                    "intent_id": intent_row["id"],
+                    "tool_calls_used": used,
+                    "max_turns": cap,
+                    "reason": (
+                        f"当前意图模型动作回合已达硬上限（{used}/{cap} 次工具调用），禁止继续探测。"
+                        "请立即用已有 exchange_id 调用 report_finding 上报证据、report_fact 写回结论并用 finish 交卷。"
+                    ),
+                }
     target = str(task["target"]).rstrip("/")
     scopes = task["scope_snapshot"]
     if name == "sandbox_exec":
@@ -2073,7 +2384,7 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         def _fire(index: int) -> dict[str, Any]:
             barrier.wait(timeout=10)
             started = time.monotonic()
-            result = _execute_probe_item(task, dict(args))
+            result = _execute_probe_item(task, {**args, "_skip_repeat_check": True})
             return {
                 "index": index,
                 "elapsed_ms": int((time.monotonic() - started) * 1000),
@@ -2418,6 +2729,9 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 if not allowed:
                     return block_reason
                 for body_variant in body_variants:
+                    intent_budget = _reserve_worker_requests(1)
+                    if intent_budget is not None:
+                        return intent_budget
                     try:
                         resp = client.post(url, json=body_variant, headers=login_headers)
                     except httpx.HTTPError as exc:
@@ -2688,6 +3002,10 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         fingerprint = canonical_finding_fingerprint(
             task["target"], str(args.get("title", "")), endpoint
         )
+        active_intent_id = _intent_id(args)
+        if active_intent_id:
+            evidence["intent_id"] = active_intent_id
+        evidence["worker_id"] = _worker_id()
         saved = upsert_finding(
             task_id=task_id,
             project_id=task["project_id"],
@@ -2732,6 +3050,29 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     }
                 )
             bind_finding_traffic(saved["id"], bindings)
+        if active_intent_id:
+            finding_node_id = f"finding:{saved['id']}"
+            upsert_exploration_node(
+                task_id,
+                node_id=finding_node_id,
+                kind="finding",
+                title=str(saved.get("title") or ""),
+                payload={
+                    "finding_id": saved["id"],
+                    "severity": saved.get("severity"),
+                    "status": saved.get("status"),
+                    "endpoint": saved.get("endpoint"),
+                    "intent_id": active_intent_id,
+                    "worker_id": _worker_id(),
+                },
+                status=str(saved.get("status") or "needs_review").lower(),
+            )
+            add_exploration_edge(
+                task_id,
+                source_id=f"intent:{active_intent_id}",
+                target_id=finding_node_id,
+                relation="yields",
+            )
         return {
             "saved": True,
             "finding_id": saved["id"],
@@ -3110,6 +3451,27 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             hdrs: dict[str, str],
             files: list[dict[str, Any]] | None = None,
         ) -> tuple[bool, dict[str, Any] | None]:
+            worker_id = _worker_id()
+            if worker_id and get_worker_settling(task_id, worker_id) is not None:
+                allowed_paths = {
+                    (intent_row.get("paths") or [""])[0]
+                    for intent_row in list_runtime_intents(task_id, limit=500)
+                    if str(intent_row.get("worker_id") or "") == worker_id
+                }
+                for row in _codex_traffic(task_id):
+                    if str(row.get("worker_id") or "") == worker_id:
+                        allowed_paths.add(urlsplit(str(row.get("url") or "")).path or "/")
+                allowed_paths.discard("")
+                target_path = urlsplit(planned.path).path or "/"
+                if target_path not in allowed_paths:
+                    return False, {
+                        "blocked": True,
+                        "rule": "settling_verify_scope",
+                        "reason": "已进入收尾阶段，verify_spec 仅限复核本意图已有线索端点",
+                    }
+            intent_budget = _reserve_worker_requests(1)
+            if intent_budget is not None:
+                return False, intent_budget
             return evaluate_http_probe_guard(
                 task, planned, extra_headers=hdrs, extra_files=files
             )
@@ -3144,6 +3506,7 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 response_truncated=False,
                 duration_ms=0,
                 content_type=resp.headers.get("content-type", ""),
+                worker_id=_worker_id() or None,
             )
             return str(ex["id"])
 
@@ -3156,7 +3519,7 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     client=client,
                     session_resolver=lambda sid: _resolve_session(task, sid),
                     workspace_reader=lambda relative: read_sandbox_workspace_file(
-                        str(task_id), relative
+                        str(task_id), relative, workspace_subdir=_worker_id()
                     ),
                     guard_fn=_guard_spec,
                     record_fn=_record_spec,
@@ -3176,6 +3539,104 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     task_id, "spec", str(ev["follow_up_exchange_id"]), ev
                 )
         return spec_res
+    if name == "report_fact":
+        summary = str(args.get("summary") or args.get("conclusion") or "").strip()
+        if not summary:
+            return {"error": "report_fact 需要非空 summary"}
+        outcome = str(args.get("outcome") or "partial").strip().lower()
+        if outcome not in {"confirmed", "refuted", "partial", "blocked"}:
+            outcome = "partial"
+        confidence = str(args.get("confidence") or "observed").strip().lower()
+        if confidence not in {"observed", "inferred"}:
+            confidence = "observed"
+        exchange_ids: list[str] = []
+        for raw_id in args.get("exchange_ids") or []:
+            ex_id = str(raw_id or "").strip()
+            if not ex_id or ex_id in exchange_ids:
+                continue
+            exchange = get_traffic_exchange(ex_id)
+            if exchange and str(exchange.get("task_id")) == str(task_id):
+                exchange_ids.append(ex_id)
+        attempts = [
+            str(item)[:500]
+            for item in (args.get("attempts") or [])
+            if str(item or "").strip()
+        ][:30]
+        open_questions = [
+            str(item)[:500]
+            for item in (args.get("open_questions") or [])
+            if str(item or "").strip()
+        ][:20]
+        blockers = str(args.get("blockers") or "")[:1000]
+        active_intent_id = _intent_id(args)
+        fact_id = f"fact_{os.urandom(6).hex()}"
+        node_id = f"fact:{fact_id}"
+        status = "refuted" if outcome == "refuted" else (
+            "blocked" if outcome == "blocked" else "confirmed"
+        )
+        payload = {
+            "fact_id": fact_id,
+            "intent_id": active_intent_id,
+            "worker_id": _worker_id(),
+            "summary": summary[:600],
+            "conclusion": str(args.get("conclusion") or summary)[:3000],
+            "attempts": attempts,
+            "open_questions": open_questions,
+            "outcome": outcome,
+            "confidence": confidence,
+            "exchange_ids": exchange_ids[:40],
+            "blockers": blockers,
+        }
+        upsert_exploration_node(
+            task_id,
+            node_id=node_id,
+            kind="fact",
+            title=summary[:500],
+            payload=payload,
+            status=status,
+        )
+        if active_intent_id:
+            add_exploration_edge(
+                task_id,
+                source_id=f"intent:{active_intent_id}",
+                target_id=node_id,
+                relation="yields",
+            )
+        else:
+            add_exploration_edge(
+                task_id,
+                source_id=f"goal:{task_id}",
+                target_id=node_id,
+                relation="derived_from",
+            )
+        return {"recorded": True, "fact_id": fact_id, "node_id": node_id}
+    if name == "finish":
+        summary = str(args.get("summary") or "意图已交卷").strip()[:2000]
+        worker_id = _worker_id()
+        intent_id = _intent_id()
+        if worker_id:
+            mark_worker_settling(
+                task_id, worker_id, reason="Worker 已调用 finish 交卷"
+            )
+        if intent_id:
+            upsert_exploration_node(
+                task_id,
+                node_id=f"intent:{intent_id}:handoff",
+                kind="checkpoint",
+                title=f"Worker 交卷：{summary[:120]}",
+                payload={
+                    "intent_id": intent_id,
+                    "worker_id": worker_id,
+                    "summary": summary,
+                    "goal_met": bool(args.get("goal_met")),
+                },
+                status="completed",
+            )
+        return {
+            "finished": True,
+            "intent_id": intent_id,
+            "message": "已确认交卷，会话即将结束，无需再调用其他工具。",
+        }
     if name == "get_state":
         traffic = _codex_traffic(task_id)
         findings = [

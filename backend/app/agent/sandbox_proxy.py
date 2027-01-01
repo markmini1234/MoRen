@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import select
@@ -43,6 +44,39 @@ SENSITIVE_LOG_HEADERS = {
     "x-api-key",
 }
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def response_signature(status: int, body: bytes) -> str:
+    """响应特征签名：状态码 + JSON 字段骨架/非空特征或正文长度哈希。"""
+    try:
+        parsed = json.loads(body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return f"{int(status)}:{len(body)}:{hashlib.sha256(body).hexdigest()[:20]}"
+
+    def shape(node: Any, depth: int = 0) -> Any:
+        if depth > 5:
+            return "..."
+        if node is None or node == "" or node == [] or node == {}:
+            return "empty"
+        if isinstance(node, dict):
+            return tuple(
+                (str(key), shape(value, depth + 1))
+                for key, value in sorted(node.items())
+            )
+        if isinstance(node, list):
+            return ["list", min(len(node), 10), shape(node[0], depth + 1) if node else ""]
+        if isinstance(node, bool):
+            return f"bool:{int(node)}"
+        if isinstance(node, (int, float)):
+            return "num"
+        if isinstance(node, str):
+            return f"str:{min(len(node) // 16, 64)}"
+        return type(node).__name__
+
+    digest = hashlib.sha256(
+        json.dumps(shape(parsed), ensure_ascii=False, sort_keys=True, default=str).encode()
+    ).hexdigest()[:20]
+    return f"{int(status)}:json:{min(len(body) // 64, 2048)}:{digest}"
 
 
 def parse_allowlist(values: list[str]) -> dict[str, set[int]]:
@@ -98,12 +132,18 @@ class ScopeProxyServer(ThreadingHTTPServer):
         rules: dict[str, set[int]],
         log_path: str,
         rewrite_loopback: bool,
+        max_requests: int = 0,
+        initial_requests_used: int = 0,
     ) -> None:
         super().__init__(server_address, ScopeProxyHandler)
         self.rules = rules
         self.log_path = log_path
         self.rewrite_loopback = rewrite_loopback
         self.log_lock = threading.Lock()
+        self.guard_lock = threading.Lock()
+        self.max_requests = max(0, int(max_requests))
+        self.requests_started = max(0, int(initial_requests_used))
+        self.repeats: dict[str, tuple[str, int]] = {}
         self.entry_count = 0
         if log_path:
             with open(log_path, "w", encoding="utf-8"):
@@ -119,6 +159,29 @@ class ScopeProxyServer(ThreadingHTTPServer):
             entry = {"ts": time.time(), **entry}
             with open(self.log_path, "a", encoding="utf-8") as handle:
                 handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+    def repeat_count(self, key: str) -> int:
+        with self.guard_lock:
+            prev = self.repeats.get(key)
+            return prev[1] if prev else 0
+
+    def reserve_request(self) -> tuple[bool, str]:
+        with self.guard_lock:
+            if self.max_requests > 0 and self.requests_started >= self.max_requests:
+                return False, (
+                    f"当前意图请求预算已用尽（{self.requests_started}/{self.max_requests}），"
+                    "禁止继续发包，请立即用已收集证据调用 verify_spec/report_finding 并总结交卷。"
+                )
+            self.requests_started += 1
+            return True, ""
+
+    def observe_response(self, key: str, status: int, body: bytes) -> int:
+        sig = response_signature(status, body)
+        with self.guard_lock:
+            prev = self.repeats.get(key)
+            count = prev[1] + 1 if prev and prev[0] == sig else 1
+            self.repeats[key] = (sig, count)
+            return count
 
 
 class ScopeProxyHandler(BaseHTTPRequestHandler):
@@ -188,6 +251,53 @@ class ScopeProxyHandler(BaseHTTPRequestHandler):
         body = self._request_body()
         if body is None:
             return
+        repeat_key = hashlib.sha256(
+            f"{self.command}|{host}:{port}|{parsed.path}|{parsed.query}|".encode()
+            + body
+        ).hexdigest()[:32]
+        prior_repeats = self.server.repeat_count(repeat_key)
+        if prior_repeats >= 3:
+            reason = (
+                f"该 payload 已被服务端原样过滤/忽略（连续 {prior_repeats} 次响应一致），"
+                "禁止重复发送，请改变注入结构或换端点"
+            )
+            self.server.record(
+                {
+                    "allowed": False,
+                    "blocked_reason": "payload_repeat_circuit_breaker",
+                    "method": self.command,
+                    "url": self.path,
+                    "host": host,
+                    "port": port,
+                    "reason": reason,
+                    "consecutive_count": prior_repeats,
+                }
+            )
+            self._send_json(
+                429,
+                {
+                    "blocked": True,
+                    "circuit_breaker": "payload_repeat",
+                    "consecutive_count": prior_repeats,
+                    "reason": reason,
+                },
+            )
+            return
+        allowed, budget_reason = self.server.reserve_request()
+        if not allowed:
+            self.server.record(
+                {
+                    "allowed": False,
+                    "blocked_reason": "intent_request_budget",
+                    "method": self.command,
+                    "url": self.path,
+                    "host": host,
+                    "port": port,
+                    "reason": budget_reason,
+                }
+            )
+            self._send_json(429, {"blocked": True, "reason": budget_reason})
+            return
         upstream_host = connect_host(
             host, rewrite_loopback=self.server.rewrite_loopback
         )
@@ -248,6 +358,9 @@ class ScopeProxyHandler(BaseHTTPRequestHandler):
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(response_body)
+        consecutive = self.server.observe_response(
+            repeat_key, response_status, bytes(response_body)
+        )
         self.server.record(
             {
                 "allowed": True,
@@ -261,6 +374,7 @@ class ScopeProxyHandler(BaseHTTPRequestHandler):
                 "response_body_base64": _encode_body(bytes(response_body)),
                 "response_truncated": response_truncated
                 or len(response_body) > MAX_LOG_BODY_BYTES,
+                "consecutive_same_response": consecutive,
             }
         )
 
@@ -276,6 +390,19 @@ class ScopeProxyHandler(BaseHTTPRequestHandler):
             return
         if not host_allowed(self.server.rules, host, port):
             self._deny(host, port, "host:port 不在授权目标内")
+            return
+        allowed, budget_reason = self.server.reserve_request()
+        if not allowed:
+            self.server.record(
+                {
+                    "allowed": False,
+                    "blocked_reason": "intent_request_budget",
+                    "method": "CONNECT",
+                    "url": self.path,
+                    "reason": budget_reason,
+                }
+            )
+            self._send_json(429, {"blocked": True, "reason": budget_reason})
             return
         upstream_host = connect_host(
             host, rewrite_loopback=self.server.rewrite_loopback
@@ -354,12 +481,16 @@ def start_proxy_server(
     allow: list[str],
     log_path: str,
     rewrite_loopback: bool,
+    max_requests: int = 0,
+    initial_requests_used: int = 0,
 ) -> ScopeProxyServer:
     return ScopeProxyServer(
         (listen_host, listen_port),
         rules=parse_allowlist(allow),
         log_path=log_path,
         rewrite_loopback=rewrite_loopback,
+        max_requests=max_requests,
+        initial_requests_used=initial_requests_used,
     )
 
 
@@ -369,6 +500,8 @@ def main() -> None:
     parser.add_argument("--allow", action="append", default=[])
     parser.add_argument("--log", default="/var/log/aipentest-proxy/egress.jsonl")
     parser.add_argument("--rewrite-loopback", action="store_true")
+    parser.add_argument("--max-requests", type=int, default=0)
+    parser.add_argument("--initial-requests-used", type=int, default=0)
     args = parser.parse_args()
     host, _, port_text = args.listen.rpartition(":")
     server = start_proxy_server(
@@ -378,6 +511,8 @@ def main() -> None:
         log_path=args.log,
         rewrite_loopback=args.rewrite_loopback
         or os.environ.get("AIPENTEST_PROXY_REWRITE_LOOPBACK") == "1",
+        max_requests=args.max_requests,
+        initial_requests_used=args.initial_requests_used,
     )
     print(server.server_address[1], flush=True)
     server.serve_forever()

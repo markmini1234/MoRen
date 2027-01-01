@@ -206,6 +206,8 @@ def test_execute_verification_spec_sends_binary_workspace_bytes_through_guard() 
 
 
 def test_execute_probe_sends_exact_binary_bytes(monkeypatch) -> None:
+    monkeypatch.setattr(mcp, "_payload_repeat_count", lambda *a, **k: 0)
+    monkeypatch.setattr(mcp, "_payload_repeat_observe", lambda *a, **k: 1)
     payload = b"\x00\x01\xff\xfe binary"
     task = {
         "id": "task_bin",

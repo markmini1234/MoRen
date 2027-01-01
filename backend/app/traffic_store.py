@@ -125,6 +125,7 @@ def record_traffic_exchange(
     content_type: str = "",
     request_headers: dict[str, str] | None = None,
     request_body: str | bytes | None = None,
+    worker_id: str | None = None,
 ) -> dict[str, Any]:
     exchange_id = new_id("traffic")
     parsed = urlsplit(url)
@@ -151,8 +152,8 @@ def record_traffic_exchange(
            request_body,
            response_status, response_headers, content_type, response_sha256,
            response_body_size, response_body_path, response_preview,
-           response_truncated, duration_ms, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           response_truncated, duration_ms, worker_id, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             exchange_id,
@@ -183,6 +184,7 @@ def record_traffic_exchange(
             _response_preview(response_body, content_type),
             1 if response_truncated else 0,
             max(0, duration_ms),
+            str(worker_id or ""),
             timestamp,
         ),
     )

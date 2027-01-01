@@ -104,6 +104,22 @@
 - `task_worker_controls` 保存单 Worker 的 `steer / stop`，Worker 在路径边界或取消点响应；
 - `tool_guard_decisions` 保存每个工具调用的 `allow / ask / deny`、命中的规则与审批引用。
 
+### Codex 引擎第二期：Intent Planner–Worker 循环（默认）
+
+Codex 引擎（`engine="codex"`）默认走 `backend/app/agent/intent_planner.py` 的持续 Planner–Worker 循环，替换固定域 Worker 一波流。显式设置 `task_config.codex_parallel_workers`（`true` 或域数量）保留旧固定域 Worker 路径用于对比回退；设置 `codex_orchestration="legacy"` 回退单主会话模式。
+
+- **Planner（`run_planner_once`）**：每轮独立 `codex exec --ephemeral` 调用（`planner_no_tools=True`，不挂载 MCP server、关闭 skills 列表与内建 shell，模型默认 `model_reasoning_effort` 取目录支持的 `low` 档），`AIPENTEST_PLANNER=1` 作为兜底标记。输入包含目标/Scope、**全量公开挑战清单（`name`/`solved`/`category`，不截断前 40）**、探索图 Fact/Finding/失败证伪方向、近期 Worker 交卷摘要、门禁拒绝反馈、操作员纠偏与剩余时间/请求预算。输出受 `INTENT_PLANNER_SCHEMA`（`--output-schema` 严格结构化输出）约束：`new_intents`、`stop_intent_ids`、`goal_met`。遇模型上游 429/限流按 20s/40s 有界退避重试（最多 3 次尝试），解析失败亦有限重试，不静默返回空决策。
+- **代码门禁（不靠模型自觉）**：
+  - `filter_new_intents` 计算语义指纹（`domain | 归一化路径 | 参数集 | 漏洞族 | primary:secondary hash`），比对全量历史 `runtime_intents`（含 `COMPLETED`/`FAILED`/`STOPPED`）：主指纹相同直接拒；同端点同漏洞族且未提供新参数名的重复方向也拒；Scope 外 `target_endpoint` 直接拒；`budget_seconds` 钳到 `60..900`（默认 900 硬顶）、`max_requests` 钳到 `1..80`、`max_turns` 固定 `25`。
+  - `persist_planner_intents` 以语义指纹哈希作为 `idempotency_key` 写入 `runtime_intents`（`source="codex-planner"`），并在 `exploration_nodes` / `exploration_edges` 建立 `parent -> intent`（`derived_from`）关系。侦察阶段播种的 `source="codex"` surface Intent 仅供覆盖参考，不会被 Worker 抢领，收尾由 `finalize_surface_intents` 统一归档。
+- **Worker（`run_intent_worker`）**：每个干净 Codex 会话只领 1 条 Intent（`claim_specific_runtime_intent` 绑定真实 `agent_runs.id` 作为 `worker_id`）。Prompt 明确“只完成这一条意图、穷尽合理绕过但不越界、边界外线索写入 `report_fact` 交 Planner”。Worker 可混用受控 MCP 工具与 `sandbox_exec`：Intent Worker 的沙箱默认接入白名单录制代理（仅 Scope `host:port` 可达，`HTTP_PROXY`/`HTTPS_PROXY` 自动注入容器），代理流量落库到 `traffic_exchanges`（带 `worker_id`）并受请求预算与重复 payload 熔断约束；找到突破点后必须回到 `verify_spec` 或 `probe` 做对照验证，再 `report_finding` 携带 `exchange_id` 上报。每个 Worker 结束写回结构化 `Fact`（`report_fact` 写入 `exploration_nodes kind='fact'` 及 `intent -> fact` 的 `yields` 边，模型未写时代码兜底写 `auto_fallback` Fact）与 0~N 条 Finding。
+- **硬预算与重复 payload 熔断**：
+  - 单 Intent 同时受 `budget_seconds`（`steering_provider` 轮询时间预算）、`max_turns`（按工具调用/模型动作步数计数：进程内一检测到第 25 次 `mcp_tool_call` 立即终止读取并停进程，同时 MCP 网关用 `reserve_intent_tool_call` 原子计数拒绝第 26 次进攻/非收尾工具调用，双重硬门禁；`report_finding`/`report_fact`/`verify_spec`/`finish`/`get_state` 豁免以便交卷）和 `max_requests`（`reserve_intent_requests` 原子预占 `metadata.requests_used`，沙箱代理侧 `max_requests` 同步硬限额）三重硬上限约束，先到先停。
+  - 重复 payload 熔断（`payload_repeat_guard` 表持久化计数 + 按 key 进程内锁串行化并发，沙箱代理内存计数）：同一 Worker 对同一 `endpoint + method + 归一化 query/body/files` 连续请求 ≥3 次且响应特征签名一致（状态码 + JSON 骨架/非空桶或正文哈希），第 4 次不再发往目标，直接返回“该 payload 已被服务端原样过滤/忽略（连续 N 次响应一致），禁止重复发送，请改变注入结构或换端点”。空参数 GET 不熔断，`probe_race` 竞态工具跳过自伤熔断但仍扣预算。
+- **会话中断恢复与早退纠偏（`run_intent_worker`）**：Worker 主会话因模型上游 429/连接错误（`turn.failed` / `error_detail`）提前退出时，**不进入 settling**（保持进攻工具开放），在单意图时间预算充足且未收到停止指令的前提下退避等待（429 等 15/30/45s，最多 `MAX_UPSTREAM_RECOVERIES=3` 次）后用 `codex exec resume <thread_id>` 在同一上下文恢复探测；正常结束回合但未调用 `finish` 交卷（如只输出计划文字）时，用同一 `resume` 发送继续工作纠偏指令（最多 `MAX_EARLY_EXIT_NUDGES=3` 次），纠偏耗尽才进入收尾。上游异常恢复耗尽或收尾未能优雅交卷时，Intent 与 `agent_runs` 状态明确记为 `FAILED`/`STOPPED` 并写入带真实原因的兜底 Fact，**绝不把 0 请求/未交卷的任务标成 `COMPLETED`**；任务汇总若 Planner 失败或全部 Worker 失败且无确认发现，任务整体状态也标 `FAILED` 并保留现场。
+- **模型与并发配置**：任务级可通过 `task_config` 或 `POST /api/tasks` 可选字段指定 `worker_count`（1~4，默认取平台 `settings.worker_count`）、`codex_planner_model`、`codex_worker_model`、`codex_orchestration`（`intent`/`legacy`）。`codex_worker_model` 优先级：`task_config` > `settings.codex_worker_model` > 全局 `model_name`。若上游模型通道有极低 RPM 限制（例如免费通道 4 RPM），多 Worker 并发需指定高限流模型或为 Planner 单独指定 `codex_planner_model`。
+- **优雅收尾 Settlement**：预算/回合到限、Planner `stop_intent_ids` 或操作员停止时，先 `mark_worker_settling` 在 `task_worker_controls` 写入 `status='settling'`（`kind` 保持合法枚举），`codex_mcp_server.py` 每次工具调用前查 `get_worker_settling`：settling 期间拒绝 `probe`/`probe_batch`/`probe_race`/`waf_probe`/`sandbox_exec`/`browser_*`/`login` 等进攻工具，只放行 `report_finding`、`report_fact`、`finish`、`get_state` 以及仅限本 Worker/本 Intent 已探测路径的 `verify_spec`。随后通过 `codex exec resume <thread_id>` 在同一上下文发交卷指令，宽限 `SETTLEMENT_GRACE_SECONDS=90` 秒；Worker 调 `finish` 写入 `intent:<id>:handoff` 节点即提前结束宽限，超宽限才终止进程并写兜底 Fact。彻底替代“超时硬杀 → 新会话失忆 → 补报丢失”。
+
 ## Hack Skills
 
 - 上游完整快照固定在 `third_party/hack-skills/`，许可证为 MIT；

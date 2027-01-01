@@ -98,6 +98,7 @@ from ..scope import host_is_loopback_lab, target_is_authorized, validate_targets
 from ..session_auth import harvest_credentials, login_auth_profile
 from ..source_analysis.shannon import reconcile_source_findings
 from ..store import (
+    mark_worker_settling,
     add_blackboard_entry,
     add_coverage_entry,
     add_event,
@@ -3511,6 +3512,7 @@ class NativeOrchestrator:
     def __init__(self) -> None:
         self._running: dict[str, asyncio.Task[None]] = {}
         self._worker_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._intent_worker_ids: set[str] = set()
         self._resuming: set[str] = set()
 
     def start(self, task_id: str) -> None:
@@ -3581,6 +3583,12 @@ class NativeOrchestrator:
         running = self._worker_tasks.get(worker_id)
         if running is None or running.done():
             return False
+        if worker_id in self._intent_worker_ids:
+            controls = list_worker_controls(worker_id=worker_id, limit=1)
+            task_ids = {str(c["task_id"]) for c in controls if c.get("task_id")}
+            for tid in task_ids:
+                mark_worker_settling(tid, worker_id, reason="操作员停止该 Worker")
+            return True
         running.cancel()
         return True
 
@@ -9558,6 +9566,334 @@ class NativeOrchestrator:
                 task_cfg.get("codex_summarize_between_passes", True)
             )
             started_ts = time.monotonic()
+            async def _finalize_codex_execution(
+                *,
+                result: dict[str, Any],
+                passes_done: int,
+                stop_reason: str,
+                timed_out_passes: int,
+                worker_summaries: list[dict[str, Any]],
+                mode_label: str = "Codex 主 Agent",
+                coverage_mode_override: str = "",
+                extra_coverage: dict[str, Any] | None = None,
+                record_worker_runs: bool = True,
+            ) -> None:
+                # 复用 Evidence Verifier：静态复判 + 安全复测
+                traffic_index = _list_task_traffic_index(task_id, ("codex", "sandbox-egress"))
+                findings = list_findings(task_id=task_id, limit=200)
+                confirmed = 0
+                needs_review = 0
+                async with httpx.AsyncClient(
+                    timeout=10.0, follow_redirects=False
+                ) as verify_client:
+                    identities = await _agent_collect_identities(
+                        verify_client, target, traffic_index, task=task
+                    )
+                    for finding in findings:
+                        if str(finding.get("status") or "").upper() == "CONFIRMED":
+                            confirmed += 1
+                            continue
+                        matches = _findings_matching_exchanges(
+                            finding, traffic_index
+                        )
+                        verdict = await _agent_verify_with_retests(
+                            verify_client,
+                            finding=finding,
+                            matches=matches,
+                            identities=identities,
+                            target=target,
+                        )
+                        status = _promote_verified_agent_finding(
+                            task_id, finding, verdict, matches
+                        )
+                        if status == "CONFIRMED":
+                            confirmed += 1
+                        else:
+                            needs_review += 1
+                findings = list_findings(task_id=task_id, limit=200)
+                covered_domains: set[str] = set()
+                for finding in findings:
+                    if str(finding.get("status") or "").upper() != "CONFIRMED":
+                        continue
+                    covered_domains.update(_finding_domains(finding))
+                for domain in sorted(covered_domains):
+                    add_coverage_entry(
+                        task_id=task_id,
+                        category=domain,
+                        target=target,
+                        outcome="completed",
+                        limitation=f"由 {mode_label} 探测发现",
+                        evidence_ref="codex",
+                        domains=[domain],
+                        confidence="medium",
+                    )
+                attempted_domains: set[str] = set()
+                for entry in traffic_index.values():
+                    lowered = str(entry.get("url") or entry.get("path") or "").lower()
+                    for domain, keywords in DOMAIN_KEYWORDS.items():
+                        if any(keyword in lowered for keyword in keywords):
+                            attempted_domains.add(domain)
+                for domain in sorted(attempted_domains - covered_domains):
+                    add_coverage_entry(
+                        task_id=task_id,
+                        category=domain,
+                        target=target,
+                        outcome="partial",
+                        limitation=(
+                            "Codex 对相关路径发出通用请求，未形成确认发现；"
+                            "该域未做专项断言"
+                        ),
+                        evidence_ref="codex",
+                        domains=[domain],
+                        confidence="low",
+                    )
+                _write_domain_surface_coverage(task_id, target, endpoints)
+                finalize_surface_intents(
+                    task_id,
+                    seen_paths=[
+                        urlsplit(str(entry.get("url") or "")).path or "/"
+                        for entry in traffic_index.values()
+                    ],
+                    reason="Codex 结束：已按实际流量归档入口 Intent",
+                )
+                def _worker_bucket(item: dict[str, Any]) -> str:
+                    st = str(item.get("status") or "").lower()
+                    if st == "completed":
+                        return "completed"
+                    if st in {"stopped", "timed_out", "skipped"} or item.get("timed_out"):
+                        return "stopped"
+                    return "failed"
+
+                worker_note = (
+                    f"Worker {len(worker_summaries)} 个：完成 "
+                    f"{sum(1 for item in worker_summaries if _worker_bucket(item) == 'completed')}、"
+                    f"停止/预算耗尽 {sum(1 for item in worker_summaries if _worker_bucket(item) == 'stopped')}、"
+                    f"失败 {sum(1 for item in worker_summaries if _worker_bucket(item) == 'failed')}，"
+                    if worker_summaries
+                    else ""
+                )
+                worker_failed_count = sum(
+                    1 for item in worker_summaries if _worker_bucket(item) == "failed"
+                )
+                execution_failed = (
+                    stop_reason == "planner_error"
+                    or (
+                        worker_summaries
+                        and worker_failed_count == len(worker_summaries)
+                        and confirmed == 0
+                    )
+                )
+                final_task_status = "FAILED" if execution_failed else "COMPLETED"
+                final_phase = "failed" if execution_failed else "completed"
+                summary = (
+                    f"{mode_label}完成（{passes_done} 轮，停止原因 {stop_reason}，"
+                    f"{worker_note}"
+                    f"用时 {int(time.monotonic() - started_ts)}s）："
+                    f"{len(traffic_index)} 个受控请求、"
+                    f"{len(findings)} 条发现（已确认 {confirmed}，待复核 {needs_review}）。"
+                )
+                if execution_failed:
+                    summary = f"{summary} 注意：本轮核心执行未成功完成，已保留现场。"
+                aggregate_usage: dict[str, int] = {}
+                usage_sources = (
+                    [result.get("usage") or {}]
+                    if worker_summaries
+                    else [result.get("usage") or {}]
+                )
+                for usage in usage_sources:
+                    if not isinstance(usage, dict):
+                        continue
+                    for key, value in usage.items():
+                        if isinstance(value, (int, float)) and not isinstance(value, bool):
+                            aggregate_usage[key] = aggregate_usage.get(key, 0) + int(value)
+                update_task(
+                    task_id,
+                    status=final_task_status,
+                    phase=final_phase,
+                    progress=100,
+                    finished_at=now_iso(),
+                    model_used=codex_model or "",
+                    result_summary=summary,
+                    error=(
+                        summary
+                        if execution_failed
+                        else ""
+                    ),
+                    coverage={
+                        "mode": coverage_mode_override or ("codex-parallel" if worker_summaries else "codex"),
+                        "engine": "codex",
+                        "endpoints": len(endpoints),
+                        "requests": len(traffic_index),
+                        "passes": passes_done,
+                        "stop_reason": stop_reason,
+                        "elapsed_seconds": int(time.monotonic() - started_ts),
+                        "findings": len(findings),
+                        "confirmed": confirmed,
+                        "needs_review": needs_review,
+                        "codex_thread_id": result.get("thread_id", ""),
+                        "codex_worker_threads": {
+                            str(item.get("intent_id") or item.get("id")): str(item["thread_id"])
+                            for item in worker_summaries
+                            if item.get("thread_id") and (item.get("intent_id") or item.get("id"))
+                        },
+                        "timed_out": timed_out_passes > 0,
+                        "timed_out_passes": timed_out_passes,
+                        "codex_model": codex_model,
+                        "usage": aggregate_usage,
+                        "parallel_workers": worker_summaries,
+                        **(extra_coverage or {}),
+                    },
+                )
+                run_specs: list[tuple[str, str, str, str]] = [
+                    ("codex-main", "Codex 主 Agent", "COMPLETED", codex_model or "")
+                ]
+                if task_exists(task_id):
+                    if not record_worker_runs:
+                        run_specs = [spec for spec in run_specs if spec[0] == "codex-main"]
+                    else:
+                        for item in worker_summaries:
+                            bucket = _worker_bucket(item)
+                            worker_status = (
+                                "COMPLETED"
+                                if bucket == "completed"
+                                else ("STOPPED" if bucket == "stopped" else "FAILED")
+                            )
+                            item_key = str(item.get("id") or item.get("intent_id") or "unknown")
+                            run_specs.append(
+                                (
+                                    f"codex-worker:{item_key}",
+                                    f"Codex Worker {item.get('label') or item_key}",
+                                    worker_status,
+                                    codex_model or "",
+                                )
+                            )
+                    for agent_name, _label, run_status, run_model in run_specs:
+                        if record_worker_runs and agent_name == "codex-main":
+                            run_status = final_task_status
+                        run_id = create_agent_run(
+                            task_id, agent=agent_name, model=run_model
+                        )
+                        finish_agent_run(run_id, status=run_status)
+                add_event(
+                    task_id,
+                    "agent",
+                    "任务完成" if final_task_status == "COMPLETED" else "任务执行失败",
+                    summary,
+                )
+
+            orchestration_mode = str(
+                task_cfg.get("codex_orchestration") or ""
+            ).strip().lower()
+            use_intent_loop = (
+                orchestration_mode == "intent"
+                or (
+                    orchestration_mode != "legacy"
+                    and task_cfg.get("codex_parallel_workers") is None
+                )
+            )
+            if use_intent_loop:
+                from .intent_planner import run_codex_intent_loop
+
+                effective_total_budget = int(
+                    total_budget
+                    or platform_settings.get("max_runtime_seconds")
+                    or min(timeout_seconds, 3600)
+                )
+                effective_max_requests = int(
+                    max_requests or platform_settings.get("max_http_requests") or 0
+                )
+                effective_max_calls = max(
+                    8,
+                    min(
+                        200,
+                        int(
+                            task_cfg.get("codex_planner_max_calls")
+                            or platform_settings.get("max_model_calls")
+                            or 60
+                        ),
+                    ),
+                )
+                effective_max_rounds = max(
+                    4,
+                    min(
+                        200,
+                        int(
+                            task_cfg.get("codex_planner_max_rounds")
+                            or max(20, effective_max_calls * 2)
+                        ),
+                    ),
+                )
+                worker_count_setting = max(
+                    1,
+                    min(
+                        4,
+                        int(
+                            task_cfg.get("worker_count")
+                            or platform_settings.get("worker_count")
+                            or 2
+                        ),
+                    ),
+                )
+                update_task(task_id, phase="exploit", progress=50)
+                add_event(
+                    task_id,
+                    "agent",
+                    "Codex Intent Planner–Worker 循环启动",
+                    "Planner 按探索图、公开挑战 solved 状态与预算持续生成单条意图；"
+                    "Worker 每个干净会话只领一条意图自由执行，到限进入 settling 同线程交卷。",
+                    {
+                        "worker_count": worker_count_setting,
+                        "max_runtime_seconds": effective_total_budget,
+                        "max_http_requests": effective_max_requests,
+                        "max_model_calls": effective_max_calls,
+                    },
+                )
+                loop_result = await run_codex_intent_loop(
+                    task=get_task(task_id) or task,
+                    target=target,
+                    endpoints=endpoints,
+                    workspace=workspace,
+                    codex_model=codex_model,
+                    worker_count=worker_count_setting,
+                    max_runtime_seconds=effective_total_budget,
+                    max_http_requests=effective_max_requests,
+                    max_model_calls=effective_max_calls,
+                    max_rounds=effective_max_rounds,
+                    orchestrator=self,
+                    is_cancelled=lambda: str((get_task(task_id) or {}).get("status") or "").upper()
+                    in {"CANCELLED", "FAILED"},
+                )
+                current_status = str((get_task(task_id) or {}).get("status") or "").upper()
+                if current_status == "CANCELLED":
+                    return
+                intent_worker_summaries = list(loop_result.get("worker_summaries") or [])
+                stopped_worker_count = sum(
+                    1
+                    for item in intent_worker_summaries
+                    if str(item.get("status") or "").upper() in {"STOPPED", "SKIPPED"}
+                )
+                await _finalize_codex_execution(
+                    result={
+                        "usage": loop_result.get("usage") or {},
+                        "thread_id": "",
+                    },
+                    passes_done=int(loop_result.get("planner_calls") or 0),
+                    stop_reason=str(loop_result.get("stop_reason") or "done"),
+                    timed_out_passes=stopped_worker_count,
+                    worker_summaries=intent_worker_summaries,
+                    mode_label="Codex Intent Planner–Worker 循环",
+                    coverage_mode_override="codex-intent",
+                    extra_coverage={
+                        "orchestration": "intent",
+                        "goal_met": bool(loop_result.get("goal_met")),
+                        "planner_model": loop_result.get("planner_model") or "",
+                        "planner_rounds": loop_result.get("planner_rounds") or [],
+                        "intent_workers": intent_worker_summaries,
+                    },
+                    record_worker_runs=False,
+                )
+                return
+
             stop_reason = "done"
             timed_out_passes = 0
             force_summary = False
@@ -10100,165 +10436,13 @@ class NativeOrchestrator:
                 )
                 thread_id = str(result.get("thread_id") or "") or thread_id
                 passes_done += 1
-            # 复用 Evidence Verifier：静态复判 + 安全复测
-            traffic_index = _list_task_traffic_index(task_id, ("codex",))
-            findings = list_findings(task_id=task_id, limit=200)
-            confirmed = 0
-            needs_review = 0
-            async with httpx.AsyncClient(
-                timeout=10.0, follow_redirects=False
-            ) as verify_client:
-                identities = await _agent_collect_identities(
-                    verify_client, target, traffic_index, task=task
-                )
-                for finding in findings:
-                    matches = _findings_matching_exchanges(
-                        finding, traffic_index
-                    )
-                    verdict = await _agent_verify_with_retests(
-                        verify_client,
-                        finding=finding,
-                        matches=matches,
-                        identities=identities,
-                        target=target,
-                    )
-                    status = _promote_verified_agent_finding(
-                        task_id, finding, verdict, matches
-                    )
-                    if status == "CONFIRMED":
-                        confirmed += 1
-                    else:
-                        needs_review += 1
-            findings = list_findings(task_id=task_id, limit=200)
-            covered_domains: set[str] = set()
-            for finding in findings:
-                if str(finding.get("status") or "").upper() != "CONFIRMED":
-                    continue
-                covered_domains.update(_finding_domains(finding))
-            for domain in sorted(covered_domains):
-                add_coverage_entry(
-                    task_id=task_id,
-                    category=domain,
-                    target=target,
-                    outcome="completed",
-                    limitation="由 Codex 主 Agent 探测发现",
-                    evidence_ref="codex",
-                    domains=[domain],
-                    confidence="medium",
-                )
-            attempted_domains: set[str] = set()
-            for entry in traffic_index.values():
-                lowered = str(entry.get("url") or entry.get("path") or "").lower()
-                for domain, keywords in DOMAIN_KEYWORDS.items():
-                    if any(keyword in lowered for keyword in keywords):
-                        attempted_domains.add(domain)
-            for domain in sorted(attempted_domains - covered_domains):
-                add_coverage_entry(
-                    task_id=task_id,
-                    category=domain,
-                    target=target,
-                    outcome="partial",
-                    limitation=(
-                        "Codex 对相关路径发出通用请求，未形成确认发现；"
-                        "该域未做专项断言"
-                    ),
-                    evidence_ref="codex",
-                    domains=[domain],
-                    confidence="low",
-                )
-            _write_domain_surface_coverage(task_id, target, endpoints)
-            finalize_surface_intents(
-                task_id,
-                seen_paths=[
-                    urlsplit(str(entry.get("url") or "")).path or "/"
-                    for entry in traffic_index.values()
-                ],
-                reason="Codex 结束：已按实际流量归档入口 Intent",
+            await _finalize_codex_execution(
+                result=result,
+                passes_done=passes_done,
+                stop_reason=stop_reason,
+                timed_out_passes=timed_out_passes,
+                worker_summaries=worker_summaries,
             )
-            worker_note = (
-                f"并行 Worker {len(worker_summaries)} 个：正常 "
-                f"{sum(1 for item in worker_summaries if item.get('status') == 'completed')}、"
-                f"超时 {sum(1 for item in worker_summaries if item.get('status') == 'timed_out')}、"
-                f"失败 {sum(1 for item in worker_summaries if not item.get('ok'))}，"
-                if worker_summaries
-                else ""
-            )
-            summary = (
-                f"Codex 主 Agent 完成（{passes_done} 轮，停止原因 {stop_reason}，"
-                f"{worker_note}"
-                f"用时 {int(time.monotonic() - started_ts)}s）："
-                f"{len(traffic_index)} 个受控请求、"
-                f"{len(findings)} 条发现（已确认 {confirmed}，待复核 {needs_review}）。"
-            )
-            aggregate_usage: dict[str, int] = {}
-            usage_sources = (
-                [item.get("usage") or {} for item in worker_summaries]
-                if worker_summaries
-                else [result.get("usage") or {}]
-            )
-            for usage in usage_sources:
-                if not isinstance(usage, dict):
-                    continue
-                for key, value in usage.items():
-                    if isinstance(value, (int, float)) and not isinstance(value, bool):
-                        aggregate_usage[key] = aggregate_usage.get(key, 0) + int(value)
-            update_task(
-                task_id,
-                status="COMPLETED",
-                phase="completed",
-                progress=100,
-                finished_at=now_iso(),
-                model_used=codex_model or "",
-                result_summary=summary,
-                coverage={
-                    "mode": "codex-parallel" if worker_summaries else "codex",
-                    "engine": "codex",
-                    "endpoints": len(endpoints),
-                    "requests": len(traffic_index),
-                    "passes": passes_done,
-                    "stop_reason": stop_reason,
-                    "elapsed_seconds": int(time.monotonic() - started_ts),
-                    "findings": len(findings),
-                    "confirmed": confirmed,
-                    "needs_review": needs_review,
-                    "codex_thread_id": result.get("thread_id", ""),
-                    "codex_worker_threads": {
-                        str(item["id"]): str(item["thread_id"])
-                        for item in worker_summaries
-                        if item.get("thread_id")
-                    },
-                    "timed_out": timed_out_passes > 0,
-                    "timed_out_passes": timed_out_passes,
-                    "codex_model": codex_model,
-                    "usage": aggregate_usage,
-                    "parallel_workers": worker_summaries,
-                },
-            )
-            run_specs: list[tuple[str, str, str, str]] = [
-                ("codex-main", "Codex 主 Agent", "COMPLETED", codex_model or "")
-            ]
-            for item in worker_summaries:
-                if not item.get("ok"):
-                    worker_status = "FAILED"
-                elif item.get("timed_out"):
-                    worker_status = "STOPPED"
-                else:
-                    worker_status = "COMPLETED"
-                run_specs.append(
-                    (
-                        f"codex-worker:{item['id']}",
-                        f"Codex Worker {item.get('label') or item['id']}",
-                        worker_status,
-                        codex_model or "",
-                    )
-                )
-            if task_exists(task_id):
-                for agent_name, _label, run_status, run_model in run_specs:
-                    run_id = create_agent_run(
-                        task_id, agent=agent_name, model=run_model
-                    )
-                    finish_agent_run(run_id, status=run_status)
-            add_event(task_id, "agent", "任务完成", summary)
         except (ValueError, RuntimeError, httpx.HTTPError, OSError) as exc:
             add_event(task_id, "error", "Codex 主 Agent 失败", str(exc))
             update_task(

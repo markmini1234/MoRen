@@ -44,6 +44,8 @@ def test_decode_upload_files_supports_base64_and_limits(monkeypatch) -> None:
 def test_execute_probe_item_multipart_base64_ignores_conflicting_boundary(
     monkeypatch,
 ) -> None:
+    monkeypatch.setattr(mcp, "_payload_repeat_count", lambda *a, **k: 0)
+    monkeypatch.setattr(mcp, "_payload_repeat_observe", lambda *a, **k: 1)
     png = b"\x89PNG\r\n\x1a\n" + b"0" * 20000
     captured: dict[str, object] = {}
 

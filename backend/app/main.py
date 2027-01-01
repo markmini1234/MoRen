@@ -924,6 +924,16 @@ async def add_task(payload: TaskCreate) -> dict[str, Any]:
                 "domain_recon_enabled": payload.domain_recon_enabled,
                 "path_recon_enabled": payload.path_recon_enabled,
                 "auth_profile_ids": auth_profile_ids,
+                **{
+                    k: v
+                    for k, v in {
+                        "worker_count": payload.worker_count,
+                        "codex_planner_model": payload.codex_planner_model,
+                        "codex_worker_model": payload.codex_worker_model,
+                        "codex_orchestration": payload.codex_orchestration,
+                    }.items()
+                    if v is not None
+                },
             },
         )
     else:
@@ -954,6 +964,16 @@ async def add_task(payload: TaskCreate) -> dict[str, Any]:
                 "domain_recon_enabled": payload.domain_recon_enabled,
                 "path_recon_enabled": payload.path_recon_enabled,
                 "auth_profile_ids": auth_profile_ids,
+                **{
+                    k: v
+                    for k, v in {
+                        "worker_count": payload.worker_count,
+                        "codex_planner_model": payload.codex_planner_model,
+                        "codex_worker_model": payload.codex_worker_model,
+                        "codex_orchestration": payload.codex_orchestration,
+                    }.items()
+                    if v is not None
+                },
             },
         )
     audit(

@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 
-LATEST_SCHEMA_VERSION = 46
+LATEST_SCHEMA_VERSION = 47
 
 
 @dataclass(frozen=True)
@@ -1118,6 +1118,27 @@ NVD_CONNECTOR_WINDOW_MIGRATION = Migration(
     ),
 )
 
+INTENT_RUNTIME_GUARDS_MIGRATION = Migration(
+    version=47,
+    name="intent_runtime_guards",
+    statements=(
+        "ALTER TABLE traffic_exchanges ADD COLUMN worker_id TEXT NOT NULL DEFAULT ''",
+        "CREATE INDEX IF NOT EXISTS idx_traffic_task_worker_created "
+        "ON traffic_exchanges(task_id, worker_id, created_at)",
+        """
+        CREATE TABLE IF NOT EXISTS payload_repeat_guard (
+          task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          worker_id TEXT NOT NULL DEFAULT '',
+          repeat_key TEXT NOT NULL,
+          response_sig TEXT NOT NULL DEFAULT '',
+          consecutive_count INTEGER NOT NULL DEFAULT 0,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (task_id, worker_id, repeat_key)
+        )
+        """,
+    ),
+)
+
 
 GUARD_RULES_MIGRATION = Migration(
     version=46,
@@ -1229,6 +1250,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     PRUNE_UNCONNECTED_SOURCES_MIGRATION,
     NVD_CONNECTOR_WINDOW_MIGRATION,
     GUARD_RULES_MIGRATION,
+    INTENT_RUNTIME_GUARDS_MIGRATION,
 )
 
 
@@ -1278,6 +1300,7 @@ def _legacy_columns() -> tuple[tuple[str, str, str], ...]:
         ("auth_profiles", "login_method", "TEXT NOT NULL DEFAULT 'POST'"),
         ("auth_profiles", "login_body_json", "TEXT NOT NULL DEFAULT '{}'"),
         ("auth_profiles", "login_content_type", "TEXT NOT NULL DEFAULT 'application/json'"),
+        ("traffic_exchanges", "worker_id", "TEXT NOT NULL DEFAULT ''"),
     )
 
 

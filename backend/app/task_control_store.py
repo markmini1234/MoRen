@@ -294,6 +294,236 @@ def process_worker_controls(
             )
 
 
+def mark_worker_settling(
+    task_id: str,
+    worker_id: str,
+    *,
+    reason: str = "",
+) -> dict[str, Any]:
+    """把 Worker 在 task_worker_controls 中的状态置为 settling。"""
+    timestamp = now_iso()
+    run_row = fetch_one(
+        "SELECT id FROM agent_runs WHERE id = ? AND task_id = ?",
+        (worker_id, task_id),
+    )
+    if run_row is None:
+        return {
+            "id": "",
+            "task_id": task_id,
+            "worker_id": worker_id,
+            "kind": "stop",
+            "status": "settling",
+            "message": reason[:2000],
+        }
+    existing = fetch_one(
+        """
+        SELECT * FROM task_worker_controls
+        WHERE task_id = ? AND worker_id = ? AND status = 'settling'
+        ORDER BY created_at DESC, id DESC LIMIT 1
+        """,
+        (task_id, worker_id),
+    )
+    if existing:
+        execute(
+            "UPDATE task_worker_controls SET message = ? WHERE id = ?",
+            (reason[:2000] or existing["message"], existing["id"]),
+        )
+        return fetch_one(
+            "SELECT * FROM task_worker_controls WHERE id = ?",
+            (existing["id"],),
+        ) or existing
+
+    pending = fetch_one(
+        """
+        SELECT * FROM task_worker_controls
+        WHERE task_id = ? AND worker_id = ? AND status = 'pending'
+        ORDER BY created_at DESC, id DESC LIMIT 1
+        """,
+        (task_id, worker_id),
+    )
+    if pending:
+        execute(
+            """
+            UPDATE task_worker_controls
+            SET status = 'settling', message = ?, processed_at = ?
+            WHERE id = ?
+            """,
+            (reason[:2000] or pending["message"], timestamp, pending["id"]),
+        )
+        return fetch_one(
+            "SELECT * FROM task_worker_controls WHERE id = ?",
+            (pending["id"],),
+        ) or {**pending, "status": "settling"}
+
+    control_id = new_id("wctl")
+    execute(
+        """
+        INSERT INTO task_worker_controls
+          (id, task_id, worker_id, kind, message, status, created_at, processed_at)
+        VALUES (?, ?, ?, 'stop', ?, 'settling', ?, ?)
+        """,
+        (control_id, task_id, worker_id, reason[:2000], timestamp, timestamp),
+    )
+    row = fetch_one(
+        "SELECT * FROM task_worker_controls WHERE id = ?",
+        (control_id,),
+    )
+    if row is None:
+        raise RuntimeError("写入 Worker settling 状态失败")
+    return row
+
+
+def get_worker_settling(
+    task_id: str,
+    worker_id: str,
+) -> dict[str, Any] | None:
+    if not task_id or not worker_id:
+        return None
+    return fetch_one(
+        """
+        SELECT * FROM task_worker_controls
+        WHERE task_id = ? AND worker_id = ? AND status = 'settling'
+        ORDER BY created_at DESC, id DESC LIMIT 1
+        """,
+        (task_id, worker_id),
+    )
+
+
+def finish_worker_settling(worker_id: str, *, status: str = "executed") -> None:
+    if not worker_id:
+        return
+    execute(
+        """
+        UPDATE task_worker_controls
+        SET status = ?, processed_at = ?
+        WHERE worker_id = ? AND status = 'settling'
+        """,
+        (status.lower(), now_iso(), worker_id),
+    )
+
+
+def merge_intent_metadata(intent_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+    """原子合并 runtime_intents.metadata_json，避免并发覆盖 requests_used。"""
+    with transaction() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(
+            "SELECT metadata_json FROM runtime_intents WHERE id = ?",
+            (intent_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"runtime intent 不存在：{intent_id}")
+        metadata = json.loads(row["metadata_json"] or "{}")
+        metadata.update(patch)
+        connection.execute(
+            "UPDATE runtime_intents SET metadata_json = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(metadata, ensure_ascii=False), now_iso(), intent_id),
+        )
+        return metadata
+
+
+def reserve_intent_tool_call(intent_id: str, max_turns: int = 25) -> tuple[bool, int, int]:
+    """原子预占一次工具动作配额，返回 (是否放行, 已用, 上限)。"""
+    cap = max(1, int(max_turns or 25))
+    with transaction() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(
+            "SELECT metadata_json FROM runtime_intents WHERE id = ?",
+            (intent_id,),
+        ).fetchone()
+        if row is None:
+            return False, 0, cap
+        metadata = json.loads(row["metadata_json"] or "{}")
+        used = max(0, int(metadata.get("tool_calls_used") or 0))
+        if used >= cap:
+            return False, used, cap
+        used += 1
+        metadata["tool_calls_used"] = used
+        connection.execute(
+            "UPDATE runtime_intents SET metadata_json = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(metadata, ensure_ascii=False), now_iso(), intent_id),
+        )
+        return True, used, cap
+
+
+def reserve_intent_requests(
+    intent_id: str,
+    count: int = 1,
+) -> tuple[bool, int, int]:
+    """原子预占 Intent 的 HTTP 请求预算，返回 (是否放行, 已用, 上限)。"""
+    if count < 0:
+        return False, 0, 0
+    with transaction() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(
+            "SELECT metadata_json FROM runtime_intents WHERE id = ?",
+            (intent_id,),
+        ).fetchone()
+        if row is None:
+            return False, 0, 0
+        metadata = json.loads(row["metadata_json"] or "{}")
+        max_requests = max(1, min(int(metadata.get("max_requests") or 80), 80))
+        used = max(0, int(metadata.get("requests_used") or 0))
+        if (count == 0 and used >= max_requests) or (count > 0 and used + count > max_requests):
+            return False, used, max_requests
+        used += count
+        metadata["requests_used"] = used
+        connection.execute(
+            "UPDATE runtime_intents SET metadata_json = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(metadata, ensure_ascii=False), now_iso(), intent_id),
+        )
+        return True, used, max_requests
+
+
+def add_payload_repeat_guard(
+    task_id: str,
+    worker_id: str,
+    repeat_key: str,
+    response_sig: str,
+) -> int:
+    """记录一次响应并返回该 payload 当前连续相同响应的次数（原子）。"""
+    timestamp = now_iso()
+    with transaction() as connection:
+        connection.execute(
+            """
+            INSERT INTO payload_repeat_guard
+              (task_id, worker_id, repeat_key, response_sig, consecutive_count, updated_at)
+            VALUES (?, ?, ?, ?, 1, ?)
+            ON CONFLICT(task_id, worker_id, repeat_key) DO UPDATE SET
+              response_sig = excluded.response_sig,
+              consecutive_count = CASE
+                WHEN payload_repeat_guard.response_sig = excluded.response_sig
+                THEN payload_repeat_guard.consecutive_count + 1
+                ELSE 1
+              END,
+              updated_at = excluded.updated_at
+            """,
+            (task_id, worker_id, repeat_key, response_sig, timestamp),
+        )
+        row = connection.execute(
+            """
+            SELECT consecutive_count FROM payload_repeat_guard
+            WHERE task_id = ? AND worker_id = ? AND repeat_key = ?
+            """,
+            (task_id, worker_id, repeat_key),
+        ).fetchone()
+        return int(row["consecutive_count"]) if row else 1
+
+
+def payload_repeat_count(
+    task_id: str,
+    worker_id: str,
+    repeat_key: str,
+) -> int:
+    row = fetch_one(
+        """
+        SELECT consecutive_count FROM payload_repeat_guard
+        WHERE task_id = ? AND worker_id = ? AND repeat_key = ?
+        """,
+        (task_id, worker_id, repeat_key),
+    )
+    return int(row["consecutive_count"]) if row else 0
+
+
 def save_task_checkpoint(
     task_id: str,
     *,

@@ -39,6 +39,7 @@ from .source_store import (
 )
 from .task_control_store import (
     add_blackboard_entry,
+    add_payload_repeat_guard,
     add_task_qa_message,
     add_task_steering,
     add_worker_control,
@@ -47,19 +48,27 @@ from .task_control_store import (
     close_pending_operator_questions,
     close_pending_task_steering,
     create_operator_question,
+    finish_worker_settling,
+    merge_intent_metadata,
     get_operator_question,
+    get_worker_settling,
     list_operator_questions,
     list_task_checkpoints,
     list_task_qa_messages,
     list_task_steering,
     list_worker_controls,
+    mark_worker_settling,
+    payload_repeat_count,
     process_worker_controls,
+    reserve_intent_requests,
+    reserve_intent_tool_call,
     save_task_checkpoint,
 )
 
 
 __all__ = [
     "add_blackboard_entry",
+    "add_payload_repeat_guard",
     "add_task_qa_message",
     "add_task_steering",
     "add_worker_control",
@@ -71,10 +80,13 @@ __all__ = [
     "create_operator_question",
     "create_source_record",
     "delete_auth_profile",
+    "finish_worker_settling",
+    "merge_intent_metadata",
     "get_auth_profile",
     "get_auth_profile_secret",
     "get_operator_question",
     "get_source",
+    "get_worker_settling",
     "list_auth_profiles",
     "list_operator_questions",
     "list_sources",
@@ -82,7 +94,11 @@ __all__ = [
     "list_task_qa_messages",
     "list_task_steering",
     "list_worker_controls",
+    "mark_worker_settling",
+    "payload_repeat_count",
     "process_worker_controls",
+    "reserve_intent_requests",
+    "reserve_intent_tool_call",
     "save_task_checkpoint",
 ]
 
@@ -2911,7 +2927,10 @@ def list_runtime_intents(
     return [_decode_runtime_intent(row) for row in rows]
 
 
-def claim_runtime_intent(task_id: str) -> dict[str, Any] | None:
+def claim_runtime_intent(
+    task_id: str,
+    worker_id: str | None = None,
+) -> dict[str, Any] | None:
     timestamp = now_iso()
     with transaction() as connection:
         connection.execute("BEGIN IMMEDIATE")
@@ -2929,16 +2948,45 @@ def claim_runtime_intent(task_id: str) -> dict[str, Any] | None:
         connection.execute(
             """
             UPDATE runtime_intents
-            SET status = 'RUNNING', started_at = COALESCE(started_at, ?), updated_at = ?
+            SET status = 'RUNNING', started_at = COALESCE(started_at, ?), updated_at = ?,
+                worker_id = COALESCE(?, worker_id)
             WHERE id = ? AND status = 'PENDING'
             """,
-            (timestamp, timestamp, row["id"]),
+            (timestamp, timestamp, worker_id, row["id"]),
         )
         claimed = dict(row)
         claimed["status"] = "RUNNING"
         claimed["started_at"] = claimed["started_at"] or timestamp
         claimed["updated_at"] = timestamp
+        if worker_id:
+            claimed["worker_id"] = worker_id
         return _decode_runtime_intent(claimed)
+
+
+def claim_specific_runtime_intent(
+    task_id: str,
+    intent_id: str,
+    worker_id: str,
+) -> dict[str, Any] | None:
+    timestamp = now_iso()
+    with transaction() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        cursor = connection.execute(
+            """
+            UPDATE runtime_intents
+            SET status = 'RUNNING', started_at = COALESCE(started_at, ?),
+                updated_at = ?, worker_id = ?
+            WHERE id = ? AND task_id = ? AND status = 'PENDING'
+            """,
+            (timestamp, timestamp, worker_id, intent_id, task_id),
+        )
+        if cursor.rowcount == 0:
+            return None
+        row = connection.execute(
+            "SELECT * FROM runtime_intents WHERE id = ?",
+            (intent_id,),
+        ).fetchone()
+        return _decode_runtime_intent(dict(row)) if row else None
 
 
 def update_runtime_intent(

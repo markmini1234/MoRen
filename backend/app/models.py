@@ -66,6 +66,10 @@ class TaskCreate(BaseModel):
     path_recon_enabled: bool | None = None
     auth_profile_ids: list[str] = Field(default_factory=list, max_length=4)
     budget: TaskBudget = Field(default_factory=TaskBudget)
+    worker_count: int | None = Field(default=None, ge=1, le=4)
+    codex_planner_model: str | None = Field(default=None, max_length=200)
+    codex_worker_model: str | None = Field(default=None, max_length=200)
+    codex_orchestration: Literal["intent", "legacy"] | None = None
 
     @field_validator("prompt")
     @classmethod
