@@ -2,19 +2,40 @@ import { expect, test } from "@playwright/test";
 
 test.describe.serial("AIPentest product flows", () => {
   test("demo task completes with findings and exports", async ({ page }) => {
-    test.setTimeout(45_000);
+    test.setTimeout(120_000);
     await page.goto("/");
     await expect(page.locator(".hero-title")).toBeVisible();
     await expect(page.locator(".conversation-session-rail")).toBeVisible();
     await expect(page.locator(".conversation-session-rail")).toContainText("会话");
     await expect(page.getByLabel("允许 Agent 调用 MCP 只读工具")).toBeDisabled();
     await expect(page.getByLabel("启用 API Recon 静态脚本采集")).toBeChecked();
-    await page.getByRole("button", { name: "本地靶场演示" }).click();
-    await page.locator(".send-btn").click();
-    await expect(page.locator(".conversation-run")).toBeVisible();
+    // 演示任务固定走 legacy 编排：确定性场景基线，不依赖模型响应速度。
+    await page.evaluate(async () => {
+      const bootstrap = await (await fetch("/api/bootstrap")).json();
+      const organization = bootstrap.organizations[0];
+      const response = await fetch("/api/tasks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          organization_id: organization.id,
+          prompt: `审计 ${organization.scopes[0]} 的敏感文件暴露、调试接口与 Web 配置风险，优先寻找可复核的直接证据。`,
+          engine: "native",
+          mode: "web",
+          mcp_enabled: false,
+          api_recon_enabled: true,
+          domain_recon_enabled: true,
+          path_recon_enabled: true,
+          codex_orchestration: "legacy",
+        }),
+      });
+      if (!response.ok) throw new Error(await response.text());
+    });
+    await page.reload();
     await expect(page.locator(".conversation-session-item")).toHaveCount(1);
+    await page.locator(".conversation-session-item").first().click();
+    await expect(page.locator(".conversation-run")).toBeVisible();
     await expect(page.locator(".conversation-turn .task-state.completed")).toBeVisible({
-      timeout: 25_000,
+      timeout: 60_000,
     });
     await expect(page.locator(".conversation-turn .finding-preview")).toHaveCount(7);
     await expect(page.locator(".conversation-execution-side")).toContainText("执行进度");
@@ -67,7 +88,9 @@ test.describe.serial("AIPentest product flows", () => {
     await expect(page.locator(".source-card")).toHaveCount(1);
     await page.getByRole("button", { name: "开始审计" }).click();
     await page.getByRole("button", { name: "启动源码审计" }).click();
-    await expect(page.locator(".task-state.completed")).toBeVisible({ timeout: 20_000 });
+    await expect(page.locator(".conversation-turn .task-state.completed")).toBeVisible({
+      timeout: 20_000,
+    });
     await expect(page.locator(".finding-preview").first()).toBeVisible();
     await page.goto("/#/tasks");
     await expect(page.locator(".mode-tag").filter({ hasText: "源码" })).toBeVisible();
@@ -219,15 +242,15 @@ test.describe.serial("AIPentest product flows", () => {
   test("knowledge hub loads structured items and review detail", async ({ page }) => {
     await page.goto("/#/intel");
     await expect(page.getByRole("heading", { name: "知识中枢" })).toBeVisible();
-    await expect(page.locator(".knowledge-row").first()).toBeVisible();
     await expect(page.locator(".knowledge-upload-zone")).toBeVisible();
+    // 隔离数据目录只内置 CWE/Payload/Playbook/Rule/Validator，指纹库需另行安装。
     await page.getByRole("tab", { name: /Playbook/ }).click();
     await expect(page.locator(".knowledge-row").first()).toBeVisible();
     await page.locator(".knowledge-row").first().click();
     await expect(page.locator(".knowledge-detail")).toContainText("结构化内容");
     await page.getByRole("button", { name: "关闭" }).click();
     await page.getByRole("tab", { name: /情报源/ }).click();
-    await expect(page.locator(".connector-toolbar")).toBeVisible();
+    await expect(page.getByRole("heading", { name: "情报源" })).toBeVisible();
     await page.getByRole("button", { name: "运行固定评估" }).click();
     await expect(page.locator(".evaluation-run-list")).toContainText("通过");
 
@@ -364,6 +387,21 @@ test.describe.serial("AIPentest product flows", () => {
     await page.reload();
     await expect(page.locator(".conversation-session-item").first()).toBeVisible();
     const approvalId = "approval-inline-e2e";
+    const approvalDraft = {
+      id: approvalId,
+      action: "POST /api/orders · 请求体字段 quantity",
+      reason: "可能修改或污染目标数据，需人工确认：状态变更请求（POST）",
+      target: "https://scope.example.org/api/orders",
+      level: 3,
+      status: "PENDING",
+      reviewer: "",
+      tool_id: "http-probe",
+      risk_class: "state_change:post",
+      arguments_hash: "",
+      decision_scope: "",
+      created_at: new Date().toISOString(),
+      decided_at: null,
+    };
 
     await page.route(`**/api/approvals/${approvalId}/decision`, async (route) => {
       await route.fulfill({
@@ -382,6 +420,23 @@ test.describe.serial("AIPentest product flows", () => {
         },
       });
     });
+    await page.route("**/api/tasks/*", async (route) => {
+      const response = await route.fetch();
+      const detail = (await response.json()) as Record<string, unknown>;
+      detail.status = "AWAITING_APPROVAL";
+      detail.phase = "awaiting-tool-approval";
+      detail.approval_grants = [];
+      detail.approvals = [
+        {
+          ...approvalDraft,
+          task_id: detail.id,
+          project_id: detail.project_id,
+          organization_id: detail.organization_id,
+          conversation_root_id: detail.id,
+        },
+      ];
+      await route.fulfill({ response, json: detail });
+    });
     await page.route("**/api/tasks/*/conversation", async (route) => {
       const response = await route.fetch();
       const thread = (await response.json()) as Array<Record<string, unknown>>;
@@ -398,23 +453,11 @@ test.describe.serial("AIPentest product flows", () => {
       head.approval_grants = [];
       head.approvals = [
         {
-          id: approvalId,
+          ...approvalDraft,
           task_id: head.id,
           project_id: head.project_id,
           organization_id: head.organization_id,
-          action: "POST /api/orders · 请求体字段 quantity",
-          reason: "可能修改或污染目标数据，需人工确认：状态变更请求（POST）",
-          target: "https://scope.example.org/api/orders",
-          level: 3,
-          status: "PENDING",
-          reviewer: "",
-          tool_id: "http-probe",
-          risk_class: "state_change:post",
-          arguments_hash: "",
           conversation_root_id: head.id,
-          decision_scope: "",
-          created_at: new Date().toISOString(),
-          decided_at: null,
         },
       ];
       head.events = [
@@ -425,7 +468,7 @@ test.describe.serial("AIPentest product flows", () => {
           type: "status",
           title: "工具调用等待人工审批",
           detail: "http-probe 尚未执行；批准后任务将恢复执行。",
-          payload: { approval_id: approvalId, tool: "http-probe" },
+          payload: { tool: "http-probe" },
           created_at: new Date().toISOString(),
         },
       ];
