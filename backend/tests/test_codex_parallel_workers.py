@@ -117,7 +117,7 @@ def test_run_codex_agent_runs_four_domain_workers_in_parallel(
         "pipeline_model_endpoints",
         lambda pipeline: [{"method": "GET", "path": "/rest/user/login"}],
     )
-    monkeypatch.setattr(orch, "seed_surface_intents", lambda *args, **kwargs: None)
+    monkeypatch.setattr(orch, "record_surface_anchors", lambda *args, **kwargs: None)
     monkeypatch.setattr(orch, "add_coverage_entry", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         orch, "_write_domain_surface_coverage", lambda *args, **kwargs: None
@@ -231,7 +231,7 @@ def test_parallel_worker_timeout_is_governed_and_recovered(
         "pipeline_model_endpoints",
         lambda pipeline: [{"method": "GET", "path": "/rest/user/login"}],
     )
-    monkeypatch.setattr(orch, "seed_surface_intents", lambda *args, **kwargs: None)
+    monkeypatch.setattr(orch, "record_surface_anchors", lambda *args, **kwargs: None)
     monkeypatch.setattr(orch, "add_coverage_entry", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         orch, "_write_domain_surface_coverage", lambda *args, **kwargs: None

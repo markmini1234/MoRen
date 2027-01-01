@@ -23,6 +23,8 @@ from urllib.parse import parse_qsl, urlsplit
 import httpx
 
 from ..config import config
+from ..knowledge_query import KnowledgeQuerySpec
+from ..knowledge_router import resolve_stage_knowledge
 from ..scope import target_is_authorized
 from ..store import (
     add_event,
@@ -402,6 +404,44 @@ def _fp_params(fp: str) -> set[str]:
     return {p.strip().lower() for p in part.split(",") if p.strip()}
 
 
+_BUDGET_HEAVY_FAMILIES = {"sqli", "ssti", "xxe", "cmdi", "nosql", "race", "mass_assignment"}
+_BUDGET_LIGHT_FAMILIES = {"exposure", "redirect", "sca"}
+
+
+def estimate_intent_budget(
+    *,
+    method_hint: str,
+    parameters: list[str],
+    vuln_type: str,
+    cwe: str,
+    priority: int,
+    budget_cap: int,
+) -> tuple[int, int]:
+    """按意图复杂度给出 (budget_seconds, max_requests)，替代固定 360 秒一刀切。"""
+    family = classify_vuln_family(vuln_type=vuln_type, cwe=cwe)
+    seconds = 180
+    requests = 18
+    if method_hint.upper() in {"POST", "PUT", "PATCH", "DELETE"}:
+        seconds += 120
+        requests += 10
+    parameter_bonus = min(len(parameters), 6)
+    seconds += parameter_bonus * 20
+    requests += parameter_bonus * 2
+    if family in _BUDGET_HEAVY_FAMILIES:
+        seconds += 120
+        requests += 12
+    elif family in _BUDGET_LIGHT_FAMILIES:
+        seconds -= 60
+        requests -= 6
+    if priority >= 80:
+        seconds += 60
+        requests += 6
+    return (
+        max(120, min(seconds, budget_cap)),
+        max(12, min(requests, MAX_INTENT_REQUESTS)),
+    )
+
+
 def filter_new_intents(
     task: dict[str, Any],
     raw_intents: list[dict[str, Any]],
@@ -456,21 +496,11 @@ def filter_new_intents(
         except ValueError as exc:
             rejected.append({"title": title or target_endpoint[:60], "reason": str(exc)})
             continue
-        try:
-            budget_seconds = int(raw.get("budget_seconds") or DEFAULT_INTENT_BUDGET_SECONDS)
-        except (TypeError, ValueError):
-            budget_seconds = DEFAULT_INTENT_BUDGET_SECONDS
         task_budget_cap = int(
             (task.get("task_config") or {}).get("codex_intent_max_budget_seconds")
             or MAX_INTENT_BUDGET_SECONDS
         )
         budget_cap = max(30, min(task_budget_cap, MAX_INTENT_BUDGET_SECONDS))
-        budget_seconds = max(min(60, budget_cap), min(budget_seconds, budget_cap))
-        try:
-            max_requests = int(raw.get("max_requests") or DEFAULT_INTENT_REQUESTS)
-        except (TypeError, ValueError):
-            max_requests = DEFAULT_INTENT_REQUESTS
-        max_requests = max(1, min(max_requests, MAX_INTENT_REQUESTS))
         try:
             priority = int(raw.get("priority") or 50)
         except (TypeError, ValueError):
@@ -481,6 +511,24 @@ def filter_new_intents(
             for p in (raw.get("parameters") or [])
             if isinstance(p, str) and p.strip()
         ][:10]
+        estimated_seconds, estimated_requests = estimate_intent_budget(
+            method_hint=method_hint,
+            parameters=parameters,
+            vuln_type=str(raw.get("vuln_type") or ""),
+            cwe=str(raw.get("cwe") or ""),
+            priority=priority,
+            budget_cap=budget_cap,
+        )
+        try:
+            budget_seconds = int(raw.get("budget_seconds") or estimated_seconds)
+        except (TypeError, ValueError):
+            budget_seconds = estimated_seconds
+        budget_seconds = max(min(60, budget_cap), min(budget_seconds, budget_cap))
+        try:
+            max_requests = int(raw.get("max_requests") or estimated_requests)
+        except (TypeError, ValueError):
+            max_requests = estimated_requests
+        max_requests = max(1, min(max_requests, MAX_INTENT_REQUESTS))
         parent_ids = [
             str(pid).strip()
             for pid in (raw.get("parent_fact_ids") or [])
@@ -545,6 +593,15 @@ def filter_new_intents(
     return accepted, rejected
 
 
+def _intent_path_cwe_key(path: str, cwe: str, vuln_type: str) -> tuple[str, str]:
+    """创建期去重键：(path, cwe)；cwe 缺失时退回漏洞族，避免同端点同族反复派发。"""
+    family = str(cwe or "").strip() or str(vuln_type or "").strip()
+    return (
+        str(path or "").split("?", 1)[0].strip().lower(),
+        family.upper(),
+    )
+
+
 def persist_planner_intents(
     task_id: str,
     specs: list[dict[str, Any]],
@@ -564,8 +621,27 @@ def persist_planner_intents(
             status="open",
         )
         graph_nodes.add(goal_node_id)
+    seen_path_cwe = {
+        key
+        for key in (
+            _intent_path_cwe_key(
+                str((intent.get("paths") or [""])[0]),
+                str((intent.get("metadata") or {}).get("cwe") or ""),
+                str((intent.get("metadata") or {}).get("vuln_type") or ""),
+            )
+            for intent in list_runtime_intents(task_id, limit=1000)
+        )
+        if key[1]
+    }
     created: list[dict[str, Any]] = []
     for spec in specs:
+        path_cwe = _intent_path_cwe_key(
+            str(spec.get("path_only") or ""),
+            str(spec.get("cwe") or ""),
+            str(spec.get("vuln_type") or ""),
+        )
+        if path_cwe[1] and path_cwe in seen_path_cwe:
+            continue
         idempotency_key = f"intentfp:{hashlib.sha256(spec['semantic_fingerprint'].encode()).hexdigest()[:32]}"
         existing = [
             row
@@ -574,6 +650,7 @@ def persist_planner_intents(
         ]
         if existing:
             continue
+        seen_path_cwe.add(path_cwe)
         normalized_parents: list[str] = []
         for pid in spec.get("parent_fact_ids") or []:
             node_id = pid if pid.startswith(("fact:", "intent:", "finding:", "goal:", "checkpoint:", "hint:")) else f"fact:{pid}"
@@ -787,8 +864,9 @@ def build_planner_prompt(context: dict[str, Any]) -> str:
         "  · target_endpoint：授权范围内的站内路径（可带查询串），如 \"/rest/products/search?q=test\"，"
         "严禁在这里写 HTTP 方法或描述句，严禁越出 Scope；\n"
         "  · method_hint：HTTP 方法枚举之一（GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS），禁止写自然语言；\n"
-        "  · success_criteria：可客观验证的成功判据；priority(1-100)；budget_seconds(60-900，单点假设建议 240-480，"
-        "避免 60-90 秒连工具加载都不够)；max_requests(1-80，建议 20-50)；\n"
+        "  · success_criteria：可客观验证的成功判据；priority(1-100)；budget_seconds 与 max_requests 可省略——"
+        "省略时由代码按方法/参数数量/漏洞族自动分配（120-900 秒）；只有在确有把握时才显式指定"
+        "（budget_seconds 60-900，max_requests 1-80）；\n"
         "  · vuln_type：漏洞族名称（如 sqli/xss/ssrf/idor/auth/ssti/xxe/cmdi/upload/traversal/race/exposure 等）；\n"
         "  · cwe：如 CWE-89，未知则空字符串；parameters：目标参数名数组（无则空数组）；"
         "parent_fact_ids：依据的 Fact 节点 id 数组（无则空数组）。\n"
@@ -843,6 +921,42 @@ def parse_planner_reply(reply: str) -> dict[str, Any]:
     }
 
 
+def _intent_knowledge_lines(meta: dict[str, Any]) -> list[str]:
+    """按 intent 的 CWE 自动召回 payload 类知识，拼进 worker prompt。"""
+    cwe = str(meta.get("cwe") or "").strip().upper()
+    if not cwe:
+        return []
+    text = str(meta.get("title") or meta.get("hypothesis") or "")
+    resolved = resolve_stage_knowledge(
+        role_id="vulnerability_research",
+        stage_id="research",
+        cwe=cwe,
+        text=text,
+        limit=5,
+        queries=(
+            KnowledgeQuerySpec(cwe=cwe, text=text, limit=5, domains=("payload",)),
+        ),
+    )
+    items = list(resolved.get("items") or [])[:5]
+    lines = ["", f"===== 知识召回（{cwe}，本地知识库，按条目 id 可追溯） ====="]
+    if not items:
+        lines.append(
+            "本地知识库未命中该 CWE 的载荷条目（状态 "
+            f"{resolved.get('status')}）；按 CWE 原理自构造 payload，不要因此停下。"
+        )
+        return lines
+    lines.append("命中条目（改写成本目标请求后再验证，不要照抄）：")
+    for item in items:
+        payload = str(item.get("payload_excerpt") or "").strip()
+        lines.append(
+            f"- [{item.get('id')}] {str(item.get('title') or '')[:120]}"
+            f"（来源 {item.get('source_id') or item.get('kind')}）："
+            f"{str(item.get('summary') or '')[:240]}"
+            + (f" | 载荷片段：{payload[:400]}" if payload else "")
+        )
+    return lines
+
+
 def build_intent_worker_prompt(
     task: dict[str, Any],
     intent: dict[str, Any],
@@ -872,6 +986,7 @@ def build_intent_worker_prompt(
         f"建议参数：{json.dumps(meta.get('parameters') or [], ensure_ascii=False)}",
         f"关联 CWE：{meta.get('cwe') or '未指定'}",
         f"硬预算：最多 {budget_seconds} 秒、最多 {max_requests} 个 HTTP 请求、最多 {MAX_INTENT_TURNS} 次工具调用/模型动作回合（先到先停，代码强制）。",
+        *_intent_knowledge_lines(meta),
         "",
         "===== 自由干活规则 =====",
         "你只需完成这一条意图。初次受阻不代表已探透——你的职责是围绕这条意图**穷尽合理的绕过手段**"

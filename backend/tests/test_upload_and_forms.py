@@ -359,7 +359,7 @@ def test_api_recon_extracts_upload_forms(monkeypatch) -> None:
         b"</form></body></html>"
     )
 
-    async def fake_fetch(client, url, scopes, *, limit):
+    async def fake_fetch(client, url, scopes, *, limit, on_page=None):
         return 200, {"content-type": "text/html"}, html
 
     monkeypatch.setattr(api_recon, "_fetch_limited", fake_fetch)

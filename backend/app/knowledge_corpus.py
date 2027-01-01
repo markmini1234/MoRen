@@ -14,6 +14,8 @@ import re
 import sqlite3
 from typing import Any
 
+from .knowledge_tagging import infer_cwe
+
 SOURCE_ID = "source_security_corpus"
 DOCUMENT_ID = "document_security_corpus_v1"
 SEED_TIMESTAMP = "2026-12-21T00:00:00.000+00:00"
@@ -277,7 +279,7 @@ def seed_security_corpus(connection: sqlite3.Connection) -> None:
                 item["title"],
                 item["summary"],
                 item.get("severity", ""),
-                item.get("cwe", ""),
+                item.get("cwe") or infer_cwe(item["title"], item["summary"], snapshot),
                 SOURCE_ID,
                 DOCUMENT_ID,
                 content_hash,

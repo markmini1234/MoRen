@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import re
+import time
 from collections.abc import Iterable
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import parse_qsl, urljoin, urlsplit
 
 import httpx
 
 from .agent.js_analysis import analyze_javascript
+from .agent.scanner import FetchedPage
 from .openapi_spec import SpecParseError, extract_openapi_operations
 from .scope import target_is_authorized, validate_safe_path
 from .upload_forms import (
@@ -808,26 +811,50 @@ async def _fetch_limited(
     scopes: list[str],
     *,
     limit: int,
+    on_page: Callable[[FetchedPage], None] | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
     if not target_is_authorized(url, scopes):
         raise ValueError(f"API Recon 请求越过授权边界：{url}")
+    started = time.monotonic()
+    truncated = False
     try:
         async with client.stream("GET", url) as response:
             body = bytearray()
             async for chunk in response.aiter_bytes():
                 remaining = limit - len(body)
                 if remaining <= 0:
+                    truncated = True
                     break
                 body.extend(chunk[:remaining])
                 if len(chunk) >= remaining:
+                    truncated = True
                     break
-            return (
-                response.status_code,
-                {name.lower(): value for name, value in response.headers.items()},
-                bytes(body),
-            )
+            status = response.status_code
+            response_headers = {
+                name.lower(): value for name, value in response.headers.items()
+            }
     except httpx.InvalidURL as exc:
         raise ValueError(f"请求 URL 无效：{url}") from exc
+    response_body = bytes(body)
+    if on_page is not None:
+        on_page(
+            FetchedPage(
+                path=urlsplit(url).path or "/",
+                url=url,
+                status=status,
+                headers=response_headers,
+                set_cookies=[],
+                content_type=response_headers.get("content-type", "")
+                .split(";", 1)[0]
+                .strip()
+                .lower(),
+                body=response_body,
+                truncated=truncated,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                method="GET",
+            )
+        )
+    return status, response_headers, response_body
 
 
 async def run_static_api_recon(
@@ -836,6 +863,7 @@ async def run_static_api_recon(
     *,
     max_requests: int = 6,
     headers: dict[str, str] | None = None,
+    on_page: Callable[[FetchedPage], None] | None = None,
 ) -> dict[str, Any]:
     if max_requests < 1:
         raise ValueError("API Recon 请求预算不足")
@@ -875,6 +903,7 @@ async def run_static_api_recon(
             target,
             scopes,
             limit=MAX_SCRIPT_BYTES,
+            on_page=on_page,
         )
         requests_made += 1
         page_url = target
@@ -891,6 +920,7 @@ async def run_static_api_recon(
                     next_url,
                     scopes,
                     limit=MAX_SCRIPT_BYTES,
+                    on_page=on_page,
                 )
                 requests_made += 1
                 page_url = next_url
@@ -952,6 +982,7 @@ async def run_static_api_recon(
                     script_url,
                     scopes,
                     limit=MAX_SCRIPT_BYTES,
+                    on_page=on_page,
                 )
             except (httpx.HTTPError, OSError, ValueError) as exc:
                 skipped_scripts += 1
@@ -1025,6 +1056,7 @@ async def run_static_api_recon(
                     openapi_url,
                     scopes,
                     limit=MAX_SCRIPT_BYTES,
+                    on_page=on_page,
                 )
             except (httpx.HTTPError, OSError, ValueError) as exc:
                 limitations.append(f"OpenAPI 文档采集失败：{openapi_url}（{exc}）")

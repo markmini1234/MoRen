@@ -7,7 +7,7 @@ from typing import Any
 import httpx
 
 from .agent.browser_probe import browser_probe_available, run_browser_recon
-from .agent.scanner import run_recon
+from .agent.scanner import FetchedPage, record_page_traffic, run_recon
 from .target_contract import build_target_contract
 from .upload_forms import extract_upload_forms, merge_upload_forms
 from .api_recon import run_static_api_recon
@@ -262,8 +262,13 @@ async def run_recon_pipeline(
         "mode": "recon_pipeline",
         "auth_sessions": auth_profiles,
     }
+    recon_traffic = {"tool_id": "recon", "recorded": 0}
 
-    base = await run_recon(target, scopes)
+    def record_recon_page(page: FetchedPage) -> None:
+        record_page_traffic(task, tool_id="recon", page=page)
+        recon_traffic["recorded"] += 1
+
+    base = await run_recon(target, scopes, on_page=record_recon_page)
     base_waf = detect_waf(
         int(getattr(base.base, "status", 0) or 0),
         getattr(base.base, "headers", {}) or {},
@@ -279,7 +284,12 @@ async def run_recon_pipeline(
     auth_base_surface: dict[str, Any] = {}
     if primary_headers:
         try:
-            auth_base = await run_recon(target, scopes, headers=primary_headers)
+            auth_base = await run_recon(
+                target,
+                scopes,
+                headers=primary_headers,
+                on_page=record_recon_page,
+            )
         except (httpx.HTTPError, RuntimeError, ValueError) as exc:
             limitations.append(f"认证态首页侦察失败：{exc}")
             auth_base_surface = {"enabled": True, "error": str(exc)[:300]}
@@ -306,6 +316,7 @@ async def run_recon_pipeline(
             target,
             scopes,
             max_requests=max_requests if max_requests > 0 else 40,
+            on_page=record_recon_page,
         )
     except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as exc:
         limitations.append(f"API Recon 失败：{exc}")
@@ -322,6 +333,7 @@ async def run_recon_pipeline(
                 scopes,
                 max_requests=min(30, max_requests) if max_requests > 0 else 24,
                 headers=primary_headers,
+                on_page=record_recon_page,
             )
             api_result = merge_api_recon_surfaces(api_result, auth_api)
         except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as exc:
@@ -392,6 +404,7 @@ async def run_recon_pipeline(
             known_paths={"/", "/robots.txt", *base.discovered_paths},
             seed_paths=list(api_result.get("endpoints") or []),
             headers=primary_headers,
+            on_page=record_recon_page,
         )
         discovered_paths = list(path_result.get("discovered_paths") or [])
         recon_pages = list(path_result.get("pages") or [])
@@ -535,6 +548,7 @@ async def run_recon_pipeline(
                 "base": auth_base_surface,
                 "api": api_result.get("auth_surface") or {},
             },
+            "recon_traffic": dict(recon_traffic),
         },
     )
     fingerprint_sync = sync_task_fingerprints_state(task_id)
@@ -572,6 +586,7 @@ async def run_recon_pipeline(
         **({"error": learning_error} if learning_error else {}),
     }
     coverage["limitations"] = list(dict.fromkeys(limitations))
+    coverage["recon_traffic"] = recon_traffic
     update_task(task_id, coverage=coverage)
     task["coverage"] = coverage
     build_task_graph(task_id)

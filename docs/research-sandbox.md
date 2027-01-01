@@ -36,6 +36,8 @@ docker build -t aipentest/sandbox:payload docker/sandbox
 
 可通过 `AIPENTEST_SANDBOX_IMAGE` 指定包含编译器、反编译工具或语言运行时的自定义镜像。平台不会自动拉取镜像；Docker 或镜像缺失时会返回明确的 blocked 结果。
 
+任务启动时主控 Agent 会做一次沙箱预检（`sandbox_status()`，结果缓存 20 秒），把 `docker_installed / docker_running / image_ready / detail` 写成一条 `task_events`，事件标题为“沙箱预检通过”或“沙箱不可用”。预检不通过时 `sandbox_exec` / `sandbox_analyze` 会在审批与容器创建之前直接返回 `sandbox_unavailable=true` 和原因，不会拉起 Docker，也不会在 `tool_executions` 里留下失败记录。
+
 ## 审批与证据
 
 - `sandbox_exec` 使用 L3 工具门禁，审批哈希绑定命令正文和超时参数。

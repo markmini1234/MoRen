@@ -33,6 +33,7 @@ from ..agent.request_spec import (
 )
 from ..agent.request_policy import request_risk_signals
 from ..domain_probes import build_domain_probes
+from ..environment_status import sandbox_status
 from ..http_validation import materialize_probe_case
 from ..finding_dedupe import canonical_finding_fingerprint
 from ..knowledge_query import KnowledgeQuerySpec
@@ -710,6 +711,15 @@ def _tool_defs() -> list[dict[str, Any]]:
                     "totp": {"type": "string", "description": "可选：管理员登录所需的一次性验证码"},
                     "path": {"type": "string", "description": "可选：显式指定登录接口路径"},
                     "headers": {"type": "object", "description": "可选：附加请求头"},
+                    "credential_source": {
+                        "type": "string",
+                        "enum": ["guess", "discovered", "operator"],
+                        "default": "guess",
+                        "description": (
+                            "口令来源：guess=弱口令猜测（登录成功自动落 CWE-521 发现）；"
+                            "discovered=从目标泄露数据/配置中获得；operator=操作员提供"
+                        ),
+                    },
                 },
                 "required": ["username", "password"],
             },
@@ -1168,6 +1178,123 @@ def _source_snapshot_for_task(task: dict[str, Any]) -> Path | None:
     return snapshot
 
 
+def _sandbox_unavailable() -> dict[str, Any] | None:
+    """任务启动时的沙箱预检结果：不可用时直接给出原因，不创建容器、不写执行台账。"""
+    status = sandbox_status()
+    if status["image_ready"]:
+        return None
+    return {
+        "blocked": True,
+        "sandbox_unavailable": True,
+        "reason": (
+            f"{status['detail']}任务启动预检已标记沙箱不可用，本次调用未启动容器；"
+            "请改用 probe / probe_batch / verify_spec / browser_verify 等非沙箱工具。"
+        ),
+    }
+
+
+def _mask_password(password: str) -> str:
+    if not password:
+        return ""
+    return f"{password[0]}{'*' * (len(password) - 1)}"
+
+
+def _record_guess_credential_finding(
+    task: dict[str, Any],
+    *,
+    username: str,
+    password: str,
+    login_path: str,
+    exchange: dict[str, Any],
+    intent_id: str = "",
+) -> dict[str, Any]:
+    """弱口令猜测登录成功后自动落一条 CWE-521 发现，证据绑定成功登录的 exchange。"""
+    evidence = {
+        "evidence_kind": "web",
+        "method": "POST",
+        "url": str(exchange.get("url") or ""),
+        "status": int(exchange.get("response_status") or 0),
+        "headers": {},
+        "verification": (
+            f"使用常见弱口令 {username}:{_mask_password(password)} 登录 {login_path} 成功，"
+            "目标返回可复用的会话令牌或 Cookie。"
+        ),
+        "traffic_exchange_id": str(exchange.get("id") or ""),
+        "credential": {
+            "username": username,
+            "password_masked": _mask_password(password),
+            "source": "guess",
+        },
+        "related_cwe": ["CWE-798"],
+        "engine": "codex",
+    }
+    if intent_id:
+        evidence["intent_id"] = intent_id
+    evidence["worker_id"] = _worker_id()
+    saved = upsert_finding(
+        task_id=str(task["id"]),
+        project_id=str(task["project_id"]),
+        organization_id=str(task["organization_id"]),
+        title=f"弱口令可直接登录：{username}"[:200],
+        severity="HIGH",
+        status="NEEDS_REVIEW",
+        category="credential",
+        cwe="CWE-521",
+        cve="",
+        asset=str(task["target"]),
+        endpoint=login_path,
+        evidence=evidence,
+        reproduction={
+            "steps": [
+                {
+                    "action": "弱口令登录",
+                    "method": "POST",
+                    "url": str(exchange.get("url") or ""),
+                    "body": {
+                        "username": username,
+                        "password": _mask_password(password),
+                    },
+                    "exchange_id": str(exchange.get("id") or ""),
+                }
+            ]
+        },
+        impact=(
+            "登录接口接受常见/默认弱口令，攻击者可直接获得该账号权限；"
+            "若为管理员账号，等同于目标后台失陷。"
+        ),
+        remediation=(
+            "强制口令复杂度与最小长度、禁用默认口令与常见弱口令、启用登录失败锁定与多因素认证，"
+            "并排查该账号近期登录记录。"
+        ),
+        source="Codex Agent",
+        fingerprint=canonical_finding_fingerprint(
+            str(task["target"]), f"弱口令可直接登录：{username}", login_path
+        ),
+    )
+    exchange_id = str(exchange.get("id") or "")
+    if exchange_id:
+        bind_finding_traffic(
+            saved["id"],
+            [{"exchange_id": exchange_id, "role": "verification", "note": "弱口令登录成功响应"}],
+        )
+    add_event(
+        str(task["id"]),
+        "tool",
+        "弱口令登录成功，已自动落库",
+        (
+            f"{username} 使用常见口令登录 {login_path} 成功；"
+            f"已登记 CWE-521 发现（finding {saved['id']}，exchange {exchange_id}）。"
+        ),
+        {
+            "tool": "login",
+            "finding_id": saved["id"],
+            "exchange_id": exchange_id,
+            "credential_source": "guess",
+        },
+    )
+    return saved
+
+
 def _sandbox_exec(task: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
     command = str(args.get("command") or "").strip()
     if not command:
@@ -1184,6 +1311,9 @@ def _sandbox_exec(task: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
             "blocked": True,
             "reason": f"timeout_seconds 必须在 1-{SANDBOX_MAX_TIMEOUT_SECONDS} 之间",
         }
+    unavailable = _sandbox_unavailable()
+    if unavailable is not None:
+        return unavailable
 
     tool_id = "sandbox-exec"
     risk_class = "sandbox:exec"
@@ -1440,6 +1570,9 @@ def _sandbox_analyze(
             "blocked": True,
             "reason": "sandbox_analyze 需要 exchange_id 或 path",
         }
+    unavailable = _sandbox_unavailable()
+    if unavailable is not None:
+        return unavailable
     artifact_bytes: bytes | None = None
     filename = "artifact.bin"
     source_snapshot: Path | None = None
@@ -2210,8 +2343,16 @@ def _waf_probe(task: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
         _persist_waf_probe(task, payload)
         return payload
     max_variants = min(max(int(args.get("max_variants") or 8), 1), 10)
-    variants = build_probe_variants(base_probe, max_variants=max_variants)
+    variants = build_probe_variants(
+        base_probe,
+        max_variants=max_variants,
+        vendor=base_detection.vendor,
+    )
     payload["variant_count"] = len(variants)
+    payload["variant_plan"] = {
+        "vendor": base_detection.vendor,
+        "names": [variant.name for variant in variants],
+    }
     rate_limit_hits = 0
     for variant in variants:
         result = _execute_probe_item(
@@ -2649,6 +2790,12 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         username = str(args.get("username", "") or "")
         password = str(args.get("password", "") or "")
         totp = str(args.get("totp", "") or "")
+        credential_source = str(args.get("credential_source") or "guess").strip().lower()
+        if credential_source not in {"guess", "discovered", "operator"}:
+            return {
+                "blocked": True,
+                "reason": "credential_source 只能是 guess / discovered / operator",
+            }
         explicit_path = str(args.get("path", "") or "").strip()
         login_headers: dict[str, str] = {}
         extra_headers = args.get("headers")
@@ -2673,6 +2820,7 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         )
         token = ""
         used_path = ""
+        success_exchange: dict[str, Any] | None = None
         cookies: dict[str, str] = {}
         last_status = 0
         last_body = ""
@@ -2739,7 +2887,7 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                         continue
                     last_status = resp.status_code
                     last_body = resp.text[:800]
-                    record_traffic_exchange(
+                    exchange = record_traffic_exchange(
                         task_id=task_id,
                         organization_id=task["organization_id"],
                         tool_id="codex",
@@ -2775,6 +2923,7 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     if token or (200 <= resp.status_code < 300 and resp_cookies):
                         used_path = login_path
                         cookies = resp_cookies
+                        success_exchange = exchange
                         break
                 if token or cookies:
                     break
@@ -2794,6 +2943,15 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             # 仅带 Authorization 会让 /rest/user/whoami 返回 {}、Password Hash 类无法触发。
             cookies.setdefault("token", token)
         session_id = _new_session(task, headers=session_headers, cookies=cookies)
+        if credential_source == "guess" and success_exchange is not None:
+            _record_guess_credential_finding(
+                task,
+                username=username,
+                password=password,
+                login_path=used_path or "/",
+                exchange=success_exchange,
+                intent_id=_intent_id(args),
+            )
         return {
             "got_token": bool(token),
             "session": session_id,

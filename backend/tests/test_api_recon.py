@@ -785,3 +785,30 @@ def test_javascript_inventory_drops_duplicate_slash_paths() -> None:
     assert "//" not in routes
     assert all(op["path"] != "//" for op in operations.values())
     assert "/api/orders" in endpoints
+
+
+async def test_fetch_limited_hands_every_response_to_traffic_recorder() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/html; charset=utf-8"},
+            content=b"<html>hi</html>",
+        )
+
+    pages: list[FetchedPage] = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        status, _, body = await api_recon._fetch_limited(
+            client,
+            "https://example.com/app.js",
+            ["https://example.com"],
+            limit=1024,
+            on_page=pages.append,
+        )
+
+    assert status == 200
+    assert body == b"<html>hi</html>"
+    assert len(pages) == 1
+    assert pages[0].url == "https://example.com/app.js"
+    assert pages[0].path == "/app.js"
+    assert pages[0].content_type == "text/html"
+    assert pages[0].truncated is False

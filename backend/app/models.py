@@ -364,6 +364,11 @@ class AttackEdgeReview(BaseModel):
     reviewer: str = Field(default="本地操作员", min_length=1, max_length=80)
 
 
+class AttackEdgeBulkDismiss(BaseModel):
+    reviewer: str = Field(default="本地操作员", min_length=1, max_length=80)
+    dry_run: bool = False
+
+
 class ApprovalDecision(BaseModel):
     approved: bool
     reviewer: str = Field(default="本地操作员", min_length=1, max_length=80)

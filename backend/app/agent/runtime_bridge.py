@@ -4,9 +4,10 @@ import hashlib
 from typing import Any, Iterable
 
 from ..store import (
-    create_runtime_intent,
+    add_exploration_edge,
     list_runtime_intents,
     update_runtime_intent,
+    upsert_exploration_node,
 )
 
 
@@ -17,50 +18,56 @@ def _normalize_path(value: str) -> str:
     return path if path.startswith("/") else f"/{path}"
 
 
-def seed_surface_intents(
+def record_surface_anchors(
     task_id: str,
     endpoints: Iterable[str],
     *,
     agent: str,
     source: str,
-) -> list[dict[str, Any]]:
-    """把 Agent Loop / Codex 看到的入口写成统一 runtime intent。
+) -> list[str]:
+    """把 Agent Loop / Codex 侦察到的入口写成探索图锚点，而不是可执行 Intent。
 
-    与 Native Planner 使用同一张 runtime_intents 表、同一份探索图，
-    因而三种引擎的结果可以互相看见、去重和恢复。
+    入口本身只是“可探测面”，不是可验证假设；派发成 Intent 最终只会被
+    finalize_surface_intents 批量标成 SKIPPED，把 intent 账本和预算都稀释掉。
+    真正的测试目标由 Planner 基于这些锚点给出 (path, cwe) 假设。
     """
-    created: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    goal_id = f"goal:{task_id}"
+    upsert_exploration_node(
+        task_id,
+        node_id=goal_id,
+        kind="goal",
+        title=f"任务目标 {task_id}",
+        payload={"task_id": task_id},
+        status="open",
+    )
+    anchors: list[str] = []
     for raw in endpoints:
         path = _normalize_path(raw)
-        if not path or path in seen:
+        if not path or path in anchors:
             continue
-        seen.add(path)
-        digest = hashlib.sha256(
-            f"{task_id}|{agent}|{path}".encode()
-        ).hexdigest()[:24]
-        created.append(
-            create_runtime_intent(
-                task_id,
-                agent=agent,
-                objective=f"探测入口 {path}",
-                paths=[path],
-                source=source,
-                priority=50,
-                idempotency_key=f"{source}:{digest}",
-                metadata={
-                    "parent_ids": [f"goal:{task_id}"],
-                    "requests": [
-                        {
-                            "method": "GET",
-                            "path": path,
-                            "purpose": f"{source} 入口探测",
-                        }
-                    ],
-                },
-            )
+        node_id = "fact:" + hashlib.sha256(f"{task_id}|{path}".encode()).hexdigest()[:20]
+        upsert_exploration_node(
+            task_id,
+            node_id=node_id,
+            kind="fact",
+            title=path[:500],
+            payload={
+                "endpoint": path,
+                "source": source,
+                "agent": agent,
+                "role": "surface_anchor",
+            },
+            status="confirmed",
         )
-    return created
+        add_exploration_edge(
+            task_id,
+            source_id=goal_id,
+            target_id=node_id,
+            relation="observed",
+            evidence={"endpoint": path, "source": source, "agent": agent},
+        )
+        anchors.append(path)
+    return anchors
 
 
 def mark_path_intent(

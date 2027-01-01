@@ -1167,18 +1167,6 @@ export function Workbench({
           onSelect={setTaskDetailView}
         />
         <div className="chat-workspace task-detail-workspace">
-          <aside className="task-detail-sidebar">
-            <TaskSessionRail
-              tasks={sessionTasks}
-              activeTask={activeTask}
-              onSelectTask={onSelectTask}
-              onNewTask={onNewTask}
-            />
-            <ConversationExecutionCard
-              task={activeTask}
-              streamConnected={streamConnected}
-            />
-          </aside>
           <main className="chat-main task-detail-mode">
             {taskDetailError && (
               <div className="inline-error task-detail-load-error">
@@ -1260,6 +1248,18 @@ export function Workbench({
             )}
             </div>
           </main>
+          <aside className="task-detail-sidebar">
+            <TaskSessionRail
+              tasks={sessionTasks}
+              activeTask={activeTask}
+              onSelectTask={onSelectTask}
+              onNewTask={onNewTask}
+            />
+            <ConversationExecutionCard
+              task={activeTask}
+              streamConnected={streamConnected}
+            />
+          </aside>
         </div>
       </div>
     );

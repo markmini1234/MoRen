@@ -2,7 +2,24 @@ import json
 import threading
 from dataclasses import replace
 
+from app import config as config_module
+from app import db as db_module
+from app import store as store_module
+from app import traffic_store as traffic_store_module
 from app.agent import codex_mcp_server as mcp
+
+
+def _stub_sandbox_ready(monkeypatch) -> None:
+    monkeypatch.setattr(
+        mcp,
+        "sandbox_status",
+        lambda **kwargs: {
+            "image_ready": True,
+            "status": "ready",
+            "image": "python:3.12-slim",
+            "detail": "stub",
+        },
+    )
 
 
 def test_profile_sessions_parse_cookie_header(monkeypatch) -> None:
@@ -117,6 +134,7 @@ def test_codex_mcp_knowledge_query_uses_stage_router(monkeypatch) -> None:
 def test_sandbox_exec_requires_approval_when_auto_approve_disabled(
     monkeypatch,
 ) -> None:
+    _stub_sandbox_ready(monkeypatch)
     task = {
         "id": "task_sandbox",
         "target": "https://example.test",
@@ -157,6 +175,7 @@ def test_sandbox_exec_requires_approval_when_auto_approve_disabled(
 
 
 def test_sandbox_exec_records_tool_execution(monkeypatch) -> None:
+    _stub_sandbox_ready(monkeypatch)
     task = {
         "id": "task_sandbox",
         "target": "https://example.test",
@@ -212,6 +231,108 @@ def test_sandbox_exec_records_tool_execution(monkeypatch) -> None:
     assert recorded["tool_id"] == "sandbox-exec"
     assert recorded["action_level"] == 3
     assert recorded["status"] == "COMPLETED"
+
+
+def test_sandbox_exec_blocked_by_precheck_without_docker(monkeypatch) -> None:
+    task = {
+        "id": "task_sandbox",
+        "target": "https://example.test",
+        "scope_snapshot": ["https://example.test"],
+        "organization_id": "org",
+        "task_config": {},
+    }
+    monkeypatch.setattr(mcp, "_task", lambda: task)
+    monkeypatch.setattr(
+        mcp,
+        "sandbox_status",
+        lambda **kwargs: {
+            "image_ready": False,
+            "status": "image_missing",
+            "image": "aipentest-sandbox:local",
+            "detail": "Docker 已运行，但镜像 aipentest-sandbox:local 尚未构建。",
+        },
+    )
+    touched: list[dict] = []
+    monkeypatch.setattr(
+        mcp, "run_sandbox_command", lambda **kwargs: touched.append(kwargs)
+    )
+    monkeypatch.setattr(
+        mcp, "record_tool_execution", lambda **kwargs: touched.append(kwargs)
+    )
+    monkeypatch.setattr(
+        mcp, "create_approval", lambda **kwargs: touched.append(kwargs)
+    )
+
+    result = mcp._exec_tool("sandbox_exec", {"command": "echo hello"})
+
+    assert result["blocked"] is True
+    assert result["sandbox_unavailable"] is True
+    assert "尚未构建" in result["reason"]
+    assert touched == []
+
+
+def test_guess_login_success_records_weak_credential_finding(
+    monkeypatch, tmp_path
+) -> None:
+    test_config = replace(
+        config_module.config,
+        data_dir=tmp_path,
+        db_path=tmp_path / "test.db",
+        workspaces_dir=tmp_path / "workspaces",
+    )
+    for module in (db_module, store_module, traffic_store_module):
+        monkeypatch.setattr(module, "config", test_config, raising=False)
+    db_module.initialize_database()
+    task = store_module.create_task_record(
+        project_id="proj_default",
+        organization_id="org_lab",
+        prompt="弱口令测试",
+        target="http://127.0.0.1:3000",
+        scope_snapshot=["http://127.0.0.1:3000"],
+        mode="autonomous",
+    )
+    exchange = traffic_store_module.record_traffic_exchange(
+        task_id=task["id"],
+        organization_id=task["organization_id"],
+        tool_id="codex",
+        method="POST",
+        url="http://127.0.0.1:3000/rest/user/login",
+        response_status=200,
+        response_headers={"content-type": "application/json"},
+        response_body=b'{"authentication":{"token":"jwt"}}',
+        response_truncated=False,
+        duration_ms=5,
+        content_type="application/json",
+        request_headers={"content-type": "application/json"},
+        request_body='{"email": "admin@juice-sh.op", "password": "admin123"}',
+    )
+
+    saved = mcp._record_guess_credential_finding(
+        task,
+        username="admin@juice-sh.op",
+        password="admin123",
+        login_path="/rest/user/login",
+        exchange=exchange,
+    )
+
+    findings = store_module.list_findings(task_id=task["id"])
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding["id"] == saved["id"]
+    assert finding["cwe"] == "CWE-521"
+    assert finding["status"] == "NEEDS_REVIEW"
+    assert finding["endpoint"] == "/rest/user/login"
+    evidence = finding["evidence"]
+    assert evidence["traffic_exchange_id"] == exchange["id"]
+    assert evidence["credential"] == {
+        "username": "admin@juice-sh.op",
+        "password_masked": "a*******",
+        "source": "guess",
+    }
+    assert "related_cwe" in evidence and "CWE-798" in evidence["related_cwe"]
+    assert "admin123" not in json.dumps(finding, ensure_ascii=False)
+    bindings = traffic_store_module.list_finding_traffic(finding["id"])
+    assert [item["exchange_id"] for item in bindings] == [exchange["id"]]
 
 
 def test_authorized_sandbox_endpoints_cover_target_and_scope_ports() -> None:

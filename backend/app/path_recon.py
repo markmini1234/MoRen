@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from difflib import SequenceMatcher
+from collections.abc import Callable
 from typing import Any
 
 from .agent.request_policy import (
@@ -96,6 +97,7 @@ async def discover_paths(
     seed_paths: list[str] | None = None,
     allow_state_changing_gets: bool = False,
     headers: dict[str, str] | None = None,
+    on_page: Callable[[FetchedPage], None] | None = None,
 ) -> dict[str, Any]:
     available = max(0, min(max_requests - 1, MAX_PATH_PROBES))
     if available < 1:
@@ -140,6 +142,8 @@ async def discover_paths(
         if path not in known
     ][:available]
     probe_kwargs = {"headers": headers} if headers else {}
+    if on_page is not None:
+        probe_kwargs["on_page"] = on_page
     pages = await run_probes(
         target,
         scopes,

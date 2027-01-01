@@ -146,6 +146,7 @@ export function ApprovalsPage({ organizationId }: { organizationId?: string }) {
   const [attackEdges, setAttackEdges] = useState<AttackEdge[]>([]);
   const [error, setError] = useState("");
   const [decidingId, setDecidingId] = useState("");
+  const [chainNotice, setChainNotice] = useState("");
 
   const approvalsUrl = organizationId
     ? `/api/approvals?organization_id=${encodeURIComponent(organizationId)}`
@@ -212,6 +213,32 @@ export function ApprovalsPage({ organizationId }: { organizationId?: string }) {
       setError("");
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : "语义关系确认失败");
+    } finally {
+      setDecidingId("");
+    }
+  }
+
+  async function dismissHistoricalEdges() {
+    setDecidingId("bulk");
+    try {
+      const result = await api<{ dismissed: number; tasks: number }>(
+        "/api/attack-edges/bulk-dismiss",
+        {
+          method: "POST",
+          body: JSON.stringify({ reviewer: "本地操作员", dry_run: false }),
+        },
+      );
+      setAttackEdges(
+        (await api<AttackEdge[]>("/api/attack-edges?status=NEEDS_REVIEW")),
+      );
+      setChainNotice(
+        result.dismissed > 0
+          ? `已把 ${result.dismissed} 条历史待复核关系标为不成立（覆盖 ${result.tasks} 个已完成任务）。`
+          : "没有可清理的历史待复核关系。",
+      );
+      setError("");
+    } catch (caught) {
+      setError(caught instanceof ApiError ? caught.message : "批量清理失败");
     } finally {
       setDecidingId("");
     }
@@ -329,8 +356,19 @@ export function ApprovalsPage({ organizationId }: { organizationId?: string }) {
                 这里复核的是“两条高危发现是否值得连成候选链”，不是审批漏洞本身，也不是授权执行攻击。确认关系不会改变任一发现的确认状态。
               </p>
             </div>
-            <span className="honest-badge">{attackEdges.length} 条高危候选</span>
+            <div className="chain-review-actions">
+              <span className="honest-badge">{attackEdges.length} 条高危候选</span>
+              <button
+                className="btn btn-small"
+                type="button"
+                disabled={decidingId === "bulk"}
+                onClick={() => void dismissHistoricalEdges()}
+              >
+                {decidingId === "bulk" ? "清理中…" : "清理历史待复核"}
+              </button>
+            </div>
           </header>
+          {chainNotice && <p className="chain-review-intro">{chainNotice}</p>}
           {attackEdges.map((edge) => {
             const evidence = edge.evidence as unknown as ChainEvidence;
             const source = evidence.source_finding;

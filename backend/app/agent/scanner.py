@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from html import unescape
 from typing import Any
@@ -14,6 +15,7 @@ import httpx
 
 from ..scope import target_is_authorized, validate_safe_path
 from ..finding_dedupe import canonical_finding_fingerprint
+from ..traffic_store import record_traffic_exchange
 from .request_spec import PlannedProbe
 
 
@@ -244,6 +246,27 @@ async def fetch_path(
     )
 
 
+def record_page_traffic(
+    task: dict[str, Any], *, tool_id: str, page: FetchedPage
+) -> dict[str, Any]:
+    """把一次侦察/探针响应写入 traffic_exchanges，返回可被 finding 引用的 exchange。"""
+    return record_traffic_exchange(
+        task_id=str(task["id"]),
+        organization_id=str(task["organization_id"]),
+        tool_id=tool_id,
+        method=page.method,
+        url=page.url,
+        response_status=page.status,
+        response_headers=page.headers,
+        response_body=page.body,
+        response_truncated=page.truncated,
+        duration_ms=page.duration_ms,
+        content_type=page.content_type,
+        request_headers=page.request_headers
+        or {"accept": "*/*", "user-agent": USER_AGENT},
+    )
+
+
 def _extract_page_text(page: FetchedPage) -> str:
     without_blocks = re.sub(
         r"<(script|style)[^>]*>.*?</\1>",
@@ -372,13 +395,14 @@ async def _fetch_with_retry(
     path: str,
     attempts: int,
     headers: dict[str, str] | None = None,
+    on_page: Callable[[FetchedPage], None] | None = None,
 ) -> FetchedPage:
     """对单个侦察请求做有界重试；本地单线程靶场在高并发后会短暂拒绝连接。"""
 
     last_error: Exception | None = None
     for attempt in range(1, attempts + 1):
         try:
-            return await fetch_path(
+            page = await fetch_path(
                 client,
                 target=target,
                 scopes=scopes,
@@ -390,6 +414,10 @@ async def _fetch_with_retry(
             if attempt >= attempts:
                 break
             await asyncio.sleep(1.0 * attempt)
+            continue
+        if on_page is not None:
+            on_page(page)
+        return page
     assert last_error is not None
     if isinstance(last_error, httpx.TimeoutException):
         raise RuntimeError(  # noqa: TRY004 - 统一转成带目标与重试次数的运行期错误
@@ -442,6 +470,7 @@ async def run_recon(
     scopes: list[str],
     *,
     headers: dict[str, str] | None = None,
+    on_page: Callable[[FetchedPage], None] | None = None,
 ) -> ReconResult:
     timeout = httpx.Timeout(PROBE_TIMEOUT_SECONDS, connect=5.0)
     async with httpx.AsyncClient(
@@ -461,6 +490,7 @@ async def run_recon(
             path="/",
             attempts=3,
             headers=headers,
+            on_page=on_page,
         )
         try:
             robots = await _fetch_with_retry(
@@ -470,6 +500,7 @@ async def run_recon(
                 path="/robots.txt",
                 attempts=2,
                 headers=headers,
+                on_page=on_page,
             )
         except RuntimeError:
             # robots.txt 只是补充情报，失败不应中断整个任务；保留空结果并在摘要标注。
@@ -492,6 +523,7 @@ async def run_recon(
                 path="/favicon.ico",
                 attempts=1,
                 headers=headers,
+                on_page=on_page,
             )
         except RuntimeError:
             favicon = None
@@ -540,6 +572,7 @@ async def run_probes(
     paths: list[str],
     *,
     headers: dict[str, str] | None = None,
+    on_page: Callable[[FetchedPage], None] | None = None,
 ) -> list[FetchedPage]:
     normalized = list(dict.fromkeys(normalize_relative_path(path) for path in paths))
     timeout = httpx.Timeout(PROBE_TIMEOUT_SECONDS, connect=5.0)
@@ -561,7 +594,11 @@ async def run_probes(
                     headers=headers,
                 )
 
-        return await asyncio.gather(*(fetch(path) for path in normalized))
+        pages = await asyncio.gather(*(fetch(path) for path in normalized))
+    if on_page is not None:
+        for page in pages:
+            on_page(page)
+    return pages
 
 
 async def run_requests(

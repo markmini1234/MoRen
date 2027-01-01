@@ -206,9 +206,7 @@ def test_mcp_role_binding_is_visible_to_runtime_consumers(tmp_path, monkeypatch)
     ]
 
 
-def test_runtime_bridge_seeds_marks_and_finalizes_surface_intents(
-    tmp_path, monkeypatch
-):
+def test_runtime_bridge_records_surface_anchors_without_intents(tmp_path, monkeypatch):
     _configure(tmp_path, monkeypatch)
     organization = store_module.create_organization(
         "proj_default",
@@ -225,35 +223,28 @@ def test_runtime_bridge_seeds_marks_and_finalizes_surface_intents(
     )
     from app.agent import runtime_bridge
 
-    intents = runtime_bridge.seed_surface_intents(
+    anchors = runtime_bridge.record_surface_anchors(
         task["id"],
-        ["/a", "/b"],
+        ["/a", "/b", "/a"],
         agent="agent_loop",
         source="agent_loop",
     )
-    assert len(intents) == 2
-    graph = store_module.get_task_exploration_graph(task["id"])
-    intent_nodes = [n for n in graph["nodes"] if n["kind"] == "intent"]
-    assert len(intent_nodes) == 2
-    assert any(
-        e["relation"] == "derived_from"
-        and e["source_id"] == f"goal:{task['id']}"
-        for e in graph["edges"]
-    )
+    assert anchors == ["/a", "/b"]
 
-    runtime_bridge.mark_path_intent(
-        task["id"], path="/a", status="COMPLETED",
-        result={"status": 200},
+    graph = store_module.get_task_exploration_graph(task["id"])
+    surface_nodes = [
+        node
+        for node in graph["nodes"]
+        if node["kind"] == "fact"
+        and (node.get("payload_json") or {}).get("role") == "surface_anchor"
+    ]
+    assert [node["title"] for node in surface_nodes] == ["/a", "/b"]
+    assert any(
+        edge["relation"] == "observed"
+        and edge["source_id"] == f"goal:{task['id']}"
+        for edge in graph["edges"]
     )
-    runtime_bridge.finalize_surface_intents(
-        task["id"], seen_paths=["/a"], reason="test"
-    )
-    statuses = {
-        item["paths"][0]: item["status"]
-        for item in store_module.list_runtime_intents(task["id"])
-    }
-    assert statuses["/a"] == "COMPLETED"
-    assert statuses["/b"] == "SKIPPED"
+    assert store_module.list_runtime_intents(task["id"]) == []
 
 
 def test_goal_decomposition_creates_child_goals(tmp_path, monkeypatch):

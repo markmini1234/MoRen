@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import shutil
+from collections import Counter
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -3451,6 +3452,75 @@ def list_semantic_edges(
     return rows
 
 
+HISTORICAL_TASK_STATUSES = ("COMPLETED", "FAILED", "CANCELLED")
+
+
+def dismiss_historical_chain_reviews(
+    *,
+    reviewer: str = "本地操作员",
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """把已结束任务上仍待人工复核的候选链关系批量标记为不成立。
+
+    只动 attack_edges 的复核状态，不删除台账、不改任何 Finding 的确认状态；
+    单个任务里的关系仍可在精确复核接口里改回 CONFIRMED。
+    """
+    placeholders = ",".join("?" * len(HISTORICAL_TASK_STATUSES))
+    rows = fetch_all(
+        f"""
+        SELECT e.id, e.task_id, t.project_id
+        FROM attack_edges e
+        JOIN tasks t ON t.id = e.task_id
+        WHERE e.relation IN ('credential_context_for', 'context_for')
+          AND e.status = 'NEEDS_REVIEW'
+          AND t.status IN ({placeholders})
+        """,
+        HISTORICAL_TASK_STATUSES,
+    )
+    task_ids = {row["task_id"] for row in rows}
+    if dry_run or not rows:
+        return {
+            "dismissed": 0,
+            "would_dismiss": len(rows),
+            "tasks": len(task_ids),
+            "dry_run": dry_run,
+        }
+    timestamp = now_iso()
+    with transaction() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.executemany(
+            """
+            UPDATE attack_edges
+            SET status = 'REJECTED', reviewer = ?, reviewed_at = ?
+            WHERE id = ? AND status = 'NEEDS_REVIEW'
+            """,
+            [(reviewer, timestamp, row["id"]) for row in rows],
+        )
+    per_project: Counter[str] = Counter()
+    for row in rows:
+        per_project[str(row["project_id"] or "proj_default")] += 1
+    for project_id, dismissed in per_project.items():
+        audit(
+            project_id,
+            reviewer,
+            "attack_edge.bulk_dismissed_historical",
+            "attack_edge",
+            "bulk",
+            {
+                "dismissed": dismissed,
+                "tasks": len(task_ids),
+                "scope": "terminal_tasks_only",
+                "task_statuses": list(HISTORICAL_TASK_STATUSES),
+            },
+        )
+    return {
+        "dismissed": len(rows),
+        "would_dismiss": len(rows),
+        "tasks": len(task_ids),
+        "dry_run": False,
+    }
+
+
 def review_attack_edge(
     edge_id: str, *, decision: str, reviewer: str
 ) -> dict[str, Any] | None:
@@ -4118,6 +4188,31 @@ def build_task_graph(task_id: str) -> dict[str, Any]:
                 },
             )
             chain_review_count += 1
+
+    # 图重建会整表重写本任务节点/边；已人工复核过的候选链关系必须沿用原结论，
+    # 否则每次重跑侦察都会把 CONFIRMED / REJECTED 打回 NEEDS_REVIEW。
+    prior_reviews = {
+        (row["source_node"], row["target_node"], row["relation"]): row
+        for row in fetch_all(
+            """
+            SELECT source_node, target_node, relation, status, reviewer, reviewed_at
+            FROM attack_edges
+            WHERE task_id = ?
+              AND relation IN ('credential_context_for', 'context_for')
+              AND status != 'NEEDS_REVIEW'
+            """,
+            (task_id,),
+        )
+    }
+    for edge in edges:
+        prior = prior_reviews.get(
+            (edge["source_node"], edge["target_node"], edge["relation"])
+        )
+        if prior is None:
+            continue
+        edge["status"] = prior["status"]
+        edge["reviewer"] = prior["reviewer"]
+        edge["reviewed_at"] = prior["reviewed_at"]
 
     with transaction() as connection:
         connection.execute("BEGIN IMMEDIATE")

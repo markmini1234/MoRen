@@ -1,8 +1,14 @@
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 
+from app import config as config_module
+from app import db as db_module
+from app import store as store_module
+from app import traffic_store as traffic_store_module
 from app import recon_pipeline as pipeline_module
 from app.agent.scanner import FetchedPage
+from app.traffic_store import list_traffic_page
 
 
 async def test_recon_pipeline_merges_authenticated_surface(monkeypatch) -> None:
@@ -12,7 +18,7 @@ async def test_recon_pipeline_merges_authenticated_surface(monkeypatch) -> None:
             {"profile-1": {"Cookie": "session=abc"}},
         )
 
-    async def fake_recon(target, scopes, *, headers=None):
+    async def fake_recon(target, scopes, *, headers=None, on_page=None):
         return SimpleNamespace(
             base=SimpleNamespace(
                 status=200,
@@ -27,7 +33,7 @@ async def test_recon_pipeline_merges_authenticated_surface(monkeypatch) -> None:
             fingerprint=[],
         )
 
-    async def fake_api(target, scopes, *, max_requests=6, headers=None):
+    async def fake_api(target, scopes, *, max_requests=6, headers=None, on_page=None):
         if headers:
             return {
                 "endpoints": ["/admin", "/api"],
@@ -121,7 +127,7 @@ async def test_recon_pipeline_records_waf_after_empty_403(monkeypatch) -> None:
     async def fake_auth(task, target):
         return [], {}
 
-    async def fake_recon(target, scopes, *, headers=None):
+    async def fake_recon(target, scopes, *, headers=None, on_page=None):
         return SimpleNamespace(
             base=SimpleNamespace(
                 status=403,
@@ -136,7 +142,7 @@ async def test_recon_pipeline_records_waf_after_empty_403(monkeypatch) -> None:
             fingerprint=[],
         )
 
-    async def fake_api(target, scopes, *, max_requests=6, headers=None):
+    async def fake_api(target, scopes, *, max_requests=6, headers=None, on_page=None):
         return {"endpoints": [], "operations": []}
 
     async def fake_domain(**kwargs):
@@ -209,7 +215,7 @@ async def test_recon_pipeline_marks_suspected_honeypot(monkeypatch) -> None:
     async def fake_auth(task, target):
         return [], {}
 
-    async def fake_recon(target, scopes, *, headers=None):
+    async def fake_recon(target, scopes, *, headers=None, on_page=None):
         return SimpleNamespace(
             base=SimpleNamespace(
                 status=200,
@@ -226,7 +232,7 @@ async def test_recon_pipeline_marks_suspected_honeypot(monkeypatch) -> None:
             fingerprint=[],
         )
 
-    async def fake_api(target, scopes, *, max_requests=6, headers=None):
+    async def fake_api(target, scopes, *, max_requests=6, headers=None, on_page=None):
         return {"endpoints": [], "operations": []}
 
     async def fake_domain(**kwargs):
@@ -339,3 +345,115 @@ def test_pipeline_model_endpoints_include_all_discovered_surfaces() -> None:
         {"method": "GET", "path": "/app.js", "body_fields": []},
         {"method": "GET", "path": "https://api.example.com/", "body_fields": []},
     ]
+
+
+async def test_recon_pipeline_records_every_fetch_as_recon_traffic(
+    monkeypatch, tmp_path
+) -> None:
+    test_config = replace(
+        config_module.config,
+        data_dir=tmp_path,
+        db_path=tmp_path / "test.db",
+        workspaces_dir=tmp_path / "workspaces",
+    )
+    for module in (db_module, store_module, traffic_store_module):
+        monkeypatch.setattr(module, "config", test_config, raising=False)
+    db_module.initialize_database()
+    task = store_module.create_task_record(
+        project_id="proj_default",
+        organization_id="org_lab",
+        prompt="侦察入账测试",
+        target="https://example.com",
+        scope_snapshot=["https://example.com"],
+        mode="autonomous",
+    )
+
+    def page(path: str, status: int = 200) -> FetchedPage:
+        return FetchedPage(
+            path=path,
+            url=f"https://example.com{path}",
+            status=status,
+            headers={"content-type": "text/html"},
+            set_cookies=[],
+            content_type="text/html",
+            body=b"<html>ok</html>",
+            duration_ms=12,
+        )
+
+    async def fake_auth(task, target):
+        return [], {}
+
+    async def fake_recon(target, scopes, *, headers=None, on_page=None):
+        verbose, robots = page("/"), page("/robots.txt", 404)
+        for item in (verbose, robots):
+            if on_page is not None:
+                on_page(item)
+        return SimpleNamespace(
+            base=verbose,
+            robots=robots,
+            title="Demo",
+            technologies=[],
+            discovered_paths=[],
+            summary={"favicon": {}},
+            fingerprint=[],
+        )
+
+    async def fake_api(target, scopes, *, max_requests=6, headers=None, on_page=None):
+        for path in ("/", "/main.js"):
+            if on_page is not None:
+                on_page(page(path))
+        return {
+            "endpoints": ["/api"],
+            "operations": [],
+            "requests_made": 2,
+            "scripts_fetched": 1,
+            "openapi_documents": [],
+        }
+
+    async def fake_domain(**kwargs):
+        return {"status": "completed", "observations": []}
+
+    async def fake_paths(**kwargs):
+        on_page = kwargs.get("on_page")
+        for path in ("/admin", "/login"):
+            if on_page is not None:
+                on_page(page(path, 403))
+        return {
+            "status": "completed",
+            "pages": [],
+            "discovered_paths": [],
+            "requests_made": 2,
+        }
+
+    monkeypatch.setattr(pipeline_module, "_auth_context", fake_auth)
+    monkeypatch.setattr(pipeline_module, "run_recon", fake_recon)
+    monkeypatch.setattr(pipeline_module, "run_static_api_recon", fake_api)
+    monkeypatch.setattr(pipeline_module, "discover_domain_surface", fake_domain)
+    monkeypatch.setattr(pipeline_module, "discover_paths", fake_paths)
+    monkeypatch.setattr(pipeline_module, "add_event", lambda *args, **kwargs: None)
+    monkeypatch.setattr(pipeline_module, "update_task", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        pipeline_module,
+        "sync_task_fingerprints_state",
+        lambda task_id: {
+            "observations": [],
+            "status": "complete",
+            "matcher": {"status": "complete"},
+        },
+    )
+    monkeypatch.setattr(pipeline_module, "build_task_graph", lambda task_id: {"nodes": []})
+    monkeypatch.setattr(pipeline_module, "build_task_learning", lambda task_id: None)
+    monkeypatch.setattr(
+        pipeline_module, "sync_agent_surface_graph", lambda task, endpoints: None
+    )
+
+    result = await pipeline_module.run_recon_pipeline(
+        task,
+        "https://example.com",
+    )
+
+    rows, total = list_traffic_page(task_id=task["id"], limit=50)
+    assert total == 6
+    assert {row["tool_id"] for row in rows} == {"recon"}
+    assert rows[0]["organization_id"] == "org_lab"
+    assert result["coverage"]["recon_traffic"] == {"tool_id": "recon", "recorded": 6}

@@ -111,6 +111,7 @@ from .models import (
     AgentCapabilityToggleRequest,
     ApprovalDecision,
     ApprovalGrantRevoke,
+    AttackEdgeBulkDismiss,
     AttackEdgeReview,
     AuthProfileCreate,
     ChatRequest,
@@ -188,6 +189,7 @@ from .store import (
     delete_model_profile,
     delete_organization,
     delete_schedule,
+    dismiss_historical_chain_reviews,
     get_agent_run,
     get_approval,
     get_auth_profile_secret,
@@ -1843,6 +1845,17 @@ async def review_edge(edge_id: str, payload: AttackEdgeReview) -> dict[str, Any]
     if not edge:
         raise HTTPException(status_code=404, detail="语义关系边不存在")
     return edge
+
+
+@app.post("/api/attack-edges/bulk-dismiss")
+async def bulk_dismiss_attack_edges(
+    payload: AttackEdgeBulkDismiss,
+) -> dict[str, Any]:
+    """批量把已结束任务上的待复核候选链标记为不成立（不删除台账、不改 Finding）。"""
+    return dismiss_historical_chain_reviews(
+        reviewer=payload.reviewer.strip(),
+        dry_run=payload.dry_run,
+    )
 
 
 @app.post("/api/approvals/{approval_id}/decision")

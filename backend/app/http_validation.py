@@ -679,7 +679,11 @@ def evaluate_probe_case(
             waf=control_waf_info or None,
         )
     if test_waf and test_waf.present and test_waf.blocked:
-        variants = build_probe_variants(materialized.test, max_variants=4)
+        variants = build_probe_variants(
+            materialized.test,
+            max_variants=4,
+            vendor=test_waf.vendor,
+        )
         evaluation = _inconclusive(
             f"测试请求被 {waf_label(test_waf.vendor)} 拦截"
             f"（HTTP {test.status}），无法判断测试结果；"

@@ -201,11 +201,18 @@ async def run_codex_agent(
         ]
     if not allow_builtin_shell:
         args += ["-c", 'approval_policy="never"']
+    codex_env = codex_home_env()
+    sandbox_env = {
+        key: codex_env[key]
+        for key in ("DOCKER_HOST", "DOCKER_CONFIG", "PLAYWRIGHT_BROWSERS_PATH")
+        if key in codex_env
+    }
     mcp_arg = _mcp_config_arg(
         python_bin=interpreter,
         mcp_env={
             "PYTHONPATH": backend_dir,
             "PYTHONDONTWRITEBYTECODE": "1",
+            **sandbox_env,
             **(mcp_env or {}),
         },
     )
@@ -239,7 +246,7 @@ async def run_codex_agent(
         stderr=asyncio.subprocess.PIPE,
         stdin=asyncio.subprocess.DEVNULL,
         cwd=str(workdir),
-        env={**os.environ, **codex_home_env()},
+        env={**os.environ, **codex_env},
         start_new_session=True,
         limit=4 * 1024 * 1024,
     )

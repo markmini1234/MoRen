@@ -15,6 +15,7 @@
 - 复用现有资产图、探索图、Finding、流量证据、审批和模型档案。
 - 保持当前 Finding 状态机，不破坏已有 `NEEDS_REVIEW / CONFIRMED / FALSE_POSITIVE / FIXED`。
 - 首期只做可解释的结构化知识、假设和经验沉淀，不自动执行外部 POC。
+- CWE 定向召回依赖条目带 `cwe` 列：`app/knowledge_tagging.py` 用 PAT（pattern）规则从标题/摘要/载荷文本推断 CWE，入库时自动补齐，存量用 `python -m app.knowledge_tagging`（`--dry-run` 只统计）回填。
 
 ## 2. 总体架构
 

@@ -10,11 +10,12 @@ import html
 import json
 import re
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Mapping
 from urllib.parse import quote, urlencode
 
 from .agent.request_spec import PlannedProbe
+from .scope import validate_safe_path
 
 
 WAF_BLOCK_STATUSES = frozenset({403, 406, 429, 503})
@@ -37,9 +38,68 @@ VENDOR_LABELS = {
     "modsecurity": "ModSecurity/CRS",
     "safeline": "SafeLine 雷池",
     "aliyun_waf": "阿里云 WAF",
+    "tencent_waf": "腾讯云 WAF",
+    "huawei_waf": "华为云 WAF",
+    "nsfocus": "绿盟 NSFOCUS",
+    "waf_360": "360 网站卫士",
     "generic_waf": "通用 WAF",
     "unknown": "未知/疑似防护",
     "none": "未识别",
+}
+
+CRAWLER_UA = (
+    "Mozilla/5.0 (compatible; Googlebot/2.1; "
+    "+http://www.google.com/bot.html)"
+)
+SPOOFED_CLIENT_IP = "127.0.0.1"
+
+VENDOR_PREFERRED_NAMES: dict[str, tuple[str, ...]] = {
+    "modsecurity": ("sql_comment", "sql_inline_comment", "sql_whitespace"),
+    "safeline": ("sql_inline_comment", "xff_spoof"),
+    "f5": ("xff_spoof",),
+    "aliyun_waf": ("sql_inline_comment", "double_url_encode"),
+    "cloudflare": ("double_url_encode", "html_entity", "param_pollution"),
+    "aws_waf": ("double_url_encode", "param_pollution"),
+    "imperva": ("double_url_encode", "html_entity"),
+    "unknown": ("xff_spoof", "double_url_encode"),
+    "generic_waf": ("xff_spoof", "double_url_encode"),
+}
+
+PAYLOAD_PREFERRED_NAMES: dict[str, tuple[str, ...]] = {
+    "sql": ("sql_comment", "sql_inline_comment", "sql_whitespace"),
+    "cmd": ("cmd_ifs",),
+    "xss": ("html_entity",),
+}
+
+# 基础顺序：越小越先试。厂商/载荷偏好只做有限度的前置，
+# 不允许把 Header、路径类变异挤到载荷编码之前。
+VARIANT_RANK = {
+    "double_url_encode": 0,
+    "case_swap": 1,
+    "sql_comment": 2,
+    "cmd_ifs": 2,
+    "sql_inline_comment": 3,
+    "sql_whitespace": 4,
+    "html_entity": 5,
+    "whitespace_swap": 6,
+    "semicolon_traversal": 7,
+    "null_byte_traversal": 8,
+    "xff_spoof": 9,
+    "content_type_form": 10,
+    "content_type_json": 10,
+    "param_pollution": 11,
+    "ua_crawler": 12,
+    "forwarded_chain": 13,
+    "path_case_swap": 14,
+    "path_normalization": 15,
+    "path_trailing_slash": 16,
+}
+
+RISK_TO_PAYLOAD_CLASS = {
+    "sql_injection": "sql",
+    "command_injection": "cmd",
+    "template_injection": "ssti",
+    "xss": "xss",
 }
 
 BLOCK_PAGE_MARKERS = (
@@ -222,6 +282,18 @@ def detect_waf(
         or "雷池" in text
     ):
         add("safeline", 0.85, "safeline")
+
+    # 国产 WAF 的拦截页以品牌文案为主，限定在拦截状态码上识别，
+    # 避免把正常页面页脚的云厂商名字当成防护指纹。
+    if status in WAF_BLOCK_STATUSES:
+        if "腾讯云" in text or "tencent cloud waf" in lowered:
+            add("tencent_waf", 0.7, "body:腾讯云")
+        if "华为云" in text or "huawei cloud waf" in lowered:
+            add("huawei_waf", 0.7, "body:华为云")
+        if "nsfocus" in lowered or "绿盟" in text:
+            add("nsfocus", 0.75, "body:nsfocus")
+        if "网站卫士" in text or "360waf" in lowered:
+            add("waf_360", 0.7, "body:360")
 
     for header_name in ("x-waf-status", "x-waf-request-id", "x-waf-uuid"):
         if header_name in normalized:
@@ -413,13 +485,58 @@ def _body_fits(body: Any, content_type: str | None) -> bool:
     return len(raw) <= MAX_BODY_BYTES and len(serialized) <= MAX_BODY_BYTES
 
 
+def _payload_class(probe: PlannedProbe) -> str:
+    signals = probe.risk_signals
+    for risk, payload_class in RISK_TO_PAYLOAD_CLASS.items():
+        if risk in signals:
+            return payload_class
+    return "generic"
+
+
+def _scope_safe_path(path: str) -> bool:
+    try:
+        validate_safe_path(path)
+    except ValueError:
+        return False
+    return True
+
+
+def _path_case_variant(path: str) -> str:
+    segments = str(path or "").split("/")
+    for index in range(len(segments) - 1, 0, -1):
+        segment = segments[index]
+        swapped = segment.swapcase()
+        if swapped != segment:
+            segments[index] = swapped
+            return "/".join(segments)
+    return path
+
+
+def _path_trailing_slash_variant(path: str) -> str:
+    text = str(path or "")
+    if not text or text.endswith("/"):
+        return text
+    return f"{text}/"
+
+
 def build_probe_variants(
     probe: PlannedProbe,
     *,
     max_variants: int = DEFAULT_VARIANTS,
+    vendor: str = "",
+    payload_class: str = "",
 ) -> list[ProbeVariant]:
+    """按 WAF 厂商与载荷类型排序候选变异，取前 N 个执行。
+
+    `//`、`../` 一类路径变形由 validate_safe_path 硬性拒绝，
+    这里同样不生成，避免变异请求跳出授权范围。
+    """
+
     limit = max(1, min(int(max_variants), MAX_VARIANTS))
-    variants: list[ProbeVariant] = []
+    resolved_class = payload_class or _payload_class(probe)
+    vendor_names = set(VENDOR_PREFERRED_NAMES.get(vendor, ()))
+    class_names = set(PAYLOAD_PREFERRED_NAMES.get(resolved_class, ()))
+    scored: list[tuple[int, ProbeVariant]] = []
     original_payload = {
         "method": probe.method,
         "path": probe.path,
@@ -435,82 +552,123 @@ def build_probe_variants(
         body: Any,
         content_type: str | None,
         path: str | None = None,
+        headers: dict[str, str] | None = None,
     ) -> None:
-        if len(variants) >= limit:
-            return
         target_path = path if path is not None else probe.path
+        target_headers = (
+            dict(headers) if headers is not None else dict(probe.headers)
+        )
         if (
             target_path == probe.path
             and
             query == probe.query
             and body == probe.body
             and content_type == probe.content_type
+            and target_headers == probe.headers
         ):
             return
         if not _query_fits(query) or not _body_fits(body, content_type):
             return
-        variants.append(
-            ProbeVariant(
-                name=name,
-                description=description,
-                probe=PlannedProbe(
-                    method=probe.method,
-                    path=target_path,
-                    query=query,
-                    headers=dict(probe.headers),
-                    body=body,
-                    content_type=content_type,
-                    auth_profile_id=probe.auth_profile_id,
-                    purpose=f"WAF 变异[{name}]：{probe.purpose}"[:240],
-                    hypothesis_id=probe.hypothesis_id,
-                    semantic=probe.semantic,
+        score = VARIANT_RANK.get(name, 50)
+        if name in vendor_names:
+            score -= 2
+        if name in class_names:
+            score -= 2
+        scored.append(
+            (
+                score,
+                ProbeVariant(
+                    name=name,
+                    description=description,
+                    probe=PlannedProbe(
+                        method=probe.method,
+                        path=target_path,
+                        query=query,
+                        headers=target_headers,
+                        body=body,
+                        content_type=content_type,
+                        auth_profile_id=probe.auth_profile_id,
+                        purpose=f"WAF 变异[{name}]：{probe.purpose}"[:240],
+                        hypothesis_id=probe.hypothesis_id,
+                        semantic=probe.semantic,
+                    ),
+                    original_payload=deepcopy(original_payload),
                 ),
-                variant_id=f"wafv_{len(variants) + 1:02d}",
-                original_payload=deepcopy(original_payload),
             )
         )
 
     transforms: tuple[
-        tuple[str, str, Callable[[str], str]],
+        tuple[str, str, Callable[[str], str], str],
         ...,
     ] = (
         (
             "double_url_encode",
             "URL 双编码，覆盖仅单次解码的规则匹配",
             lambda value: quote(value, safe=""),
+            "",
         ),
         (
             "case_swap",
             "大小写变换，绕过大小写敏感的关键字规则",
             str.swapcase,
+            "",
         ),
         (
             "sql_comment",
             "空白替换为 SQL 注释，绕过空格归一化规则",
             lambda value: re.sub(r"\s+", "/**/", value),
+            "sql",
+        ),
+        (
+            "sql_inline_comment",
+            "关键字包裹 MySQL 版本化内联注释，测试 WAF 注释剥离差异",
+            lambda value: re.sub(
+                r"(?i)\b(union|select|and|or|where|order|by|from)\b",
+                r"/*!50000\1*/",
+                value,
+            ),
+            "sql",
+        ),
+        (
+            "sql_whitespace",
+            "空格替换为垂直制表符，测试 WAF 空白字符集判定",
+            lambda value: value.replace(" ", "\x0b"),
+            "sql",
+        ),
+        (
+            "cmd_ifs",
+            "空格替换为 ${IFS}，测试命令注入关键字与空格规则",
+            lambda value: value.replace(" ", "${IFS}"),
+            "cmd",
         ),
         (
             "html_entity",
             "HTML 实体编码，绕过标签与引号关键字匹配",
             html.escape,
+            "",
         ),
         (
             "whitespace_swap",
             "空白替换为制表符，测试 WAF 与后端空白归一化差异",
             lambda value: value.replace(" ", "\t"),
+            "",
         ),
         (
             "semicolon_traversal",
             "目录回溯 ../ 替换为 ..;/，测试 WAF 与后端分号路径参数归一化差异",
             lambda value: value.replace("../", "..;/"),
+            "",
         ),
         (
             "null_byte_traversal",
             "目录回溯 .. 两点之间插入空字节（%00），测试 WAF 与后端空字节处理差异",
             lambda value: value.replace("../", ".\x00./"),
+            "",
         ),
     )
-    for name, description, transform in transforms:
+    for name, description, transform, required_class in transforms:
+        if required_class and required_class != resolved_class:
+            continue
         add(
             name,
             description,
@@ -520,6 +678,35 @@ def build_probe_variants(
             else None,
             probe.content_type,
         )
+
+    add(
+        "xff_spoof",
+        "伪造 X-Forwarded-For 为回环地址，测试 WAF 是否信任客户端来源 IP",
+        dict(probe.query),
+        deepcopy(probe.body),
+        probe.content_type,
+        headers={**probe.headers, "x-forwarded-for": SPOOFED_CLIENT_IP},
+    )
+    add(
+        "forwarded_chain",
+        "X-Forwarded-For 多值 + X-Real-IP，测试代理链取值顺序差异",
+        dict(probe.query),
+        deepcopy(probe.body),
+        probe.content_type,
+        headers={
+            **probe.headers,
+            "x-forwarded-for": f"{SPOOFED_CLIENT_IP}, 10.0.0.1",
+            "x-real-ip": SPOOFED_CLIENT_IP,
+        },
+    )
+    add(
+        "ua_crawler",
+        "User-Agent 伪装为搜索引擎爬虫，测试 UA 白名单规则",
+        dict(probe.query),
+        deepcopy(probe.body),
+        probe.content_type,
+        headers={**probe.headers, "user-agent": CRAWLER_UA},
+    )
 
     body = probe.body
     if (
@@ -591,16 +778,40 @@ def build_probe_variants(
                 probe.content_type,
             )
     normalized_path = _normalized_path_variant(probe.path)
-    if normalized_path != probe.path:
-        add(
+    for name, description, candidate in (
+        (
+            "path_case_swap",
+            "路径段大小写变换，测试 WAF 路径规则与后端路由的大小写差异",
+            _path_case_variant(probe.path),
+        ),
+        (
             "path_normalization",
             "路径段首字符百分号编码，测试 WAF 与后端路径归一化差异",
+            normalized_path,
+        ),
+        (
+            "path_trailing_slash",
+            "追加尾斜杠，测试以 $ 锚定的路径规则",
+            _path_trailing_slash_variant(probe.path),
+        ),
+    ):
+        if candidate == probe.path or not _scope_safe_path(candidate):
+            continue
+        add(
+            name,
+            description,
             dict(probe.query),
             deepcopy(probe.body),
             probe.content_type,
-            path=normalized_path,
+            path=candidate,
         )
-    return variants
+
+    scored.sort(key=lambda item: item[0])
+    selected = [variant for _, variant in scored[:limit]]
+    return [
+        replace(variant, variant_id=f"wafv_{index:02d}")
+        for index, variant in enumerate(selected, 1)
+    ]
 
 
 def _normalized_path_variant(path: str) -> str:

@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from .db import audit, execute, fetch_all, fetch_one, new_id, now_iso, transaction
+from .knowledge_tagging import infer_cwe
 
 
 STATUS_TRANSITIONS: dict[str, tuple[set[str], str]] = {
@@ -563,6 +564,9 @@ def _insert_item(
             "payload": item.get("payload") or {},
         }
     )
+    cwe = str(item.get("cwe") or "").strip() or infer_cwe(
+        item["title"], item.get("summary", ""), payload_json
+    )
     connection.execute(
         """
         INSERT INTO knowledge_items
@@ -579,7 +583,7 @@ def _insert_item(
             item["title"],
             item.get("summary", ""),
             item.get("severity", ""),
-            item.get("cwe", ""),
+            cwe,
             item.get("product", ""),
             item.get("version_range", ""),
             status,

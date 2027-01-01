@@ -34,6 +34,7 @@ from ..coverage_matrix import (
     task_coverage_matrix,
 )
 from ..domain_assessment import assess_domain_surface
+from ..environment_status import sandbox_status
 from ..finding_dedupe import (
     canonical_finding_fingerprint as _canonical_finding_fingerprint,
     finding_signature as _finding_signature,
@@ -85,7 +86,7 @@ from ..recon_pipeline import (
 from .runtime_bridge import (
     finalize_surface_intents,
     mark_path_intent,
-    seed_surface_intents,
+    record_surface_anchors,
 )
 from ..honeypot import (
     honeypot_is_active as _honeypot_is_active,
@@ -203,6 +204,7 @@ from .scanner import (
     analyze_pages,
     normalize_relative_path,
     probe_url,
+    record_page_traffic,
     run_probes,
     run_recon,
     run_requests,
@@ -4214,6 +4216,14 @@ class NativeOrchestrator:
             started_at=task.get("started_at") if keep_started else now_iso(),
         )
         add_event(task_id, "agent", "主控 Agent 已接管", "开始复核授权范围并拆解任务。")
+        sandbox = await asyncio.to_thread(sandbox_status)
+        add_event(
+            task_id,
+            "tool" if sandbox["image_ready"] else "error",
+            "沙箱预检通过" if sandbox["image_ready"] else "沙箱不可用",
+            sandbox["detail"],
+            {"tool": "sandbox-exec", **sandbox},
+        )
 
         try:
             if mode == "source":
@@ -8581,7 +8591,7 @@ class NativeOrchestrator:
                 f"统一侦察收集到 {len(endpoints)} 个接口，交由模型自主规划测试。",
                 {"endpoints": len(endpoints), "pipeline": "base+api+domain+path+fingerprint"},
             )
-            seed_surface_intents(
+            record_surface_anchors(
                 task_id,
                 [str(item.get("path") or "") for item in endpoints],
                 agent="agent_loop",
@@ -9178,7 +9188,7 @@ class NativeOrchestrator:
                     },
                 )
             update_task(task_id, phase="research", progress=35)
-            seed_surface_intents(
+            record_surface_anchors(
                 task_id,
                 [str(item.get("path") or "") for item in endpoints],
                 agent="codex",
@@ -10972,24 +10982,7 @@ class NativeOrchestrator:
         tool_id: str,
         page: FetchedPage,
     ) -> dict[str, Any]:
-        return record_traffic_exchange(
-            task_id=task["id"],
-            organization_id=task["organization_id"],
-            tool_id=tool_id,
-            method=page.method,
-            url=page.url,
-            response_status=page.status,
-            response_headers=page.headers,
-            response_body=page.body,
-            response_truncated=page.truncated,
-            duration_ms=page.duration_ms,
-            content_type=page.content_type,
-            request_headers=page.request_headers
-            or {
-                "accept": "*/*",
-                "user-agent": "AIPentest-Native/0.1",
-            },
-        )
+        return record_page_traffic(task, tool_id=tool_id, page=page)
 
     def _replay_has_session_approval(
         self,

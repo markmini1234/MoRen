@@ -711,7 +711,7 @@ def test_orchestrator_defaults_to_intent_loop_and_preserves_explicit_parallel(
             "pipeline_model_endpoints",
             lambda p: [{"method": "GET", "path": "/rest/products/search"}],
         )
-        monkeypatch.setattr(orch, "seed_surface_intents", lambda *a, **k: None)
+        monkeypatch.setattr(orch, "record_surface_anchors", lambda *a, **k: None)
         monkeypatch.setattr(orch, "finalize_surface_intents", lambda *a, **k: 0)
         monkeypatch.setattr(orch, "add_coverage_entry", lambda *a, **k: None)
         monkeypatch.setattr(orch, "_write_domain_surface_coverage", lambda *a, **k: None)
@@ -1197,3 +1197,127 @@ def test_intent_worker_clean_early_exit_nudges_to_continue(tmp_path, monkeypatch
     assert summary["status"] == "COMPLETED"
     assert summary["handoff_received"] is True
     assert len(prompts) == 2
+
+
+def test_worker_prompt_recalls_cwe_payload_knowledge(monkeypatch) -> None:
+    captured: dict = {}
+
+    def fake_resolve(**kwargs):
+        captured.update(kwargs)
+        return {
+            "status": "complete",
+            "items": [
+                {
+                    "id": "knowledge_corpus-deserialization",
+                    "kind": "payload",
+                    "title": "反序列化利用线索",
+                    "summary": "不可信数据被原生反序列化",
+                    "source_id": "source_pat",
+                    "payload_excerpt": "java -jar ysoserial.jar CC6 'id'",
+                }
+            ],
+        }
+
+    monkeypatch.setattr(ip, "resolve_stage_knowledge", fake_resolve)
+    prompt = ip.build_intent_worker_prompt(
+        {
+            "id": "task_prompt",
+            "target": "http://127.0.0.1:3000",
+            "prompt": "测一下",
+            "scope_snapshot": ["http://127.0.0.1:3000"],
+            "organization_id": "",
+        },
+        {
+            "id": "intent_prompt",
+            "metadata": {"cwe": "CWE-502", "title": "Java 反序列化 RCE"},
+        },
+    )
+
+    assert captured["stage_id"] == "research"
+    assert captured["role_id"] == "vulnerability_research"
+    assert captured["queries"][0].domains == ("payload",)
+    assert "知识召回（CWE-502" in prompt
+    assert "knowledge_corpus-deserialization" in prompt
+    assert "source_pat" in prompt
+    assert "ysoserial" in prompt
+
+
+def test_worker_prompt_skips_knowledge_without_cwe(monkeypatch) -> None:
+    monkeypatch.setattr(
+        ip,
+        "resolve_stage_knowledge",
+        lambda **kwargs: (_ for _ in ()).throw(AssertionError("不应查询知识库")),
+    )
+
+    prompt = ip.build_intent_worker_prompt(
+        {
+            "id": "task_prompt",
+            "target": "http://127.0.0.1:3000",
+            "prompt": "测一下",
+            "scope_snapshot": ["http://127.0.0.1:3000"],
+            "organization_id": "",
+        },
+        {"id": "intent_prompt", "metadata": {"title": "探测入口 /login"}},
+    )
+
+    assert "知识召回" not in prompt
+
+
+def test_persist_dedupes_intents_by_path_and_cwe(tmp_path, monkeypatch) -> None:
+    task = _configure(tmp_path, monkeypatch)
+    first, _ = ip.filter_new_intents(task, [_raw_intent()])
+    assert len(ip.persist_planner_intents(task["id"], first)) == 1
+
+    same_target_other_param, _ = ip.filter_new_intents(
+        task, [_raw_intent(title="测 sort 参数排序注入", parameters=["sort"])]
+    )
+    assert len(same_target_other_param) == 1
+    assert ip.persist_planner_intents(task["id"], same_target_other_param) == []
+
+    other_cwe, _ = ip.filter_new_intents(
+        task,
+        [_raw_intent(title="搜索框反射 XSS", vuln_type="xss", cwe="CWE-79", parameters=[])],
+    )
+    assert len(ip.persist_planner_intents(task["id"], other_cwe)) == 1
+    assert len(store_module.list_runtime_intents(task["id"])) == 2
+
+
+def test_intent_budget_scales_with_complexity(tmp_path, monkeypatch) -> None:
+    task = _configure(tmp_path, monkeypatch)
+
+    light, _ = ip.filter_new_intents(
+        task,
+        [
+            _raw_intent(
+                title="读取 robots 与备份文件",
+                target_endpoint="/robots.txt",
+                vuln_type="exposure",
+                cwe="CWE-200",
+                parameters=[],
+                priority=30,
+                budget_seconds=None,
+                max_requests=None,
+            )
+        ],
+    )
+    heavy, _ = ip.filter_new_intents(
+        task,
+        [
+            _raw_intent(
+                title="登录接口批量赋值提权",
+                target_endpoint="/rest/user/login",
+                method_hint="POST",
+                vuln_type="mass_assignment",
+                cwe="CWE-915",
+                parameters=["email", "password", "role"],
+                priority=90,
+                budget_seconds=None,
+                max_requests=None,
+            )
+        ],
+    )
+
+    assert light[0]["budget_seconds"] < heavy[0]["budget_seconds"]
+    assert light[0]["max_requests"] < heavy[0]["max_requests"]
+    assert 60 <= light[0]["budget_seconds"] <= 900
+    assert heavy[0]["budget_seconds"] <= 900

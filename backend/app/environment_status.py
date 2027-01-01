@@ -28,6 +28,7 @@ DOCKER_TIMEOUT_SECONDS = 8
 _CACHE_TTL_SECONDS = 20.0
 _CACHE_LOCK = threading.Lock()
 _CACHE: tuple[float, dict[str, Any]] | None = None
+_SANDBOX_CACHE: tuple[float, dict[str, Any]] | None = None
 
 
 def _run_docker(docker: str, *args: str) -> subprocess.CompletedProcess[str]:
@@ -42,7 +43,21 @@ def _run_docker(docker: str, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def _sandbox_status() -> dict[str, Any]:
+def sandbox_status(*, refresh: bool = False) -> dict[str, Any]:
+    """沙箱可用性检查（20 秒缓存，避免每次工具调用都拉起 docker 子进程）。"""
+    global _SANDBOX_CACHE
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        cached = _SANDBOX_CACHE
+    if cached is not None and not refresh and now - cached[0] < _CACHE_TTL_SECONDS:
+        return cached[1]
+    value = _probe_sandbox()
+    with _CACHE_LOCK:
+        _SANDBOX_CACHE = (time.monotonic(), value)
+    return value
+
+
+def _probe_sandbox() -> dict[str, Any]:
     image = os.environ.get("AIPENTEST_SANDBOX_IMAGE", "").strip() or DEFAULT_SANDBOX_IMAGE
     docker = shutil.which("docker")
     if not docker:
@@ -131,7 +146,7 @@ def environment_status() -> dict[str, Any]:
         if _CACHE and now - _CACHE[0] < _CACHE_TTL_SECONDS:
             return _CACHE[1]
     value = {
-        "sandbox": _sandbox_status(),
+        "sandbox": _probe_sandbox(),
         "tools": _tools_status(),
     }
     with _CACHE_LOCK:

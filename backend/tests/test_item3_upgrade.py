@@ -297,6 +297,16 @@ def test_run_artifact_analysis_uses_sandbox(tmp_path, monkeypatch) -> None:
 
 
 def test_sandbox_analyze_handler_uses_traffic_exchange(monkeypatch) -> None:
+    monkeypatch.setattr(
+        mcp,
+        "sandbox_status",
+        lambda **kwargs: {
+            "image_ready": True,
+            "status": "ready",
+            "image": "demo:latest",
+            "detail": "stub",
+        },
+    )
     task = {
         "id": "task_a",
         "target": "http://example.test",
@@ -348,3 +358,29 @@ def test_sandbox_analyze_handler_uses_traffic_exchange(monkeypatch) -> None:
     assert result["tool_execution_id"] == "tool_sandbox"
     assert recorded["tool_id"] == "sandbox-analyze"
     assert recorded["status"] == "COMPLETED"
+
+
+def test_sandbox_analyze_blocked_when_sandbox_unavailable(monkeypatch) -> None:
+    monkeypatch.setattr(
+        mcp,
+        "sandbox_status",
+        lambda **kwargs: {
+            "image_ready": False,
+            "status": "docker_unavailable",
+            "image": "aipentest-sandbox:local",
+            "detail": "Docker 守护进程不可用：未启动",
+        },
+    )
+    touched: list[dict] = []
+    monkeypatch.setattr(
+        mcp, "run_artifact_analysis", lambda **kwargs: touched.append(kwargs)
+    )
+
+    result = mcp._sandbox_analyze(
+        {"id": "task_a", "target": "http://example.test"}, {"path": "/source/a.js"}
+    )
+
+    assert result["blocked"] is True
+    assert result["sandbox_unavailable"] is True
+    assert "Docker 守护进程不可用" in result["reason"]
+    assert touched == []

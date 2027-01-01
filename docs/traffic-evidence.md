@@ -3,6 +3,7 @@
 ## 流量记录
 
 - 原生 Recon 与 HTTP Evidence Probe 的每个实际响应写入 `traffic_exchanges`。
+- 统一侦察链（`run_recon_pipeline`）的首页、robots、favicon、JS、OpenAPI 与主动路径探测同样入库，`tool_id='recon'`；`coverage.recon_traffic.recorded` 记录本轮写入条数，用于核对“侦察请求数 = 入账条数”。
 - 元数据包含任务、工具、方法、主机、URL、状态码、安全响应头、正文哈希、大小、耗时、截断标记和安全正文预览。
 - 原始响应正文保存在 `data/traffic/<organization>/<task>/<exchange>-response.bin`，目录 0700、文件 0600。
 - 响应正文预览会隐藏常见密码、Token、API Key、私钥赋值和 Bearer 凭证；Cookie 与 Authorization 等头不会原文入库。
@@ -14,6 +15,7 @@
 - 原生 Web 探针会优先根据 Finding evidence 中的 `request_key`（方法、路径、查询参数、请求头与请求体摘要）绑定精确请求；只有旧证据缺少 `request_key` 时才回退到 URL。确认项使用 `proof`，待复核项使用 `verification`。
 - 手动绑定接口拒绝跨任务引用，防止把另一个任务的流量作为本任务证据。
 - 同一 Finding、流量和角色重复绑定时更新说明，不生成重复关系。
+- MCP `login` 在 `credential_source="guess"`（默认值）且登录成功时自动登记一条 CWE-521 弱口令 Finding（`related_cwe` 含 CWE-798），证据与复现步骤都绑定成功登录的 `exchange_id`，口令只以“首字符 + 掩码”形式入库；`discovered` / `operator` 来源不自动落 Finding。
 
 ## 审批门
 

@@ -274,6 +274,37 @@ def test_codex_cli_stderr_large_does_not_deadlock(tmp_path, monkeypatch) -> None
     assert res["reply"] == "ok"
 
 
+def test_codex_agent_passes_docker_env_to_mcp_child(tmp_path, monkeypatch) -> None:
+    args_file = tmp_path / "argv.txt"
+    script = tmp_path / "dump-codex"
+    script.write_text(
+        f"""#!/bin/sh
+printf '%s\\n' "$@" > {str(args_file)!r}
+printf '%s\\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":"ok"}}}}'
+""",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    monkeypatch.setenv(codex_cli.CODEX_BINARY_ENV, str(script))
+    monkeypatch.setattr(
+        codex_cli,
+        "codex_home_env",
+        lambda: {
+            "HOME": str(tmp_path / "codex-home"),
+            "CODEX_HOME": str(tmp_path / "codex-home"),
+            "DOCKER_HOST": "unix:///tmp/colima.sock",
+            "DOCKER_CONFIG": "/tmp/host-docker",
+        },
+    )
+
+    res = asyncio.run(codex_cli.run_codex_agent("hi", cwd=str(tmp_path), timeout_seconds=10))
+
+    assert res["reply"] == "ok"
+    argv = args_file.read_text(encoding="utf-8")
+    assert 'DOCKER_HOST="unix:///tmp/colima.sock"' in argv
+    assert 'DOCKER_CONFIG="/tmp/host-docker"' in argv
+
+
 def test_fingerprint_matcher_and_product_match() -> None:
     ctx = {
         "status": 200,

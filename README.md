@@ -148,6 +148,7 @@ git clone https://github.com/markmini1234/MoRen.git && cd MoRen
   <a href="docs/agent-team.md">Agent 团队边界</a> ·
   <a href="docs/dual-graph.md">资产×探索双图</a> ·
   <a href="docs/traffic-evidence.md">流量证据规范</a> ·
+  <a href="docs/waf-bypass.md">WAF 指纹与变异</a> ·
   <a href="docs/research-sandbox.md">研究沙箱</a> ·
   <a href="docs/toolchain.md">工具链说明</a> ·
   <a href="docs/knowledge-packs.md">知识包与环境安装</a> ·

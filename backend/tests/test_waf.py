@@ -67,7 +67,7 @@ def test_detect_waf_unknown_403_is_conservative() -> None:
     assert detection.confidence < 0.5
 
 
-def test_build_probe_variants_covers_bounded_encoding_ladder() -> None:
+def test_build_probe_variants_prioritizes_payload_class() -> None:
     probe = PlannedProbe(
         method="POST",
         path="/search",
@@ -79,13 +79,11 @@ def test_build_probe_variants_covers_bounded_encoding_ladder() -> None:
 
     variants = waf.build_probe_variants(probe, max_variants=6)
 
-    assert [item.name for item in variants] == [
-        "double_url_encode",
-        "case_swap",
-        "sql_comment",
-        "html_entity",
-        "whitespace_swap",
-        "content_type_form",
+    names = [item.name for item in variants]
+    assert names[0] == "double_url_encode"
+    assert {"sql_comment", "sql_inline_comment", "sql_whitespace"} <= set(names)
+    assert "content_type_form" in [
+        item.name for item in waf.build_probe_variants(probe, max_variants=10)
     ]
     for index, item in enumerate(variants, start=1):
         assert item.probe.canonical_key != probe.canonical_key
@@ -96,7 +94,90 @@ def test_build_probe_variants_covers_bounded_encoding_ladder() -> None:
         assert item.original_payload["path"] == "/search"
         assert item.original_payload["content_type"] == "application/json"
     assert variants[0].probe.query["q"] == "%27%20OR%201%3D1--"
-    assert variants[-1].probe.content_type == "application/x-www-form-urlencoded"
+
+
+def test_build_probe_variants_skips_sql_transforms_for_xss_payload() -> None:
+    probe = PlannedProbe(
+        method="GET",
+        path="/comment",
+        query={"text": "<img src=x onerror=alert(1)>"},
+        purpose="测试 XSS 载荷变异",
+    )
+
+    names = [item.name for item in waf.build_probe_variants(probe, max_variants=10)]
+
+    assert "html_entity" in names
+    assert "sql_comment" not in names
+    assert "sql_inline_comment" not in names
+    assert "sql_whitespace" not in names
+
+
+def test_build_probe_variants_adds_command_ifs_for_command_payload() -> None:
+    probe = PlannedProbe(
+        method="POST",
+        path="/diag",
+        body={"host": "; cat /etc/passwd"},
+        content_type="application/json",
+        purpose="测试命令注入变异",
+    )
+
+    by_name = {
+        item.name: item for item in waf.build_probe_variants(probe, max_variants=10)
+    }
+
+    assert by_name["cmd_ifs"].probe.body["host"] == ";${IFS}cat${IFS}/etc/passwd"
+    assert "sql_comment" not in by_name
+
+
+def test_build_probe_variants_adds_header_and_path_variants() -> None:
+    probe = PlannedProbe(
+        method="GET",
+        path="/api/Admin",
+        query={"id": "7"},
+        purpose="测试 Header 与路径变异",
+    )
+
+    by_name = {
+        item.name: item for item in waf.build_probe_variants(probe, max_variants=10)
+    }
+
+    assert by_name["xff_spoof"].probe.headers["x-forwarded-for"] == "127.0.0.1"
+    chain = by_name["forwarded_chain"].probe.headers
+    assert chain["x-forwarded-for"] == "127.0.0.1, 10.0.0.1"
+    assert chain["x-real-ip"] == "127.0.0.1"
+    assert "Googlebot" in by_name["ua_crawler"].probe.headers["user-agent"]
+    assert "x-forwarded-for" not in probe.headers
+    assert by_name["path_case_swap"].probe.path == "/api/aDMIN"
+    assert by_name["path_trailing_slash"].probe.path == "/api/Admin/"
+    for item in by_name.values():
+        assert "//" not in item.probe.path
+        assert ".." not in item.probe.path
+
+
+def test_build_probe_variants_reorders_ladder_by_vendor() -> None:
+    probe = PlannedProbe(
+        method="GET",
+        path="/search",
+        query={"q": "' UNION SELECT password FROM users--"},
+        purpose="测试厂商优先级",
+    )
+
+    modsecurity = [
+        item.name
+        for item in waf.build_probe_variants(
+            probe, max_variants=4, vendor="modsecurity"
+        )
+    ]
+    cloudflare = [
+        item.name
+        for item in waf.build_probe_variants(
+            probe, max_variants=4, vendor="cloudflare"
+        )
+    ]
+
+    assert modsecurity[0] == "sql_comment"
+    assert cloudflare[0] == "double_url_encode"
+    assert modsecurity != cloudflare
 
 
 def test_detect_waf_cookie_signals_and_captcha_block_type() -> None:
@@ -150,6 +231,17 @@ def test_detect_waf_cookie_signals_and_captcha_block_type() -> None:
         "blocked",
     )
     assert safeline.vendor == "safeline"
+
+
+def test_detect_waf_domestic_vendors_require_block_status() -> None:
+    nsfocus = waf.detect_waf(403, {}, "<h1>NSFOCUS 绿盟科技 拦截</h1>")
+    tencent = waf.detect_waf(403, {}, "腾讯云 Web 应用防火墙拦截")
+    normal_page = waf.detect_waf(200, {}, "欢迎使用腾讯云服务")
+
+    assert nsfocus.vendor == "nsfocus"
+    assert nsfocus.blocked is True
+    assert tencent.vendor == "tencent_waf"
+    assert normal_page.vendor == "none"
 
 
 def test_normal_page_with_recaptcha_widget_is_not_blocked() -> None:
@@ -332,6 +424,8 @@ def test_waf_probe_retries_variants_until_reached_application(
     assert result["successful_variant"]["variant_id"] == "wafv_01"
     assert result["successful_variant"]["original_payload"]["query"]["q"] == "' OR 1=1--"
     assert result["successful_variant"]["exchange_id"] == "ex_variant"
+    assert result["variant_plan"]["vendor"] == "cloudflare"
+    assert result["variant_plan"]["names"][0] == "double_url_encode"
     assert len(result["attempts"]) == 2
     assert result["attempts"][1]["variant_id"] == "wafv_01"
     assert result["attempts"][1]["original_payload"]["path"] == "/search"

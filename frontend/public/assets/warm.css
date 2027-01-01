@@ -10584,3 +10584,318 @@ a {
     grid-template-columns: 1fr;
   }
 }
+
+/* Task detail workspace: warm-gold mirror for task detail tabs, panes and the
+   execution side card (added after the bundled dark-only components). */
+.task-detail-tabs {
+  background: rgba(251, 248, 242, 0.82);
+}
+
+.task-detail-tab {
+  color: #958768;
+}
+
+.task-detail-tab:hover {
+  color: #504739;
+  background: rgba(30, 25, 17, 0.04);
+}
+
+.task-detail-tab.active {
+  box-shadow: 0 5px 14px rgba(70, 55, 32, 0.16);
+}
+
+.task-detail-tab em {
+  background: rgba(30, 25, 17, 0.07);
+}
+
+.task-detail-tab.active em {
+  background: rgba(0, 0, 0, 0.13);
+}
+
+.task-detail-pane-head h2 {
+  color: #2e2518;
+}
+
+.task-detail-pane-head p {
+  color: #81755b;
+}
+
+.task-detail-summary-grid article {
+  background:
+    linear-gradient(145deg, rgba(147, 108, 32, 0.05), transparent 50%),
+    rgba(30, 25, 17, 0.024);
+}
+
+.task-detail-summary-grid span {
+  color: #8f8266;
+}
+
+.task-detail-summary-grid strong {
+  color: #2a2114;
+}
+
+.task-detail-summary-grid small {
+  color: #8a7e64;
+}
+
+.task-detail-block {
+  background: rgba(30, 25, 17, 0.024);
+}
+
+.task-detail-block h3 {
+  color: #5a4d33;
+}
+
+.task-detail-block p {
+  color: #7f7359;
+}
+
+.task-detail-block dt {
+  color: #8f8266;
+}
+
+.task-detail-block dd {
+  color: #4d4435;
+}
+
+.task-risk-distribution > div {
+  color: #7f7359;
+  background: rgba(30, 25, 17, 0.02);
+}
+
+.task-risk-distribution .severity-critical strong,
+.task-risk-distribution .severity-high strong {
+  color: #952311;
+}
+
+.task-risk-distribution .severity-medium strong {
+  color: #8f711d;
+}
+
+.task-risk-distribution .severity-low strong {
+  color: #396e88;
+}
+
+.task-detail-plan article {
+  background: rgba(30, 25, 17, 0.02);
+}
+
+.task-detail-plan article > i {
+  color: #8f8266;
+}
+
+.task-detail-plan article.completed > i {
+  color: #2e6f4c;
+  border-color: rgba(60, 139, 98, 0.3);
+}
+
+.task-detail-plan article.running > i {
+  color: #936c20;
+}
+
+.task-detail-plan strong {
+  color: #4d4435;
+}
+
+.task-detail-plan small {
+  color: #8f8266;
+}
+
+.task-agent-card {
+  background: rgba(30, 25, 17, 0.02);
+}
+
+.task-agent-card header strong {
+  color: #4d4435;
+}
+
+.task-agent-card p {
+  color: #7f7359 !important;
+}
+
+.task-agent-card small {
+  color: #8f8266;
+}
+
+.task-intent-list strong {
+  color: #4d4435;
+}
+
+.task-intent-list small {
+  color: #8f8266;
+}
+
+.task-detail-finding,
+.task-retest-list > button {
+  background: rgba(30, 25, 17, 0.022);
+}
+
+.task-detail-finding:hover,
+.task-retest-list > button:hover {
+  background: rgba(147, 108, 32, 0.06);
+}
+
+.task-detail-finding > svg,
+.task-retest-list > button > svg {
+  color: #a39576;
+}
+
+.severity-badge.severity-critical,
+.severity-badge.severity-high {
+  color: #781303;
+  border-color: rgba(149, 35, 17, 0.25);
+}
+
+.severity-badge.severity-medium {
+  color: #876719;
+}
+
+.severity-badge.severity-low {
+  color: #375c6e;
+}
+
+.task-detail-finding-copy > strong,
+.task-retest-list strong {
+  color: #2e2518;
+}
+
+.task-detail-finding-copy small,
+.task-retest-list small {
+  color: #8f8266;
+}
+
+.task-detail-finding-copy code {
+  color: #6b5a3a;
+}
+
+.task-detail-finding-copy em {
+  color: #806a3c;
+}
+
+.task-detail-empty-state {
+  color: #8f8266;
+}
+
+.task-detail-empty-state strong {
+  color: #5a4d33;
+}
+
+.task-detail-empty-state p,
+.task-detail-empty {
+  color: #8f8266;
+}
+
+.task-coverage-table thead th {
+  color: #7f7359;
+  background: #f1ece0;
+}
+
+.task-coverage-table tbody th {
+  color: #4d4435;
+  background: rgba(30, 25, 17, 0.02);
+}
+
+.task-coverage-table tbody th small {
+  color: #8f8266;
+}
+
+.task-coverage-table td.coverage-cell.tested {
+  color: #2e6f4c;
+  background: rgba(60, 139, 98, 0.09);
+}
+
+.task-coverage-table td.coverage-cell.finding {
+  color: #952311;
+  background: rgba(149, 35, 17, 0.08);
+}
+
+.task-coverage-table td.coverage-cell.needs_review {
+  color: #876719;
+  background: rgba(143, 113, 29, 0.09);
+}
+
+.task-coverage-table td.coverage-cell.not_applicable {
+  color: #a69a80;
+}
+
+.task-coverage-table td.coverage-cell.untested,
+.task-coverage-table td.coverage-cell.empty {
+  color: #a69a80;
+}
+
+.task-coverage-gaps li {
+  color: #7f7359;
+}
+
+.task-coverage-gaps em {
+  color: #806a3c;
+}
+
+.task-report-summary {
+  background:
+    radial-gradient(circle at 15% 0%, rgba(147, 108, 32, 0.07), transparent 40%),
+    rgba(30, 25, 17, 0.02);
+}
+
+.task-report-summary > strong {
+  color: #2e2518;
+}
+
+.task-report-summary span {
+  color: #7f7359;
+}
+
+.conversation-execution-side {
+  background:
+    linear-gradient(180deg, rgba(147, 108, 32, 0.05), transparent 22%),
+    rgba(250, 248, 241, 0.88);
+}
+
+.conversation-execution-head h2 {
+  color: #2e2518;
+}
+
+.conversation-execution-progress strong {
+  color: #936c20;
+}
+
+.conversation-execution-progress span {
+  color: #a99f89;
+}
+
+.conversation-execution-stats span {
+  color: #8f8266;
+}
+
+.conversation-execution-block h3 {
+  color: #8f8266;
+}
+
+.conversation-execution-events strong {
+  color: #4d4435;
+}
+
+.conversation-execution-events small {
+  color: #a99f89;
+}
+
+.event-dot {
+  background: #c0b49b;
+}
+
+.event-dot.finding {
+  background: #c96a55;
+}
+
+.event-dot.tool {
+  background: #b08a3e;
+}
+
+.event-dot.error {
+  background: #c0503c;
+}
+
+.event-dot.agent,
+.event-dot.knowledge {
+  background: #5f93ad;
+}
