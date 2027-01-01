@@ -31,6 +31,14 @@ def clear_quarantine_list() -> None:
     _QUARANTINED_HOSTS.clear()
 
 
+def release_quarantined_endpoint(value: str) -> bool:
+    key = _endpoint_key(value)
+    if key and key in _QUARANTINED_HOSTS:
+        _QUARANTINED_HOSTS.discard(key)
+        return True
+    return False
+
+
 def quarantined_hosts() -> tuple[str, ...]:
     return tuple(sorted(_QUARANTINED_HOSTS))
 

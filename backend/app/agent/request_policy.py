@@ -86,7 +86,14 @@ def request_risk_signals(request: PlannedProbe) -> list[str]:
     return signals
 
 
-def request_is_destructive_read(request: PlannedProbe) -> bool:
+def request_is_destructive_read(
+    request: PlannedProbe, *, aggressive: bool = False
+) -> bool:
+    # aggressive=True 仅用于本地可丢弃靶场：此时不再对 GET 做“破坏性只读”
+    # 硬拒绝，改由普通 L3 会话审批兜底，避免误杀 /reset-password、/address/create
+    # 这类在靶场里本就需要访问的端点。
+    if aggressive:
+        return False
     return (
         request.method in {"GET", "HEAD", "OPTIONS"}
         and _request_get_has_state_change_hint(request)

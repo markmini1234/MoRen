@@ -34,9 +34,10 @@ class ToolGuardDecision:
 DENY_TARGET_MARKERS = (
     "169.254.169.254",
     "metadata.google.internal",
-    "file://",
     "gopher://",
 )
+# file:// 在本地可丢弃靶场里是合法的文件上传/本地读取测试手段；仅在非靶场硬拒绝。
+LAB_ALLOWED_TARGET_MARKERS = ("file://",)
 DENY_DESTRUCTIVE_READ_MARKERS = (
     '"state_change:get"',
     "state_change:get",
@@ -63,6 +64,7 @@ def evaluate_tool_guard(
     arguments_text: str = "",
     approval_granted: bool = False,
     approval_rejected: bool = False,
+    lab_mode: bool = False,
 ) -> ToolGuardDecision:
     combined = f"{target}\n{arguments_text}".lower()
     for marker in DENY_TARGET_MARKERS:
@@ -74,6 +76,16 @@ def evaluate_tool_guard(
                 rule="forbidden_target_marker",
                 reason=f"工具调用被硬规则拒绝：目标或参数包含禁止标记 {marker}",
             )
+    if not lab_mode:
+        for marker in LAB_ALLOWED_TARGET_MARKERS:
+            if marker in combined:
+                return ToolGuardDecision(
+                    decision="deny",
+                    tool_id=tool_id,
+                    action_level=action_level,
+                    rule="forbidden_target_marker",
+                    reason=f"工具调用被硬规则拒绝：目标或参数包含禁止标记 {marker}",
+                )
     for rule, pattern in DANGEROUS_PATTERNS:
         if pattern.search(combined):
             return ToolGuardDecision(
@@ -83,7 +95,7 @@ def evaluate_tool_guard(
                 rule=rule,
                 reason=f"工具调用被硬规则拒绝：命中危险动作规则 {rule}",
             )
-    if any(
+    if not lab_mode and any(
         marker in combined for marker in DENY_DESTRUCTIVE_READ_MARKERS
     ):
         return ToolGuardDecision(

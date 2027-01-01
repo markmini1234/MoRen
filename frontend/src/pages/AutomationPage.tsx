@@ -42,9 +42,14 @@ export function AutomationPage({
   const [runNow, setRunNow] = useState(true);
   const [busy, setBusy] = useState(false);
 
-  async function load() {
+  async function load(organizationId = organization?.id) {
+    if (!organizationId) {
+      setSchedules([]);
+      setError("");
+      return;
+    }
     try {
-      setSchedules(await endpoints.schedules());
+      setSchedules(await endpoints.schedules(organizationId));
       setError("");
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "自动化计划加载失败");
@@ -52,8 +57,9 @@ export function AutomationPage({
   }
 
   useEffect(() => {
-    void load();
-  }, []);
+    setSchedules([]);
+    void load(organization?.id);
+  }, [organization?.id]);
 
   async function create(event: React.FormEvent) {
     event.preventDefault();
@@ -78,7 +84,7 @@ export function AutomationPage({
       setOpen(false);
       setName("");
       setPrompt("");
-      await load();
+      await load(organization.id);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "自动化计划创建失败");
     } finally {

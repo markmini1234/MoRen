@@ -17,14 +17,13 @@ import {
   Sparkles,
   Target,
   TerminalSquare,
-  Workflow,
   Wrench,
   XCircle,
 } from "lucide-react";
 import { Logo } from "../components/Logo";
 import { ApprovalActions } from "../components/ApprovalActions";
 import { OperatorQuestionCard } from "../components/OperatorQuestionCard";
-import { ProtectionBanners } from "../components/ProtectionStatus";
+import { ProtectionBanners, extractProtection } from "../components/ProtectionStatus";
 import { endpoints } from "../api";
 import {
   findingStatusLabel,
@@ -68,10 +67,9 @@ interface ConversationRunProps {
   ) => Promise<void>;
   onAnswerQuestion: (questionId: string, answer: string) => Promise<void>;
   onRevokeApprovalGrant: (grantId: string) => Promise<void>;
-  onOpenBoard: () => void;
+  onReleaseHoneypot: (taskId: string) => Promise<void>;
   onOpenApprovals: () => void;
   onOpenFinding: (finding: Finding) => void;
-  onOpenDetailedExecution: () => void;
 }
 
 const runtimeStatusLabel: Record<string, string> = {
@@ -414,6 +412,7 @@ function TaskTurn({
   onDecideApproval,
   onAnswerQuestion,
   onRevokeApprovalGrant,
+  onReleaseHoneypot,
   approvalGrants,
   onOpenFinding,
   onOpenApprovals,
@@ -434,6 +433,7 @@ function TaskTurn({
   ) => Promise<void>;
   onAnswerQuestion: (questionId: string, answer: string) => Promise<void>;
   onRevokeApprovalGrant: (grantId: string) => Promise<void>;
+  onReleaseHoneypot: (taskId: string) => Promise<void>;
   approvalGrants: ApprovalGrant[];
   onOpenFinding: (finding: Finding) => void;
   onOpenApprovals: () => void;
@@ -617,7 +617,14 @@ function TaskTurn({
             </div>
           )}
 
-          <ProtectionBanners coverage={task.coverage} />
+          <ProtectionBanners
+            coverage={task.coverage}
+            onReleaseHoneypot={
+              extractProtection(task.coverage).honeypotActive
+                ? () => onReleaseHoneypot(task.id)
+                : undefined
+            }
+          />
 
           <p className={`agent-conclusion ${task.status.toLowerCase()}`}>
             {liveSummary ||
@@ -692,7 +699,7 @@ function TaskTurn({
               </button>
             )}
 
-          <details className="agent-operation-panel" open={latest}>
+          <details className="agent-operation-panel" hidden>
             <summary>
               <span>
                 <TerminalSquare size={14} />
@@ -1002,6 +1009,124 @@ function TaskTurn({
   );
 }
 
+export function ConversationExecutionCard({
+  task,
+  streamConnected,
+}: {
+  task: TaskDetail;
+  streamConnected: boolean;
+}) {
+  const runtime = task.runtime ?? {
+    intents: [],
+    workers: [],
+    tool_decisions: [],
+  };
+  const activeWorkers = runtime.workers.filter((worker) =>
+    ["PENDING", "RUNNING"].includes(worker.status),
+  ).length;
+  const recentEvents = [...task.events].slice(-6).reverse();
+
+  return (
+    <aside className="conversation-execution-side">
+      <header className="conversation-execution-head">
+        <div>
+          <span className="eyebrow">EXECUTION</span>
+          <h2>执行进度</h2>
+        </div>
+        <span className={`task-state ${task.status.toLowerCase()}`}>
+          {task.status === "RUNNING" && <i className="pulse-dot" />}
+          {taskStatusLabel[task.status]}
+        </span>
+      </header>
+      <div className="conversation-execution-progress">
+        <div>
+          <strong>{task.progress}%</strong>
+          <span>{task.phase || "—"}</span>
+        </div>
+        <div className="agent-progress-track">
+          <i
+            style={{ width: `${task.progress}%` }}
+            className={task.status.toLowerCase()}
+          />
+        </div>
+      </div>
+      <div className="conversation-execution-stats">
+        <span>{task.plan.length} 阶段</span>
+        <span>{task.events.length} 事件</span>
+        <span>{runtime.workers.length} Worker</span>
+        <span>{activeWorkers} 活跃</span>
+      </div>
+      <div className="conversation-execution-body">
+        {task.plan.length > 0 ? (
+          <PlanRail task={task} />
+        ) : (
+          <p className="agent-empty-note">主控 Agent 正在生成执行计划…</p>
+        )}
+
+        {task.todos.length > 0 && (
+          <section className="conversation-execution-block">
+            <h3>规划待办 {task.todos.length}</h3>
+            <ul className="conversation-todo-list">
+              {task.todos.slice(0, 6).map((todo) => (
+                <li key={todo.id} className={todo.status.toLowerCase()}>
+                  <i />
+                  <span>{todo.content}</span>
+                  <em>{todo.status.toLowerCase() === "completed" ? "已完成" : "待执行"}</em>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
+
+        {runtime.workers.length > 0 && (
+          <section className="conversation-execution-block">
+            <h3>Worker 状态</h3>
+            <div className="conversation-runtime-list">
+              {[...runtime.workers].slice(-5).reverse().map((worker) => (
+                <article key={worker.id}>
+                  <span className={`runtime-status ${worker.status.toLowerCase()}`}>
+                    {runtimeStatusLabel[worker.status] ?? worker.status}
+                  </span>
+                  <div>
+                    <strong>{worker.agent}</strong>
+                    <small>{worker.objective || "受控检查"}</small>
+                  </div>
+                </article>
+              ))}
+            </div>
+          </section>
+        )}
+
+        <section className="conversation-execution-block">
+          <h3>最近事件</h3>
+          <div className="conversation-execution-events">
+            {recentEvents.map((event) => (
+              <article key={event.id}>
+                <span className={`event-dot ${event.type}`} />
+                <div>
+                  <strong>{event.title}</strong>
+                  <small>{formatDate(event.created_at)}</small>
+                </div>
+              </article>
+            ))}
+            {recentEvents.length === 0 && (
+              <p className="agent-empty-note">等待首批执行事件。</p>
+            )}
+            {task.status === "RUNNING" && (
+              <div className="thinking-row">
+                <span />
+                <span />
+                <span />
+                {streamConnected ? "正在根据最新事件继续规划" : "实时连接重连中"}
+              </div>
+            )}
+          </div>
+        </section>
+      </div>
+    </aside>
+  );
+}
+
 export function ConversationRun({
   conversation,
   streamConnected,
@@ -1015,10 +1140,9 @@ export function ConversationRun({
   onDecideApproval,
   onAnswerQuestion,
   onRevokeApprovalGrant,
-  onOpenBoard,
+  onReleaseHoneypot,
   onOpenApprovals,
   onOpenFinding,
-  onOpenDetailedExecution,
 }: ConversationRunProps) {
   const feedRef = useRef<HTMLDivElement>(null);
   const [message, setMessage] = useState("");
@@ -1251,14 +1375,6 @@ export function ConversationRun({
               </button>
             </>
           )}
-          <button className="btn btn-ghost" onClick={onOpenBoard}>
-            <Workflow size={14} />
-            协作画板
-          </button>
-          <button className="btn btn-ghost" onClick={onOpenDetailedExecution}>
-            <TerminalSquare size={14} />
-            原始执行轨
-          </button>
         </div>
       </header>
 
@@ -1275,6 +1391,7 @@ export function ConversationRun({
               onDecideApproval={onDecideApproval}
               onAnswerQuestion={onAnswerQuestion}
               onRevokeApprovalGrant={onRevokeApprovalGrant}
+              onReleaseHoneypot={onReleaseHoneypot}
               approvalGrants={
                 index === conversation.length - 1
                   ? task.approval_grants

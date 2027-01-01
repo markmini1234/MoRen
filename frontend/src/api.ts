@@ -98,7 +98,14 @@ export async function apiPage<T>(
 }
 
 export const endpoints = {
-  bootstrap: () => api<BootstrapData>("/api/bootstrap"),
+  bootstrap: (organizationId?: string) =>
+    api<BootstrapData>(
+      `/api/bootstrap${
+        organizationId
+          ? `?organization_id=${encodeURIComponent(organizationId)}`
+          : ""
+      }`,
+    ),
   chat: (messages: { role: "system" | "user" | "assistant"; content: string }[]) =>
     api<{ reply: string; model: string }>("/api/chat", {
       method: "POST",
@@ -187,6 +194,8 @@ export const endpoints = {
   task: (id: string) => api<TaskDetail>(`/api/tasks/${id}`),
   taskConversation: (id: string) =>
     api<TaskDetail[]>(`/api/tasks/${id}/conversation`),
+  taskRetests: (id: string) =>
+    api<{ items: Task[] }>(`/api/tasks/${id}/retests`),
   retestTask: (id: string) =>
     api<TaskDetail>(`/api/tasks/${id}/retest`, {
       method: "POST",
@@ -211,21 +220,27 @@ export const endpoints = {
     api<TaskDetail>(`/api/tasks/${id}/cancel`, {
       method: "POST",
     }),
-  tasks: () => api<Task[]>("/api/tasks?limit=30"),
+  releaseHoneypotQuarantine: (id: string, note = "") =>
+    api<TaskDetail>(`/api/tasks/${id}/honeypot/release`, {
+      method: "POST",
+      body: JSON.stringify({ note }),
+    }),
+  tasks: (organizationId: string) =>
+    api<Task[]>(
+      `/api/tasks?limit=30&organization_id=${encodeURIComponent(organizationId)}`,
+    ),
   tasksPage: (payload: {
     limit?: number;
     offset?: number;
     status?: string;
     query?: string;
-    organization_id?: string;
+    organization_id: string;
   }) => {
     const params = new URLSearchParams({
       limit: String(payload.limit ?? 30),
       offset: String(payload.offset ?? 0),
+      organization_id: payload.organization_id,
     });
-    if (payload.organization_id) {
-      params.set("organization_id", payload.organization_id);
-    }
     if (payload.status) params.set("status", payload.status);
     if (payload.query) params.set("query", payload.query);
     return apiPage<Task>(`/api/tasks?${params.toString()}`);
@@ -368,7 +383,10 @@ export const endpoints = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  schedules: () => api<Schedule[]>("/api/schedules"),
+  schedules: (organizationId: string) =>
+    api<Schedule[]>(
+      `/api/schedules?organization_id=${encodeURIComponent(organizationId)}`,
+    ),
   createSchedule: (payload: {
     organization_id: string;
     name: string;
@@ -440,7 +458,14 @@ export const endpoints = {
     api<McpServer>(`/api/mcp/servers/${id}/refresh`, { method: "POST" }),
   deleteMcpServer: (id: string) =>
     api<{ deleted: boolean }>(`/api/mcp/servers/${id}`, { method: "DELETE" }),
-  findings: () => api<Finding[]>("/api/findings?limit=50"),
+  findings: (organizationId?: string) =>
+    api<Finding[]>(
+      `/api/findings?limit=50${
+        organizationId
+          ? `&organization_id=${encodeURIComponent(organizationId)}`
+          : ""
+      }`,
+    ),
   findingsPage: (payload: {
     limit?: number;
     offset?: number;

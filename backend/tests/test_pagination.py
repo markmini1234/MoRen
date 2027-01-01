@@ -204,3 +204,43 @@ def test_task_findings_and_overview_are_scoped_by_organization(
     assert second_overview["tasks_total"] == 1
     assert second_overview["findings_total"] == 1
     assert second_overview["severity_counts"]["LOW"] == 1
+
+
+def test_schedules_can_be_scoped_by_organization(tmp_path, monkeypatch) -> None:
+    _configure(tmp_path, monkeypatch)
+    second_org = store_module.create_organization(
+        "proj_default",
+        "第二授权单位",
+        "AUTH-2",
+        ["https://second.example"],
+    )
+    store_module.create_schedule(
+        project_id="proj_default",
+        organization_id="org_lab",
+        name="first schedule",
+        mode="web",
+        prompt="check first",
+        target="https://example.com",
+        source_id=None,
+        task_config={},
+        interval_minutes=60,
+        next_run_at=None,
+    )
+    store_module.create_schedule(
+        project_id="proj_default",
+        organization_id=second_org["id"],
+        name="second schedule",
+        mode="web",
+        prompt="check second",
+        target="https://second.example",
+        source_id=None,
+        task_config={},
+        interval_minutes=60,
+        next_run_at=None,
+    )
+
+    first = store_module.list_schedules(organization_id="org_lab")
+    second = store_module.list_schedules(organization_id=second_org["id"])
+    assert [item["name"] for item in first] == ["first schedule"]
+    assert [item["name"] for item in second] == ["second schedule"]
+    assert len(store_module.list_schedules()) == 2

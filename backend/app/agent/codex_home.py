@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from pathlib import Path
 from typing import Any
@@ -182,4 +183,17 @@ def sync_codex_home() -> Path:
 
 def codex_home_env() -> dict[str, str]:
     home = str(sync_codex_home())
-    return {"HOME": home, "CODEX_HOME": home}
+    # 隔离 HOME 会挡住 Playwright 浏览器缓存与 Docker(colima) context 的查找路径，
+    # 导致“浏览器启动失败 / 沙箱镜像误报缺失”。这里保留隔离 HOME（防止宿主
+    # ~/.agents、~/.codex 泄漏进运行），但显式把 Playwright 与 Docker 资源指回宿主。
+    env = {"HOME": home, "CODEX_HOME": home}
+    host_home = os.environ.get("HOME", "")
+    if host_home:
+        host = Path(host_home)
+        playwright_cache = host / "Library" / "Caches" / "ms-playwright"
+        if playwright_cache.is_dir():
+            env["PLAYWRIGHT_BROWSERS_PATH"] = str(playwright_cache)
+        docker_config = host / ".docker"
+        if docker_config.is_dir():
+            env["DOCKER_CONFIG"] = str(docker_config)
+    return env

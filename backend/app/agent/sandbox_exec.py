@@ -180,6 +180,8 @@ def build_sandbox_docker_command(
     source_snapshot: Path | None = None,
     uid: int | None = None,
     gid: int | None = None,
+    network: str = "none",
+    allowed_hosts: tuple[str, ...] = (),
 ) -> list[str]:
     sandbox_uid = os.getuid() if uid is None else uid
     sandbox_gid = os.getgid() if gid is None else gid
@@ -190,8 +192,6 @@ def build_sandbox_docker_command(
         "--init",
         "--name",
         container_name,
-        "--network",
-        "none",
         "--pull",
         "never",
         "--read-only",
@@ -224,6 +224,20 @@ def build_sandbox_docker_command(
         "--volume",
         f"{workspace.resolve()}:/workspace:rw",
     ]
+    if network == "none":
+        args.extend(["--network", "none"])
+    else:
+        # 受控出网仅用于本地 loopback 靶场：容器经 host-gateway 访问宿主靶场。
+        args.extend(["--network", "bridge"])
+        seen: set[str] = set()
+        for host in allowed_hosts:
+            host = str(host or "").strip()
+            if not host or host in seen:
+                continue
+            seen.add(host)
+            args.extend(["--add-host", f"{host}:host-gateway"])
+        if "host.docker.internal" not in seen:
+            args.extend(["--add-host", "host.docker.internal:host-gateway"])
     if source_snapshot is not None:
         args.extend([
             "--volume",
@@ -257,9 +271,13 @@ def run_sandbox_command(
     source_snapshot: Path | None = None,
     runtime_root: Path | None = None,
     image: str | None = None,
+    network: str = "none",
+    allowed_hosts: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,120}", task_id):
         raise ValueError("任务 ID 不符合沙箱目录约束")
+    if network not in {"none", "lab-bridge"}:
+        raise ValueError("sandbox 网络模式仅支持 none 或 lab-bridge")
     command = command.strip()
     if not command:
         raise ValueError("sandbox 命令不能为空")
@@ -302,7 +320,7 @@ def run_sandbox_command(
         "command": command,
         "image": resolved_image,
         "timeout_seconds": timeout_seconds,
-        "network": "none",
+        "network": "none" if network == "none" else "bridge(lab)",
         "workspace": "/workspace",
         "source_snapshot": "/source" if source_path else "",
         "status": "blocked",
@@ -346,6 +364,8 @@ def run_sandbox_command(
         workspace=workspace,
         command=command,
         source_snapshot=source_path,
+        network="none" if network == "none" else "bridge",
+        allowed_hosts=allowed_hosts,
     )
     stdout_bytes = bytearray()
     stderr_bytes = bytearray()

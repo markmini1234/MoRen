@@ -17,23 +17,34 @@ test.describe.serial("AIPentest product flows", () => {
       timeout: 25_000,
     });
     await expect(page.locator(".conversation-turn .finding-preview")).toHaveCount(7);
-    await expect(page.locator(".agent-operation-panel")).toContainText("进度与操作详情");
-    await expect(page.locator(".agent-operation-panel")).toContainText("规划待办");
-    await expect(page.locator(".agent-operation-panel")).toContainText("Planner × Worker");
-    await expect(page.locator(".conversation-guard-trail")).toContainText("工具门禁决策");
+    await expect(page.locator(".conversation-execution-side")).toContainText("执行进度");
+    await expect(page.locator(".conversation-execution-side")).toContainText("最近事件");
     await expect(page.locator('.conversation-head .export-group a[href*="format=md"]')).toBeVisible();
     await expect(page.locator('.conversation-head .export-group a[href*="format=json"]')).toBeVisible();
     await expect(page.locator('.conversation-head .export-group a[href*="format=sarif"]')).toBeVisible();
+    await expect(page.getByRole("tab", { name: "会话" })).toHaveAttribute("aria-selected", "true");
+    await page.getByRole("tab", { name: "总览" }).click();
+    await expect(page.locator(".task-detail-pane")).toContainText("任务内 Agent / Worker");
+    await page.getByRole("tab", { name: "发现" }).click();
+    await expect(page.locator(".task-detail-finding").first()).toBeVisible();
+    await page.getByRole("tab", { name: "复测" }).click();
+    await expect(page.locator(".task-detail-pane")).toContainText("复测记录");
+    await page.getByRole("tab", { name: "覆盖" }).click();
+    await expect(page.locator(".task-detail-pane")).toContainText("问题域覆盖");
+    await page.getByRole("tab", { name: "报告" }).click();
+    await expect(page.locator(".task-detail-pane")).toContainText("任务报告");
+    await page.getByRole("tab", { name: "会话" }).click();
     await page.locator(".finding-preview").first().click();
     await expect(page.locator(".traffic-binding-list article")).not.toHaveCount(0);
     await page.getByRole("button", { name: "关闭" }).click();
-    await page.getByRole("button", { name: "原始执行轨" }).click();
+    await page.getByRole("tab", { name: "原始执行轨" }).click();
     await expect(page.locator(".task-run")).toBeVisible();
     await expect(page.locator(".runtime-loop-panel")).toContainText("事件驱动运行时");
     await expect(page.locator(".runtime-loop-panel")).toContainText("工具门禁决策");
     await page.getByRole("button", { name: "返回对话" }).click();
     await expect(page.locator(".conversation-run")).toBeVisible();
-    await page.getByRole("button", { name: "协作画板" }).click();
+    await page.goto("/#/findings");
+    await page.getByRole("tab", { name: "协作画板" }).click();
     await expect(page.locator(".dual-graph-panel")).toContainText("资产图 × 探索图");
     await expect(page.locator(".coverage-matrix-panel")).toContainText("问题域覆盖矩阵");
     await expect(page.locator(".agent-node")).toHaveCount(6);
@@ -145,6 +156,64 @@ test.describe.serial("AIPentest product flows", () => {
 
     await page.getByLabel("选择授权单位").selectOption(initialOrganizationId);
     await expect(page.locator(".conversation-session-item")).toHaveCount(2);
+  });
+
+  test("board task selector is isolated by organization", async ({ page }) => {
+    await page.goto("/");
+    const units = await page.evaluate(async () => {
+      async function createUnit(name: string, authorizationRef: string) {
+        const response = await fetch("/api/organizations", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name,
+            authorization_ref: authorizationRef,
+            scopes: ["https://board-isolation.example.org"],
+          }),
+        });
+        if (!response.ok) throw new Error(await response.text());
+        return (await response.json()) as { id: string };
+      }
+
+      const populated = await createUnit("画板任务单位", "E2E-BOARD-POPULATED");
+      const empty = await createUnit("画板空单位", "E2E-BOARD-EMPTY");
+      const taskResponse = await fetch("/api/tasks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          organization_id: populated.id,
+          prompt:
+            "验证 https://board-isolation.example.org/app 的画板任务选择器只显示当前授权单位任务",
+          engine: "native",
+          mode: "web",
+          mcp_enabled: false,
+          api_recon_enabled: false,
+          domain_recon_enabled: false,
+          path_recon_enabled: false,
+        }),
+      });
+      if (!taskResponse.ok) throw new Error(await taskResponse.text());
+      const task = (await taskResponse.json()) as { id: string };
+      return { populatedId: populated.id, emptyId: empty.id, taskId: task.id };
+    });
+
+    await page.reload();
+    await page.getByLabel("选择授权单位").selectOption(units.emptyId);
+    await expect(page.locator(".conversation-session-empty")).toContainText("还没有会话");
+    await page.goto("/#/findings");
+    await page.getByRole("tab", { name: "协作画板" }).click();
+    await expect(page.locator(".board-selector")).toHaveCount(0);
+
+    await page.getByLabel("选择授权单位").selectOption(units.populatedId);
+    await expect(page.locator(".board-selector")).toBeVisible();
+    const boardTaskIds = await page
+      .locator(".board-selector select option")
+      .evaluateAll((options) =>
+        options
+          .map((option) => (option as HTMLOptionElement).value)
+          .filter(Boolean),
+      );
+    expect(boardTaskIds).toEqual([units.taskId]);
   });
 
   test("knowledge hub loads structured items and review detail", async ({ page }) => {

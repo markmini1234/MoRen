@@ -88,11 +88,13 @@ from .runtime_bridge import (
     seed_surface_intents,
 )
 from ..honeypot import (
+    honeypot_is_active as _honeypot_is_active,
+    merge_honeypot_override as _merge_honeypot_override,
     quarantine_block as _honeypot_quarantine_block,
     quarantine_policy as _honeypot_quarantine_policy,
 )
 from ..netguard import quarantine_endpoint as _quarantine_endpoint
-from ..scope import target_is_authorized, validate_targets
+from ..scope import host_is_loopback_lab, target_is_authorized, validate_targets
 from ..session_auth import harvest_credentials, login_auth_profile
 from ..source_analysis.shannon import reconcile_source_findings
 from ..store import (
@@ -104,6 +106,7 @@ from ..store import (
     claim_runtime_intent,
     close_pending_operator_questions,
     close_pending_task_steering,
+    create_agent_run,
     create_approval,
     create_operator_question,
     create_runtime_intent,
@@ -111,6 +114,7 @@ from ..store import (
     find_approval_grant,
     find_pending_scoped_tool_approval,
     find_rejected_scoped_tool_approval,
+    finish_agent_run,
     get_auth_profile_secret,
     get_events,
     get_mcp_server_secret,
@@ -135,6 +139,7 @@ from ..store import (
     record_tool_execution,
     record_tool_guard_decision,
     save_task_checkpoint,
+    task_exists,
     task_has_scoped_tool_approval,
     task_has_tool_approval,
     update_finding_status,
@@ -942,23 +947,42 @@ def _agent_verify_finding(
 
 
 def _parse_codex_findings(reply: str) -> list[dict[str, Any]]:
-    """从 Codex 最终 JSON 回复里抽取 findings；容忍 ```json 围栏。"""
+    """从 Codex 回复里抽取 findings；容忍 ```json 围栏、前后夹带散文与多段 JSON。
+
+    逐 `{` 用 raw_decode 反序列化，跳过无法解析的片段，避免“最终 JSON 前后带一句
+    自然语言”就导致整段 findings 全部丢失（超时收尾/多轮消息合并时尤甚）。
+    """
 
     text = reply.strip()
     if text.startswith("```"):
         text = re.sub(r"^```[a-zA-Z]*\n?", "", text)
         text = re.sub(r"\n?```$", "", text).strip()
-    match = re.search(r"\{.*\}", text, re.S)
-    if not match:
-        return []
-    try:
-        payload = json.loads(match.group(0))
-    except json.JSONDecodeError:
-        return []
-    findings = payload.get("findings") if isinstance(payload, dict) else None
-    if not isinstance(findings, list):
-        return []
-    return [item for item in findings if isinstance(item, dict)]
+    decoder = json.JSONDecoder()
+    collected: list[dict[str, Any]] = []
+    index = text.find("{")
+    while index != -1:
+        try:
+            payload, end = decoder.raw_decode(text, index)
+        except json.JSONDecodeError:
+            index = text.find("{", index + 1)
+            continue
+        if isinstance(payload, dict):
+            findings = payload.get("findings")
+            if isinstance(findings, list):
+                collected.extend(
+                    item for item in findings if isinstance(item, dict)
+                )
+        index = text.find("{", max(end, index + 1))
+    return collected
+
+
+def _codex_reply_text(result: dict[str, Any]) -> str:
+    """合并该轮全部 agent 消息（含超时前已产生的片段）用于 findings 兜底入库。"""
+
+    messages = [str(item) for item in (result.get("messages") or []) if str(item).strip()]
+    if messages:
+        return "\n".join(messages)
+    return str(result.get("reply") or "")
 
 
 async def _fetch_public_challenges(target: str) -> list[str]:
@@ -2312,6 +2336,22 @@ def _wave_agent_name(wave: dict[str, Any] | None, worker_id: str) -> str:
     raise ValueError(f"Worker {worker_id} 不属于当前协作波次")
 
 
+def _with_db_honeypot_override(
+    task: dict[str, Any],
+    fresh_task: dict[str, Any],
+) -> dict[str, Any]:
+    fresh_hp = (fresh_task.get("coverage") or {}).get("honeypot") or {}
+    if fresh_hp.get("manual_override") != "released":
+        return task
+    coverage = dict(task.get("coverage") or {})
+    hp = _merge_honeypot_override(
+        fresh_hp, coverage.get("honeypot")
+    )
+    if hp is not None:
+        coverage["honeypot"] = hp
+    return {**task, "coverage": coverage}
+
+
 async def _execute_probe_requests(
     *,
     target: str,
@@ -2320,10 +2360,12 @@ async def _execute_probe_requests(
     task: dict[str, Any] | None = None,
 ) -> list[FetchedPage]:
     if task is not None:
+        fresh = get_task(str(task.get("id") or "")) or {}
+        task_view = _with_db_honeypot_override(task, fresh)
         requests = [
             request
             for request in requests
-            if _honeypot_quarantine_block(task, request) is None
+            if _honeypot_quarantine_block(task_view, request) is None
         ]
     if not requests:
         return []
@@ -3539,6 +3581,7 @@ class NativeOrchestrator:
             arguments_text=arguments_text,
             approval_granted=approval_granted,
             approval_rejected=rejected_approval is not None,
+            lab_mode=host_is_loopback_lab(target),
         )
         approval_id = rejected_approval["id"] if rejected_approval else None
         guard_reason = (
@@ -5794,7 +5837,9 @@ class NativeOrchestrator:
                 *,
                 worker_id: str | None = None,
             ) -> bool:
-                honeypot_block = _honeypot_quarantine_block(task, request)
+                fresh = get_task(task_id) or {}
+                task_view = _with_db_honeypot_override(task, fresh)
+                honeypot_block = _honeypot_quarantine_block(task_view, request)
                 if honeypot_block is not None:
                     add_event(
                         task_id,
@@ -5809,7 +5854,9 @@ class NativeOrchestrator:
                         },
                     )
                     return False
-                if _request_is_destructive_read(request):
+                if _request_is_destructive_read(
+                    request, aggressive=host_is_loopback_lab(target)
+                ):
                     add_event(
                         task_id,
                         "tool",
@@ -9407,7 +9454,7 @@ class NativeOrchestrator:
                         f"{pass_result.get('exit_code')}）："
                         f"{err_text[:300]}"
                     )
-                _merge_codex_reply(str(pass_result.get("reply") or ""))
+                _merge_codex_reply(_codex_reply_text(pass_result))
                 return pass_result
 
             task_cfg = task.get("task_config") or {}
@@ -9434,9 +9481,10 @@ class NativeOrchestrator:
                 if total_budget
                 else None
             )
-            parallel_workers = _codex_parallel_workers(
-                task_cfg.get("codex_parallel_workers", True)
-            )
+            worker_setting = task_cfg.get("codex_parallel_workers")
+            if worker_setting is None:
+                worker_setting = platform_settings.get("worker_count", 2)
+            parallel_workers = _codex_parallel_workers(worker_setting)
             worker_summaries: list[dict[str, Any]] = []
             if parallel_workers:
                 from ..target_contract import domain_contract_slice
@@ -9593,7 +9641,7 @@ class NativeOrchestrator:
                         )
                         continue
                     any_ok = True
-                    merged = _merge_codex_reply(reply_text)
+                    merged = _merge_codex_reply(_codex_reply_text(pass_result))
                     worker_summaries.append(
                         {
                             "id": worker["id"],
@@ -9605,6 +9653,7 @@ class NativeOrchestrator:
                             "thread_id": str(pass_result.get("thread_id") or ""),
                             "reply_chars": len(reply_text),
                             "merged_findings": merged,
+                            "usage": pass_result.get("usage") or {},
                         }
                     )
                 timed_out_workers = [
@@ -9709,7 +9758,7 @@ class NativeOrchestrator:
                                 if key not in {"worker", "ok"}
                             }
                             rec_reply = str(rec.get("reply") or "")
-                            rec_merged = _merge_codex_reply(rec_reply)
+                            rec_merged = _merge_codex_reply(_codex_reply_text(rec))
                             rec_thread = str(rec.get("thread_id") or "")
                             if rec_thread:
                                 summary_item["thread_id"] = rec_thread
@@ -10056,12 +10105,25 @@ class NativeOrchestrator:
                 f"{len(traffic_index)} 个受控请求、"
                 f"{len(findings)} 条发现（已确认 {confirmed}，待复核 {needs_review}）。"
             )
+            aggregate_usage: dict[str, int] = {}
+            usage_sources = (
+                [item.get("usage") or {} for item in worker_summaries]
+                if worker_summaries
+                else [result.get("usage") or {}]
+            )
+            for usage in usage_sources:
+                if not isinstance(usage, dict):
+                    continue
+                for key, value in usage.items():
+                    if isinstance(value, (int, float)) and not isinstance(value, bool):
+                        aggregate_usage[key] = aggregate_usage.get(key, 0) + int(value)
             update_task(
                 task_id,
                 status="COMPLETED",
                 phase="completed",
                 progress=100,
                 finished_at=now_iso(),
+                model_used=codex_model or "",
                 result_summary=summary,
                 coverage={
                     "mode": "codex-parallel" if worker_summaries else "codex",
@@ -10083,9 +10145,34 @@ class NativeOrchestrator:
                     "timed_out": timed_out_passes > 0,
                     "timed_out_passes": timed_out_passes,
                     "codex_model": codex_model,
+                    "usage": aggregate_usage,
                     "parallel_workers": worker_summaries,
                 },
             )
+            run_specs: list[tuple[str, str, str, str]] = [
+                ("codex-main", "Codex 主 Agent", "COMPLETED", codex_model or "")
+            ]
+            for item in worker_summaries:
+                if not item.get("ok"):
+                    worker_status = "FAILED"
+                elif item.get("timed_out"):
+                    worker_status = "STOPPED"
+                else:
+                    worker_status = "COMPLETED"
+                run_specs.append(
+                    (
+                        f"codex-worker:{item['id']}",
+                        f"Codex Worker {item.get('label') or item['id']}",
+                        worker_status,
+                        codex_model or "",
+                    )
+                )
+            if task_exists(task_id):
+                for agent_name, _label, run_status, run_model in run_specs:
+                    run_id = create_agent_run(
+                        task_id, agent=agent_name, model=run_model
+                    )
+                    finish_agent_run(run_id, status=run_status)
             add_event(task_id, "agent", "任务完成", summary)
         except (ValueError, RuntimeError, httpx.HTTPError, OSError) as exc:
             add_event(task_id, "error", "Codex 主 Agent 失败", str(exc))
@@ -10099,7 +10186,8 @@ class NativeOrchestrator:
 
     async def _verify_codex_findings(self, task: dict[str, Any]) -> None:
         task_id = task["id"]
-        if (task.get("coverage") or {}).get("honeypot", {}).get("suspected"):
+        latest_task = get_task(task_id) or task
+        if _honeypot_is_active(latest_task):
             add_event(
                 task_id,
                 "tool",
@@ -10684,8 +10772,7 @@ class NativeOrchestrator:
             )
             if not wants_confirmation or not isinstance(validation, dict):
                 continue
-            honeypot = (task.get("coverage") or {}).get("honeypot") or {}
-            if honeypot.get("suspected"):
+            if _honeypot_is_active(task):
                 candidate.status = "NEEDS_REVIEW"
                 candidate.evidence["independent_replay"] = {
                     "status": "not_replayed",

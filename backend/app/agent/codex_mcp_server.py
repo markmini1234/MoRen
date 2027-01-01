@@ -11,6 +11,7 @@ import base64
 import binascii
 import concurrent.futures
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -37,7 +38,7 @@ from ..http_validation import materialize_probe_case
 from ..finding_dedupe import canonical_finding_fingerprint
 from ..knowledge_query import KnowledgeQuerySpec
 from ..knowledge_router import resolve_stage_knowledge
-from ..scope import target_is_authorized
+from ..scope import host_is_loopback_lab, target_is_authorized
 from ..store import (
     add_event,
     create_approval,
@@ -72,7 +73,7 @@ from ..traffic_store import (
     read_traffic_exchange_body,
     record_traffic_exchange,
 )
-from ..honeypot import quarantine_policy, reserve_quarantine_slot
+from ..honeypot import honeypot_is_active, quarantine_policy, reserve_quarantine_slot
 from ..waf import (
     RATE_LIMIT_STATUSES,
     build_probe_variants,
@@ -218,6 +219,94 @@ def _extract_token(data: Any) -> str:
             if token:
                 return token
     return ""
+
+
+# ---- 重复 payload 熔断 -------------------------------------------------
+_PAYLOAD_REPEAT_LOCK = threading.Lock()
+_PAYLOAD_REPEAT: dict[str, dict[str, Any]] = {}
+PAYLOAD_REPEAT_LIMIT = 3
+
+
+def _payload_repeat_key(
+    task_id: str,
+    method: str,
+    path: str,
+    probe: PlannedProbe,
+    files: list[Any] | None,
+) -> str:
+    has_payload = (
+        bool(probe.query)
+        or probe.body not in (None, "", {}, [])
+        or bool(probe.body_base64)
+        or bool(files)
+    )
+    if not has_payload:
+        return ""
+    material = {
+        "q": {str(k): str(v) for k, v in (probe.query or {}).items()},
+        "b": probe.body,
+        "bb": probe.body_base64,
+        "f": [str((item or {}).get("filename") or "") for item in (files or [])],
+    }
+    digest = hashlib.sha256(
+        json.dumps(material, sort_keys=True, ensure_ascii=False, default=str).encode(
+            "utf-8"
+        )
+    ).hexdigest()[:24]
+    worker = os.environ.get("AIPENTEST_WORKER", "") or "main"
+    return f"{task_id}|{worker}|{method}|{path}|{digest}"
+
+
+def _payload_repeat_blocked(key: str) -> bool:
+    if not key:
+        return False
+    with _PAYLOAD_REPEAT_LOCK:
+        state = _PAYLOAD_REPEAT.get(key)
+        return bool(state) and int(state.get("count") or 0) >= PAYLOAD_REPEAT_LIMIT
+
+
+def _payload_repeat_observe(key: str, status_code: int, body: bytes) -> None:
+    if not key:
+        return
+    fingerprint = [int(status_code), len(body), hashlib.sha256(body).hexdigest()[:16]]
+    with _PAYLOAD_REPEAT_LOCK:
+        state = _PAYLOAD_REPEAT.get(key)
+        if state and state.get("fp") == fingerprint:
+            state["count"] = int(state.get("count") or 0) + 1
+        else:
+            _PAYLOAD_REPEAT[key] = {"fp": fingerprint, "count": 1}
+        if len(_PAYLOAD_REPEAT) > 4096:
+            for stale in list(_PAYLOAD_REPEAT)[:1024]:
+                _PAYLOAD_REPEAT.pop(stale, None)
+
+
+def _authorized_sandbox_hosts(task: dict[str, Any]) -> tuple[str, ...]:
+    """从任务目标与授权范围提取可用于 --add-host 的主机名（IP 字面量跳过）。"""
+
+    hosts: list[str] = []
+
+    def _add(value: str) -> None:
+        text = str(value or "").strip().lower()
+        if not text:
+            return
+        try:
+            parsed = urlsplit(text if "://" in text else f"//{text}")
+            host = (parsed.hostname or "").strip()
+        except ValueError:
+            return
+        if not host:
+            return
+        try:
+            ipaddress.ip_address(host)
+            return  # IP 字面量无法用 --add-host 映射，改用 host.docker.internal 访问
+        except ValueError:
+            pass
+        hosts.append(host)
+
+    _add(str(task.get("target") or ""))
+    for scope in task.get("scope_snapshot") or []:
+        _add(str(scope))
+    return tuple(dict.fromkeys(hosts))
 
 
 def _tool_defs() -> list[dict[str, Any]]:
@@ -902,6 +991,7 @@ def _sandbox_exec(task: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
                 )
                 approval_granted = session_grant is not None
 
+    lab_mode = host_is_loopback_lab(str(task.get("target") or ""))
     decision = evaluate_tool_guard(
         tool_id=tool_id,
         action_level=3,
@@ -909,6 +999,7 @@ def _sandbox_exec(task: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
         arguments_text=arguments_text,
         approval_granted=approval_granted,
         approval_rejected=rejected is not None,
+        lab_mode=lab_mode,
     )
     approval_id = rejected["id"] if rejected else None
     reason = decision.reason
@@ -966,11 +1057,31 @@ def _sandbox_exec(task: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
     except ValueError as exc:
         return {"blocked": True, "reason": str(exc)}
 
+    sandbox_network = "none"
+    allowed_hosts: tuple[str, ...] = ()
+    lab_egress = lab_mode and (
+        os.environ.get("AIPENTEST_SANDBOX_LAB_EGRESS", "") == "1"
+        or bool((task.get("task_config") or {}).get("sandbox_lab_egress"))
+    )
+    if lab_egress:
+        sandbox_network = "lab-bridge"
+        allowed_hosts = _authorized_sandbox_hosts(task)
+        add_event(
+            task["id"],
+            "tool",
+            "沙箱受控出网已启用（lab）",
+            "容器可通过 host.docker.internal 访问本地靶场；该模式不做公网白名单，"
+            "仅用于可丢弃的本地 loopback 靶场。",
+            {"network": "bridge(lab)", "allowed_hosts": list(allowed_hosts)},
+        )
+
     result = run_sandbox_command(
         task_id=task["id"],
         command=command,
         timeout_seconds=timeout_seconds,
         source_snapshot=source_snapshot,
+        network=sandbox_network,
+        allowed_hosts=allowed_hosts,
     )
     status_map = {
         "completed": "COMPLETED",
@@ -991,7 +1102,7 @@ def _sandbox_exec(task: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
         coverage={
             "run_id": result.get("run_id") or "",
             "image": result.get("image") or "",
-            "network": "none",
+            "network": result.get("network") or "none",
             "workspace": "/workspace",
             "source_snapshot": result.get("source_snapshot") or "",
             "stdout_truncated": bool(result.get("stdout_truncated")),
@@ -1011,7 +1122,8 @@ def _sandbox_exec(task: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
         ),
         (
             f"{result.get('image') or ''} · exit {result.get('exit_code')} · "
-            f"{int(result.get('duration_ms') or 0)} ms · 无网络"
+            f"{int(result.get('duration_ms') or 0)} ms · "
+            f"{'受控出网(host.docker.internal)' if sandbox_network != 'none' else '无网络'}"
             if result.get("status") != "blocked"
             else str(result.get("error") or "研究沙箱不可用")
         ),
@@ -1023,11 +1135,17 @@ def _sandbox_exec(task: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
             "output_path": result.get("output_path") or "",
         },
     )
-    return {
+    response = {
         **result,
         "tool_execution_id": execution["id"],
         "approval_id": approval_id or "",
     }
+    if sandbox_network != "none":
+        response["network_hint"] = (
+            "容器内访问本地靶场请用 http://host.docker.internal:<端口>/"
+            "；该模式仅供可丢弃本地靶场，请勿用于真实目标。"
+        )
+    return response
 
 
 def _sandbox_analyze(
@@ -1342,6 +1460,17 @@ def _execute_probe_item(
     if not allowed:
         return guard_result or {"blocked": True, "reason": "门禁拦截"}
 
+    repeat_key = _payload_repeat_key(str(task["id"]), method, path, probe, files_arg)
+    if _payload_repeat_blocked(repeat_key):
+        return {
+            "blocked": True,
+            "reason": (
+                "重复 payload 熔断：同一 Worker 对同一端点连续 3 次响应特征完全一致，"
+                "说明该注入结构已被目标过滤或无效。请改变 payload 结构、编码、分隔符或"
+                "大小写，或换相邻端点/参数，不要重复发送相同请求。"
+            ),
+        }
+
     url = f"{target}/{path.lstrip('/')}"
     if multipart_files:
         headers = {
@@ -1394,6 +1523,7 @@ def _execute_probe_item(
                     else "text/plain"
                 )
         resp = client.request(method, url, **request_kwargs)
+    _payload_repeat_observe(repeat_key, resp.status_code, resp.content)
     duration_ms = int((time.monotonic() - started) * 1000)
     effective_url = str(resp.request.url)
     sent_headers = dict(resp.request.headers)
@@ -1690,7 +1820,7 @@ def _waf_variant_args(
 
 def _waf_probe(task: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
     honeypot = (task.get("coverage") or {}).get("honeypot") or {}
-    if honeypot.get("suspected"):
+    if honeypot_is_active(task):
         return {
             "blocked": True,
             "approval_required": False,
@@ -2281,6 +2411,9 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         session_headers: dict[str, str] = {}
         if token:
             session_headers["Authorization"] = f"Bearer {token}"
+            # 同时写 token Cookie：Juice Shop 等应用只认 Cookie 里的 JWT，
+            # 仅带 Authorization 会让 /rest/user/whoami 返回 {}、Password Hash 类无法触发。
+            cookies.setdefault("token", token)
         session_id = _new_session(task, headers=session_headers, cookies=cookies)
         return {
             "got_token": bool(token),

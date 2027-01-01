@@ -349,7 +349,7 @@ def _templated_paths(collected: list[Any]) -> list[set[str]]:
 
 def quarantine_policy(task: Mapping[str, Any]) -> dict[str, Any]:
     honeypot = (task.get("coverage") or {}).get("honeypot") or {}
-    if not honeypot.get("suspected"):
+    if not honeypot_is_active(task):
         return {"quarantined": False}
     return {
         "quarantined": True,
@@ -362,6 +362,42 @@ def quarantine_policy(task: Mapping[str, Any]) -> dict[str, Any]:
         "download_mode": "sandbox_only",
         "manual_review_required": True,
     }
+
+
+def honeypot_is_active(task: Mapping[str, Any]) -> bool:
+    """仅当蜜罐被判定为疑似且未被人工放行时才视为隔离生效。"""
+    honeypot = (task.get("coverage") or {}).get("honeypot")
+    if not isinstance(honeypot, Mapping):
+        return False
+    return bool(honeypot.get("suspected")) and honeypot.get("manual_override") != "released"
+
+
+_OVERRIDE_FIELDS = (
+    "manual_override",
+    "manual_override_at",
+    "manual_override_by",
+    "manual_override_note",
+    "manual_override_task_id",
+)
+
+
+def merge_honeypot_override(
+    current_honeypot: Any,
+    incoming_honeypot: Any,
+) -> dict[str, Any] | None:
+    """把已持久化的人工放行标记叠加到即将写入的蜜罐快照上。"""
+    if not isinstance(current_honeypot, dict):
+        return dict(incoming_honeypot) if isinstance(incoming_honeypot, dict) else None
+    if current_honeypot.get("manual_override") != "released":
+        return dict(incoming_honeypot) if isinstance(incoming_honeypot, dict) else current_honeypot
+    merged = dict(incoming_honeypot) if isinstance(incoming_honeypot, dict) else dict(current_honeypot)
+    for field in _OVERRIDE_FIELDS:
+        if field in current_honeypot:
+            merged[field] = current_honeypot[field]
+    merged["suspected"] = False
+    merged["action"] = "allow"
+    merged["quarantined_assets"] = []
+    return merged
 
 
 def reserve_quarantine_slot(task_id: str, interval_ms: int = 1000) -> float:

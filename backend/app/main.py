@@ -61,6 +61,7 @@ from .coverage_matrix import (
 )
 from .db import audit, fetch_one, initialize_database
 from .environment_status import environment_status
+from .netguard import release_quarantined_endpoint
 from .fingerprint_engine import (
     list_fingerprint_observations,
     match_knowledge_for_task,
@@ -103,6 +104,7 @@ from .mcp_client import probe_mcp_server
 from .mcp_stdio import probe_stdio_mcp
 from .migrations import LATEST_SCHEMA_VERSION, schema_version
 from .repo_updates import cached_repo_update, check_repo_update
+from .task_views import task_retests
 from .models import (
     AccessCheckCreate,
     AgentCapabilityImportRequest,
@@ -118,6 +120,7 @@ from .models import (
     FindingUpdate,
     FindingReproduction,
     FingerprintReviewRequest,
+    HoneypotQuarantineRelease,
     HypothesisStatusUpdate,
     KnowledgeBulkReviewRequest,
     KnowledgeConnectorCreate,
@@ -219,6 +222,7 @@ from .store import (
     list_tool_guard_decisions,
     mark_model_profile_test,
     overview,
+    release_task_honeypot_quarantine,
     review_attack_edge,
     revoke_approval_grant,
     set_mcp_server_enabled,
@@ -312,20 +316,30 @@ async def local_session() -> JSONResponse:
 
 
 @app.get("/api/bootstrap")
-async def bootstrap() -> dict[str, Any]:
+async def bootstrap(
+    organization_id: str | None = Query(default=None, max_length=120),
+) -> dict[str, Any]:
     organizations = list_organizations()
+    if organization_id and not get_organization(organization_id):
+        raise HTTPException(status_code=404, detail="授权单位不存在")
+    scoped_organization_id = organization_id or (
+        organizations[0]["id"] if organizations else None
+    )
+    scoped_overview = overview(scoped_organization_id)
     return {
         "project": _project(),
         "organizations": organizations,
-        "sources": list_sources(),
-        "auth_profiles": list_auth_profiles(),
-        "tasks": list_tasks(limit=100),
+        "organization_id": scoped_organization_id,
+        "sources": list_sources(organization_id=scoped_organization_id),
+        "auth_profiles": list_auth_profiles(organization_id=scoped_organization_id),
+        "tasks": list_tasks(limit=100, organization_id=scoped_organization_id),
         "settings": get_settings(),
-        "overview": overview(),
-        "organization_overviews": {
-            organization["id"]: overview(organization["id"])
-            for organization in organizations
-        },
+        "overview": scoped_overview,
+        "organization_overviews": (
+            {scoped_organization_id: scoped_overview}
+            if scoped_organization_id
+            else {}
+        ),
         "tools": tool_inventory(),
     }
 
@@ -599,8 +613,12 @@ async def create_external_run(payload: ExternalRunCreate) -> dict[str, Any]:
 
 
 @app.get("/api/schedules")
-async def get_schedules() -> list[dict[str, Any]]:
-    return list_schedules()
+async def get_schedules(
+    organization_id: str = Query(min_length=1, max_length=120),
+) -> list[dict[str, Any]]:
+    if not get_organization(organization_id):
+        raise HTTPException(status_code=404, detail="授权单位不存在")
+    return list_schedules(organization_id=organization_id)
 
 
 @app.post("/api/schedules", status_code=201)
@@ -844,10 +862,12 @@ async def get_tasks(
     response: Response,
     limit: int = Query(default=30, ge=1, le=100),
     offset: int = Query(default=0, ge=0, le=10_000_000),
-    organization_id: str | None = Query(default=None, max_length=120),
+    organization_id: str = Query(min_length=1, max_length=120),
     status: str | None = Query(default=None, max_length=40),
     query: str | None = Query(default=None, max_length=200),
 ) -> list[dict[str, Any]]:
+    if not get_organization(organization_id):
+        raise HTTPException(status_code=404, detail="授权单位不存在")
     tasks, total = list_tasks_page(
         limit=limit,
         offset=offset,
@@ -984,6 +1004,13 @@ async def get_task_coverage_matrix(task_id: str) -> dict[str, Any]:
     if not get_task(task_id):
         raise HTTPException(status_code=404, detail="任务不存在")
     return task_coverage_matrix(task_id)
+
+
+@app.get("/api/tasks/{task_id}/retests")
+async def get_task_retests(task_id: str) -> dict[str, Any]:
+    if not get_task(task_id):
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return task_retests(task_id)
 
 
 @app.get("/api/organizations/{organization_id}/coverage-matrix")
@@ -1373,6 +1400,44 @@ async def cancel_task(task_id: str) -> dict[str, Any]:
     detail = task_detail(task_id)
     if detail is None:
         raise HTTPException(status_code=404, detail="任务不存在")
+    return detail
+
+
+@app.post("/api/tasks/{task_id}/honeypot/release")
+async def release_honeypot_quarantine(
+    task_id: str,
+    payload: HoneypotQuarantineRelease | None = None,
+) -> dict[str, Any]:
+    body = payload or HoneypotQuarantineRelease()
+    task = get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    result = release_task_honeypot_quarantine(
+        task_id,
+        released_by="本地操作员",
+        note=body.note,
+    )
+    if result is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    cleared_memory = release_quarantined_endpoint(result["target"])
+    audit(
+        task["project_id"],
+        "本地操作员",
+        "task.honeypot_quarantine_released",
+        "task",
+        task_id,
+        {
+            "target": result["target"],
+            "previous_score": result["previous_score"],
+            "was_suspected": result["was_suspected"],
+            "cleared_asset_risk_rows": result["cleared_asset_risk_rows"],
+            "cleared_memory_quarantine": cleared_memory,
+            "note": body.note,
+        },
+    )
+    detail = task_detail(task_id)
+    if detail is None:
+        raise HTTPException(status_code=500, detail="任务读取失败")
     return detail
 
 

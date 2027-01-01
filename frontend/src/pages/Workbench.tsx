@@ -21,7 +21,6 @@ import {
   Sparkles,
   Target,
   TerminalSquare,
-  Workflow,
   Wrench,
   XCircle,
 } from "lucide-react";
@@ -37,6 +36,7 @@ import {
 import type {
   ApprovalScope,
   AuthProfile,
+  CoverageMatrix,
   Finding,
   ModelSettings,
   Organization,
@@ -46,7 +46,16 @@ import type {
   TaskEvent,
 } from "../types";
 import { Logo } from "../components/Logo";
-import { ConversationRun } from "./ConversationRun";
+import { ConversationExecutionCard, ConversationRun } from "./ConversationRun";
+import {
+  TaskCoveragePane,
+  TaskDetailTabs,
+  TaskFindingsPane,
+  TaskOverviewPane,
+  TaskReportPane,
+  TaskRetestsPane,
+  type TaskDetailView,
+} from "./TaskDetailViews";
 
 interface WorkbenchProps {
   organization?: Organization;
@@ -88,7 +97,7 @@ interface WorkbenchProps {
   ) => Promise<void>;
   onAnswerQuestion: (questionId: string, answer: string) => Promise<void>;
   onRevokeApprovalGrant: (grantId: string) => Promise<void>;
-  onOpenBoard: () => void;
+  onReleaseHoneypot: (taskId: string) => Promise<void>;
   onOpenApprovals: () => void;
   onOpenFinding: (finding: Finding) => void;
   onOpenSettings: () => void;
@@ -161,8 +170,8 @@ function TaskSessionRail({
     <aside className="conversation-session-rail" aria-label={t("会话列表", "Sessions")}>
       <header className="session-rail-head">
         <div>
-          <span className="eyebrow">CONVERSATIONS</span>
-          <h2>{t("会话", "Sessions")}</h2>
+          <span className="eyebrow">TASK PASSES</span>
+          <h2>{t("任务轮次", "Task Passes")}</h2>
         </div>
         <button
           className="btn btn-gold btn-small"
@@ -170,7 +179,7 @@ function TaskSessionRail({
           onClick={onNewTask}
         >
           <Plus size={13} />
-          {t("新会话", "New")}
+          {t("新建任务", "New Task")}
         </button>
       </header>
 
@@ -235,7 +244,7 @@ function TaskSessionRail({
         )}
       </div>
       <footer className="session-rail-footer">
-        <span>{groups.length} 个会话线程</span>
+        <span>{groups.length} 个任务线程</span>
         <span>记录仅存于本机</span>
       </footer>
     </aside>
@@ -351,7 +360,6 @@ function TaskRun({
   onSteerTask,
   onSteerWorker,
   onStopWorker,
-  onOpenBoard,
   onOpenApprovals,
   onOpenFinding,
   onBackToConversation,
@@ -364,7 +372,6 @@ function TaskRun({
   onSteerTask: (message: string) => Promise<void>;
   onSteerWorker: (workerId: string, message: string) => Promise<void>;
   onStopWorker: (workerId: string) => Promise<void>;
-  onOpenBoard: () => void;
   onOpenApprovals: () => void;
   onOpenFinding: (finding: Finding) => void;
   onBackToConversation?: () => void;
@@ -514,10 +521,6 @@ function TaskRun({
               </button>
             </>
           )}
-          <button className="btn btn-ghost" onClick={onOpenBoard}>
-            <Workflow size={15} />
-            协作画板
-          </button>
           {task.status === "COMPLETED" && (
             <>
               <div className="export-group">
@@ -973,7 +976,7 @@ export function Workbench({
   onDecideApproval,
   onAnswerQuestion,
   onRevokeApprovalGrant,
-  onOpenBoard,
+  onReleaseHoneypot,
   onOpenApprovals,
   onOpenFinding,
   onOpenSettings,
@@ -994,7 +997,12 @@ export function Workbench({
   const [selectedAuthProfileIds, setSelectedAuthProfileIds] = useState<
     string[]
   >([]);
-  const [showDetailedExecution, setShowDetailedExecution] = useState(false);
+  const [taskDetailView, setTaskDetailView] =
+    useState<TaskDetailView>("conversation");
+  const [taskRetests, setTaskRetests] = useState<Task[]>([]);
+  const [taskCoverage, setTaskCoverage] = useState<CoverageMatrix | null>(null);
+  const [taskDetailLoading, setTaskDetailLoading] = useState(false);
+  const [taskDetailError, setTaskDetailError] = useState("");
   const [chatMessages, setChatMessages] = useState<
     { role: "user" | "assistant"; content: string }[]
   >([]);
@@ -1049,8 +1057,41 @@ export function Workbench({
   }, [authProfiles]);
 
   useEffect(() => {
-    setShowDetailedExecution(false);
+    setTaskDetailView("conversation");
   }, [activeTask?.id]);
+
+  useEffect(() => {
+    if (!activeTask?.id) {
+      setTaskRetests([]);
+      setTaskCoverage(null);
+      setTaskDetailError("");
+      return;
+    }
+    let disposed = false;
+    setTaskDetailLoading(true);
+    setTaskDetailError("");
+    void Promise.all([
+      endpoints.taskCoverageMatrix(activeTask.id),
+      endpoints.taskRetests(activeTask.id),
+    ])
+      .then(([coverage, retests]) => {
+        if (disposed) return;
+        setTaskCoverage(coverage);
+        setTaskRetests(retests.items);
+      })
+      .catch((caught) => {
+        if (disposed) return;
+        setTaskDetailError(
+          caught instanceof Error ? caught.message : "任务详情数据加载失败",
+        );
+      })
+      .finally(() => {
+        if (!disposed) setTaskDetailLoading(false);
+      });
+    return () => {
+      disposed = true;
+    };
+  }, [activeTask?.id, activeTask?.status]);
 
   async function submit() {
     const cleaned = prompt.trim();
@@ -1118,58 +1159,108 @@ export function Workbench({
 
   if (activeTask) {
     return (
-      <div className="chat-workspace">
-        <main
-          className={`chat-main ${
-            showDetailedExecution ? "detailed-mode" : "conversation-mode"
-          }`}
-        >
-          {showDetailedExecution ? (
-            <TaskRun
+      <div className="task-detail-shell">
+        <TaskDetailTabs
+          active={taskDetailView}
+          findingCount={activeTask.findings.length}
+          retestCount={taskRetests.length}
+          onSelect={setTaskDetailView}
+        />
+        <div className="chat-workspace task-detail-workspace">
+          <aside className="task-detail-sidebar">
+            <TaskSessionRail
+              tasks={sessionTasks}
+              activeTask={activeTask}
+              onSelectTask={onSelectTask}
+              onNewTask={onNewTask}
+            />
+            <ConversationExecutionCard
               task={activeTask}
               streamConnected={streamConnected}
-              onNewTask={onNewTask}
-              onRetest={onRetest}
-              onCancel={onCancel}
-              onSteerTask={(message) => onSteerTask(activeTask.id, message)}
-              onSteerWorker={(workerId, message) =>
-                onSteerWorker(activeTask.id, workerId, message)
-              }
-              onStopWorker={(workerId) =>
-                onStopWorker(activeTask.id, workerId)
-              }
-              onOpenBoard={onOpenBoard}
-              onOpenApprovals={onOpenApprovals}
-              onOpenFinding={onOpenFinding}
-              onBackToConversation={() => setShowDetailedExecution(false)}
             />
-          ) : (
-            <ConversationRun
-              conversation={activeConversation}
-              streamConnected={streamConnected}
-              onRetest={onRetest}
-              onCancel={onCancel}
-              onSteerTask={onSteerTask}
-              onSendTaskMessage={onSendTaskMessage}
-              onContinueTask={onContinueTask}
-              onSteerWorker={onSteerWorker}
-              onStopWorker={onStopWorker}
-              onDecideApproval={onDecideApproval}
-              onAnswerQuestion={onAnswerQuestion}
-              onRevokeApprovalGrant={onRevokeApprovalGrant}
-              onOpenBoard={onOpenBoard}
-              onOpenApprovals={onOpenApprovals}
-              onOpenFinding={onOpenFinding}
-              onOpenDetailedExecution={() => setShowDetailedExecution(true)}
-            />
-          )}
-        </main>
-        <TaskSessionRail
-          tasks={sessionTasks}
-          activeTask={activeTask}
-          onSelectTask={onSelectTask}
-          onNewTask={onNewTask}
-        />
+          </aside>
+          <main className="chat-main task-detail-mode">
+            {taskDetailError && (
+              <div className="inline-error task-detail-load-error">
+                <CircleAlert size={15} />
+                {taskDetailError}
+              </div>
+            )}
+            <div className="task-detail-panel">
+            {taskDetailView === "conversation" && (
+              <ConversationRun
+                conversation={activeConversation}
+                streamConnected={streamConnected}
+                onRetest={onRetest}
+                onCancel={onCancel}
+                onSteerTask={onSteerTask}
+                onSendTaskMessage={onSendTaskMessage}
+                onContinueTask={onContinueTask}
+                onSteerWorker={onSteerWorker}
+                onStopWorker={onStopWorker}
+                onDecideApproval={onDecideApproval}
+                onAnswerQuestion={onAnswerQuestion}
+                onRevokeApprovalGrant={onRevokeApprovalGrant}
+                onReleaseHoneypot={onReleaseHoneypot}
+                onOpenApprovals={onOpenApprovals}
+                onOpenFinding={onOpenFinding}
+              />
+            )}
+            {taskDetailView === "overview" && (
+              <TaskOverviewPane
+                task={activeTask}
+                coverage={taskCoverage}
+                retests={taskRetests}
+              />
+            )}
+            {taskDetailView === "findings" && (
+              <TaskFindingsPane
+                task={activeTask}
+                onOpenFinding={onOpenFinding}
+              />
+            )}
+            {taskDetailView === "retests" && (
+              <TaskRetestsPane
+                task={activeTask}
+                retests={taskRetests}
+                loading={taskDetailLoading}
+                error={taskDetailError}
+                onRetest={onRetest}
+                onSelectTask={onSelectTask}
+              />
+            )}
+            {taskDetailView === "coverage" && (
+              <TaskCoveragePane
+                coverage={taskCoverage}
+                loading={taskDetailLoading}
+                error={taskDetailError}
+              />
+            )}
+            {taskDetailView === "execution" && (
+              <TaskRun
+                task={activeTask}
+                streamConnected={streamConnected}
+                onNewTask={onNewTask}
+                onRetest={onRetest}
+                onCancel={onCancel}
+                onSteerTask={(message) => onSteerTask(activeTask.id, message)}
+                onSteerWorker={(workerId, message) =>
+                  onSteerWorker(activeTask.id, workerId, message)
+                }
+                onStopWorker={(workerId) =>
+                  onStopWorker(activeTask.id, workerId)
+                }
+                onOpenApprovals={onOpenApprovals}
+                onOpenFinding={onOpenFinding}
+                onBackToConversation={() => setTaskDetailView("conversation")}
+              />
+            )}
+            {taskDetailView === "report" && (
+              <TaskReportPane task={activeTask} coverage={taskCoverage} />
+            )}
+            </div>
+          </main>
+        </div>
       </div>
     );
   }

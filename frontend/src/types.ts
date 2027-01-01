@@ -11,7 +11,6 @@ export type ViewId =
   | "chat"
   | "tasks"
   | "sources"
-  | "board"
   | "findings"
   | "approvals"
   | "intel"
@@ -1047,6 +1046,7 @@ export interface Overview {
 export interface BootstrapData {
   project: { id: string; name: string; description: string };
   organizations: Organization[];
+  organization_id: string | null;
   sources: SourceSnapshot[];
   auth_profiles: AuthProfile[];
   tasks: Task[];

@@ -5,13 +5,17 @@ import { PageHeader } from "../components/PageHeader";
 import { useI18n } from "../i18n";
 import { formatDate, getFindingStatusLabel, getSeverityMeta } from "../labels";
 import { InventoryContent } from "./MorePages";
-import type { Finding, FindingStatus, Overview, Severity, TaskDetail } from "../types";
+import { BoardPage } from "./BoardPage";
+import type { Finding, FindingStatus, Overview, Severity, Task, TaskDetail } from "../types";
 
 interface FindingsPageProps {
   organizationId: string;
   findings: Finding[];
   overview: Overview;
   activeTask: TaskDetail | null;
+  tasks: Task[];
+  onSelectTaskForBoard: (taskId: string) => void;
+  onOpenTask: () => void;
   onOpenFinding: (finding: Finding) => void;
   onSelectTask?: (taskId: string) => void;
 }
@@ -23,6 +27,10 @@ export function FindingsPage({
   organizationId,
   findings,
   overview,
+  activeTask,
+  tasks,
+  onSelectTaskForBoard,
+  onOpenTask,
   onOpenFinding,
   onSelectTask,
 }: FindingsPageProps) {
@@ -38,7 +46,9 @@ export function FindingsPage({
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState("");
-  const [section, setSection] = useState<"findings" | "assets">("findings");
+  const [section, setSection] = useState<"findings" | "assets" | "board">(
+    () => (window.location.hash === "#/board" ? "board" : "findings"),
+  );
   const [assetFindings, setAssetFindings] = useState<Finding[]>([]);
   const orgRef = useRef(organizationId);
 
@@ -127,6 +137,19 @@ export function FindingsPage({
       cancelled = true;
     };
   }, [organizationId, overview.findings_total, section]);
+
+  useEffect(() => {
+    function syncSectionFromHash() {
+      const hash = window.location.hash.replace(/^#\/?/, "");
+      if (hash === "board") {
+        setSection("board");
+      } else if (hash === "findings") {
+        setSection((current) => (current === "board" ? "findings" : current));
+      }
+    }
+    window.addEventListener("hashchange", syncSectionFromHash);
+    return () => window.removeEventListener("hashchange", syncSectionFromHash);
+  }, []);
 
   async function filterFindings(event: React.FormEvent) {
     event.preventDefault();
@@ -236,7 +259,10 @@ export function FindingsPage({
           role="tab"
           aria-selected={section === "findings"}
           className={section === "findings" ? "active" : ""}
-          onClick={() => setSection("findings")}
+          onClick={() => {
+            setSection("findings");
+            window.history.replaceState(null, "", "#/findings");
+          }}
         >
           {t("漏洞清单", "Findings")}
           <em>{overview.findings_total}</em>
@@ -245,10 +271,24 @@ export function FindingsPage({
           role="tab"
           aria-selected={section === "assets"}
           className={section === "assets" ? "active" : ""}
-          onClick={() => setSection("assets")}
+          onClick={() => {
+            setSection("assets");
+            window.history.replaceState(null, "", "#/findings");
+          }}
         >
           {t("资产指纹", "Asset Fingerprints")}
           <em>{overview.assets_total}</em>
+        </button>
+        <button
+          role="tab"
+          aria-selected={section === "board"}
+          className={section === "board" ? "active" : ""}
+          onClick={() => {
+            setSection("board");
+            window.history.replaceState(null, "", "#/board");
+          }}
+        >
+          {t("协作画板", "Collaboration Board")}
         </button>
       </div>
 
@@ -436,10 +476,19 @@ export function FindingsPage({
         )}
       </section>
         </>
-      ) : (
+      ) : section === "assets" ? (
         <InventoryContent findings={assetFindings} />
+      ) : (
+        <BoardPage
+          embedded
+          tasks={tasks}
+          activeTask={activeTask}
+          onSelectTask={onSelectTaskForBoard}
+          onOpenTask={onOpenTask}
+          onOpenFinding={onOpenFinding}
+        />
       )}
-      {total > 0 && (
+      {section === "findings" && total > 0 && (
         <div className="pagination-bar">
           <span>
             {t(`已加载 ${pagedFindings.length} / ${total} 条`, `Loaded ${pagedFindings.length} / ${total}`)}

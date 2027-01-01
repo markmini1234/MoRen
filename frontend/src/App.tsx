@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CircleAlert, Menu, RefreshCw, ShieldCheck, X } from "lucide-react";
 import { ApiError, endpoints } from "./api";
 import { useI18n } from "./i18n";
@@ -6,7 +6,6 @@ import { FindingDrawer } from "./components/FindingDrawer";
 import { Logo } from "./components/Logo";
 import { OrgModal } from "./components/OrgModal";
 import { Sidebar } from "./components/Sidebar";
-import { BoardPage } from "./pages/BoardPage";
 import { AutomationPage } from "./pages/AutomationPage";
 import { FindingsPage } from "./pages/FindingsPage";
 import { EnvironmentPage } from "./pages/EnvironmentPage";
@@ -34,7 +33,6 @@ const views: ViewId[] = [
   "chat",
   "tasks",
   "sources",
-  "board",
   "findings",
   "approvals",
   "intel",
@@ -47,8 +45,9 @@ const views: ViewId[] = [
 ];
 
 function initialView(): ViewId {
-  const hash = window.location.hash.replace(/^#\/?/, "") as ViewId;
-  return views.includes(hash) ? hash : "chat";
+  const hash = window.location.hash.replace(/^#\/?/, "");
+  if (hash === "board") return "findings";
+  return views.includes(hash as ViewId) ? (hash as ViewId) : "chat";
 }
 
 function persistSelectedOrganization(bootstrap: BootstrapData): string {
@@ -80,20 +79,65 @@ export default function App() {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [repoUpdates, setRepoUpdates] = useState(0);
   const [toast, setToast] = useState<{ message: string; error?: boolean } | null>(null);
+  const selectedOrgIdRef = useRef(selectedOrgId);
+  const refreshVersionRef = useRef(0);
 
-  const refreshData = useCallback(async () => {
-    const [bootstrap, allFindings] = await Promise.all([
-      endpoints.bootstrap(),
-      endpoints.findings(),
-    ]);
-    setBoot(bootstrap);
-    setFindings(allFindings);
-    setSelectedOrgId(persistSelectedOrganization(bootstrap));
+  const applyOrganization = useCallback((organizationId: string) => {
+    selectedOrgIdRef.current = organizationId;
+    setSelectedOrgId(organizationId);
+    if (organizationId) {
+      window.localStorage.setItem("aipentest.selectedOrg", organizationId);
+    } else {
+      window.localStorage.removeItem("aipentest.selectedOrg");
+    }
   }, []);
 
-  const refreshDataSafely = useCallback(async () => {
+  const refreshData = useCallback(
+    async (organizationId?: string) => {
+      const requestedOrganizationId =
+        organizationId ?? selectedOrgIdRef.current;
+      const version = ++refreshVersionRef.current;
+      if (requestedOrganizationId) {
+        const [bootstrap, scopedFindings] = await Promise.all([
+          endpoints.bootstrap(requestedOrganizationId),
+          endpoints.findings(requestedOrganizationId),
+        ]);
+        if (version !== refreshVersionRef.current) return;
+        applyOrganization(requestedOrganizationId);
+        setBoot(bootstrap);
+        setFindings(scopedFindings);
+        return;
+      }
+
+      const [bootstrap, allFindings] = await Promise.all([
+        endpoints.bootstrap(),
+        endpoints.findings(),
+      ]);
+      if (version !== refreshVersionRef.current) return;
+      const nextOrganizationId = persistSelectedOrganization(bootstrap);
+      applyOrganization(nextOrganizationId);
+      if (
+        nextOrganizationId &&
+        nextOrganizationId !== bootstrap.organization_id
+      ) {
+        const [scopedBootstrap, scopedFindings] = await Promise.all([
+          endpoints.bootstrap(nextOrganizationId),
+          endpoints.findings(nextOrganizationId),
+        ]);
+        if (version !== refreshVersionRef.current) return;
+        setBoot(scopedBootstrap);
+        setFindings(scopedFindings);
+        return;
+      }
+      setBoot(bootstrap);
+      setFindings(allFindings);
+    },
+    [applyOrganization],
+  );
+
+  const refreshDataSafely = useCallback(async (organizationId?: string) => {
     try {
-      await refreshData();
+      await refreshData(organizationId);
     } catch (caught) {
       setToast({
         message: caught instanceof Error ? `状态刷新失败：${caught.message}` : "状态刷新失败",
@@ -103,25 +147,30 @@ export default function App() {
   }, [refreshData]);
 
   useEffect(() => {
-    fetch("/api/session", { credentials: "same-origin" })
-      .then((response) => {
+    let disposed = false;
+    void fetch("/api/session", { credentials: "same-origin" })
+      .then(async (response) => {
         if (!response.ok) throw new Error("无法建立本地会话");
-        return Promise.all([endpoints.bootstrap(), endpoints.findings()]);
-      })
-      .then(([bootstrap, allFindings]) => {
-        setBoot(bootstrap);
-        setFindings(allFindings);
-        setSelectedOrgId(persistSelectedOrganization(bootstrap));
+        await refreshData("");
       })
       .catch((caught) => {
-        setFatalError(caught instanceof Error ? caught.message : "无法连接本地 API");
+        if (!disposed) {
+          setFatalError(caught instanceof Error ? caught.message : "无法连接本地 API");
+        }
       });
-  }, []);
+    return () => {
+      disposed = true;
+    };
+  }, [refreshData]);
 
   useEffect(() => {
     function onHashChange() {
-      const hash = window.location.hash.replace(/^#\/?/, "") as ViewId;
-      if (views.includes(hash)) setView(hash);
+      const hash = window.location.hash.replace(/^#\/?/, "");
+      if (hash === "board") {
+        setView("findings");
+        return;
+      }
+      if (views.includes(hash as ViewId)) setView(hash as ViewId);
     }
     window.addEventListener("hashchange", onHashChange);
     return () => window.removeEventListener("hashchange", onHashChange);
@@ -259,6 +308,13 @@ export default function App() {
     () => boot?.tasks.filter((task) => task.organization_id === selectedOrgId) ?? [],
     [boot?.tasks, selectedOrgId],
   );
+  const organizationActiveTask = useMemo(
+    () =>
+      activeTask && activeTask.organization_id === selectedOrgId
+        ? activeTask
+        : null,
+    [activeTask, selectedOrgId],
+  );
   const organizationFindings = useMemo(
     () =>
       findings.filter((finding) => finding.organization_id === selectedOrgId),
@@ -268,6 +324,7 @@ export default function App() {
   function navigate(nextView: ViewId) {
     setView(nextView);
     window.history.replaceState(null, "", `#/${nextView}`);
+    window.dispatchEvent(new Event("hashchange"));
   }
 
   function selectOrganization(id: string) {
@@ -275,8 +332,8 @@ export default function App() {
     setActiveTask(null);
     setConversation([]);
     setSelectedFinding(null);
-    setSelectedOrgId(id);
-    window.localStorage.setItem("aipentest.selectedOrg", id);
+    applyOrganization(id);
+    void refreshDataSafely(id);
   }
 
   function taskBudget() {
@@ -298,7 +355,6 @@ export default function App() {
     selectOrganization(saved.id);
     setOrgModal({ open: false, organization: null });
     setToast({ message: orgModal.organization ? "授权范围已更新" : "授权单位与工作目录已创建" });
-    await refreshDataSafely();
   }
 
   async function createTask(
@@ -379,6 +435,13 @@ export default function App() {
   async function cancelTask(taskId: string) {
     const task = await endpoints.cancelTask(taskId);
     setActiveTask(task);
+    setConversation(await endpoints.taskConversation(taskId));
+    void refreshDataSafely();
+  }
+
+  async function releaseHoneypot(taskId: string) {
+    await endpoints.releaseHoneypotQuarantine(taskId);
+    setActiveTask(await endpoints.task(taskId));
     setConversation(await endpoints.taskConversation(taskId));
     void refreshDataSafely();
   }
@@ -497,13 +560,19 @@ export default function App() {
 
   async function deleteOrganization(id: string) {
     await endpoints.deleteOrganization(id);
-    if (selectedOrgId === id) {
-      const remaining = (boot?.organizations ?? []).filter((org) => org.id !== id);
-      setSelectedOrgId(remaining[0]?.id ?? "");
+    const selectedDeleted = selectedOrgIdRef.current === id;
+    const remaining = (boot?.organizations ?? []).filter((org) => org.id !== id);
+    const nextOrganizationId = selectedDeleted
+      ? (remaining[0]?.id ?? "")
+      : undefined;
+    if (selectedDeleted) {
       setActiveTaskId(null);
       setActiveTask(null);
+      setConversation([]);
+      setSelectedFinding(null);
+      applyOrganization(nextOrganizationId ?? "");
     }
-    await refreshDataSafely();
+    await refreshDataSafely(nextOrganizationId);
     setToast({ message: "授权单位已移除" });
   }
 
@@ -605,7 +674,7 @@ export default function App() {
           (profile) => profile.organization_id === selectedOrgId,
         )}
         tasks={organizationTasks}
-        activeTask={activeTask}
+        activeTask={organizationActiveTask}
         conversation={conversation}
         streamConnected={streamConnected}
         onOpenOrgModal={() =>
@@ -613,7 +682,14 @@ export default function App() {
         }
         onValidateScope={validateScope}
         onCreateTask={createTask}
-        onSelectTask={setActiveTaskId}
+        onSelectTask={(taskId) => {
+          if (
+            !taskId ||
+            organizationTasks.some((task) => task.id === taskId)
+          ) {
+            setActiveTaskId(taskId || null);
+          }
+        }}
         onNewTask={() => {
           setActiveTaskId(null);
           setActiveTask(null);
@@ -629,7 +705,7 @@ export default function App() {
         onDecideApproval={decideTaskApproval}
         onAnswerQuestion={answerOperatorQuestion}
         onRevokeApprovalGrant={revokeTaskApprovalGrant}
-        onOpenBoard={() => navigate("board")}
+        onReleaseHoneypot={releaseHoneypot}
         onOpenApprovals={() => navigate("approvals")}
         onOpenFinding={setSelectedFinding}
         onOpenSettings={() => navigate("settings")}
@@ -663,23 +739,23 @@ export default function App() {
         onCreateSourceTask={createSourceTask}
       />
     );
-  } else if (view === "board") {
-    content = (
-      <BoardPage
-        tasks={boot.tasks}
-        activeTask={activeTask}
-        onSelectTask={setActiveTaskId}
-        onOpenTask={() => navigate("chat")}
-        onOpenFinding={setSelectedFinding}
-      />
-    );
   } else if (view === "findings") {
     content = (
       <FindingsPage
         organizationId={selectedOrgId}
         findings={organizationFindings}
         overview={organizationOverview ?? boot.overview}
-        activeTask={activeTask}
+        activeTask={organizationActiveTask}
+        tasks={organizationTasks}
+        onSelectTaskForBoard={(taskId) => {
+          if (
+            !taskId ||
+            organizationTasks.some((task) => task.id === taskId)
+          ) {
+            setActiveTaskId(taskId || null);
+          }
+        }}
+        onOpenTask={() => navigate("chat")}
         onOpenFinding={setSelectedFinding}
         onSelectTask={(taskId) => {
           setActiveTaskId(taskId);
@@ -717,7 +793,7 @@ export default function App() {
       <AutomationPage
         organization={selectedOrganization}
         sources={boot.sources.filter((source) => source.organization_id === selectedOrgId)}
-        tasks={boot.tasks}
+        tasks={organizationTasks}
         settings={boot.settings}
       />
     );

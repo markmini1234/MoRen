@@ -10,6 +10,7 @@ from .detection_engineering import (
     build_finding_detection_guidance,
     build_report_detection_engineering,
 )
+from .honeypot import honeypot_is_active
 from .waf import waf_label
 
 
@@ -241,7 +242,7 @@ def render_markdown_report(
             f"结果 {probe_result}{extra}。"
         )
     honeypot = (task.get("coverage") or {}).get("honeypot") or {}
-    if honeypot.get("suspected"):
+    if honeypot_is_active(task):
         quarantined_assets = [
             str(item)
             for item in (honeypot.get("quarantined_assets") or [])

@@ -23,6 +23,7 @@ from .db import (
     transaction,
 )
 from .evidence import validate_confirmation_evidence
+from .honeypot import merge_honeypot_override
 from .finding_naming import normalize_finding_titles
 from .models import validate_model_configuration
 from .scope import validate_scopes
@@ -445,6 +446,13 @@ def get_task(task_id: str) -> dict[str, Any] | None:
     return _decode_task(row) if row else None
 
 
+def task_exists(task_id: str) -> bool:
+    return (
+        fetch_one("SELECT 1 AS present FROM tasks WHERE id = ?", (task_id,))
+        is not None
+    )
+
+
 def _task_conversation_root(task: dict[str, Any]) -> str:
     config = task.get("task_config") or {}
     return str(config.get("conversation_root_id") or task["id"])
@@ -584,7 +592,127 @@ def update_task(task_id: str, **fields: Any) -> None:
         assignments.append(f"{key} = ?")
         values.append(value)
     values.append(task_id)
-    execute(f"UPDATE tasks SET {', '.join(assignments)} WHERE id = ?", tuple(values))
+    sql = f"UPDATE tasks SET {', '.join(assignments)} WHERE id = ?"
+    if "coverage" not in fields:
+        execute(sql, tuple(values))
+        return
+    coverage_index = assignments.index("coverage = ?")
+    with transaction() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(
+            "SELECT coverage FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        if not row:
+            return
+        try:
+            current_cov = json.loads(row["coverage"] or "{}")
+        except ValueError:
+            current_cov = {}
+        incoming_cov = json.loads(values[assignments.index("coverage = ?")])
+        if isinstance(current_cov, dict) and isinstance(incoming_cov, dict):
+            merged_hp = merge_honeypot_override(
+                current_cov.get("honeypot"), incoming_cov.get("honeypot")
+            )
+            if merged_hp is not None:
+                incoming_cov["honeypot"] = merged_hp
+        values[coverage_index] = json.dumps(incoming_cov, ensure_ascii=False)
+        connection.execute(sql, tuple(values))
+
+
+def release_task_honeypot_quarantine(
+    task_id: str,
+    *,
+    released_by: str = "本地操作员",
+    note: str = "",
+) -> dict[str, Any] | None:
+    """原子解除指定任务的蜜罐隔离并清除该目标残留的资产蜜罐风险标记。"""
+    timestamp = now_iso()
+    with transaction() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if not row:
+            return None
+        try:
+            coverage = json.loads(row["coverage"] or "{}")
+        except ValueError:
+            coverage = {}
+        if not isinstance(coverage, dict):
+            coverage = {}
+        raw_hp = coverage.get("honeypot")
+        hp = dict(raw_hp) if isinstance(raw_hp, dict) else {}
+        previous_score = int(hp.get("score") or 0)
+        was_suspected = bool(hp.get("suspected")) and hp.get("manual_override") != "released"
+        hp["suspected"] = False
+        hp["action"] = "allow"
+        hp["quarantined_assets"] = []
+        hp["manual_override"] = "released"
+        hp["manual_override_at"] = timestamp
+        hp["manual_override_by"] = released_by
+        hp["manual_override_note"] = note.strip()[:500] or "人工确认目标不是蜜罐，解除隔离"
+        hp["manual_override_task_id"] = task_id
+        coverage["honeypot"] = hp
+        connection.execute(
+            "UPDATE tasks SET coverage = ? WHERE id = ?",
+            (json.dumps(coverage, ensure_ascii=False), task_id),
+        )
+
+        target = str(row["target"] or "").strip().rstrip("/")
+        org_id = str(row["organization_id"] or "")
+        cleared_asset_rows = 0
+        if target and org_id:
+            asset_rows = connection.execute(
+                """
+                SELECT id, asset_risk FROM asset_nodes
+                WHERE organization_id = ?
+                  AND (natural_key = ? OR natural_key LIKE ? OR label = ?)
+                """,
+                (org_id, target, target + "/%", target),
+            ).fetchall()
+            for asset_row in asset_rows:
+                try:
+                    risk = json.loads(asset_row["asset_risk"] or "{}")
+                except ValueError:
+                    risk = {}
+                if isinstance(risk, dict) and (
+                    risk.get("type") == "honeypot" or "suspected" in risk
+                ):
+                    connection.execute(
+                        "UPDATE asset_nodes SET asset_risk = '{}', last_seen_at = ? WHERE id = ?",
+                        (timestamp, asset_row["id"]),
+                    )
+                    cleared_asset_rows += 1
+        cursor = connection.execute(
+            """
+            INSERT INTO task_events (task_id, type, title, detail, payload, created_at)
+            VALUES (?, 'agent', '人工解除蜜罐隔离', ?, ?, ?)
+            """,
+            (
+                task_id,
+                f"操作员确认 {target or task_id} 非蜜罐，已解除只读隔离与请求限速（原评分 {previous_score}/100）。",
+                json.dumps(
+                    {
+                        "manual_override": "released",
+                        "previous_score": previous_score,
+                        "target": target,
+                        "cleared_asset_risk_rows": cleared_asset_rows,
+                        "released_by": released_by,
+                    },
+                    ensure_ascii=False,
+                ),
+                timestamp,
+            ),
+        )
+        event_id = int(cursor.lastrowid)
+    return {
+        "task_id": task_id,
+        "target": target,
+        "organization_id": org_id,
+        "coverage": coverage,
+        "was_suspected": was_suspected,
+        "previous_score": previous_score,
+        "cleared_asset_risk_rows": cleared_asset_rows,
+        "event_id": event_id,
+    }
 
 
 def add_event(
@@ -1563,11 +1691,26 @@ def create_schedule(
     return schedule
 
 
-def list_schedules(limit: int = 100) -> list[dict[str, Any]]:
-    rows = fetch_all(
-        "SELECT * FROM schedules ORDER BY created_at DESC LIMIT ?",
-        (limit,),
-    )
+def list_schedules(
+    limit: int = 100,
+    *,
+    organization_id: str | None = None,
+) -> list[dict[str, Any]]:
+    if organization_id:
+        rows = fetch_all(
+            """
+            SELECT * FROM schedules
+            WHERE organization_id = ?
+            ORDER BY created_at DESC
+            LIMIT ?
+            """,
+            (organization_id, limit),
+        )
+    else:
+        rows = fetch_all(
+            "SELECT * FROM schedules ORDER BY created_at DESC LIMIT ?",
+            (limit,),
+        )
     return [_decode_schedule(row) for row in rows]
 
 

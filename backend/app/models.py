@@ -97,6 +97,15 @@ class TaskCreate(BaseModel):
         return self
 
 
+class HoneypotQuarantineRelease(BaseModel):
+    note: str = Field(default="", max_length=500)
+
+    @field_validator("note")
+    @classmethod
+    def strip_note(cls, value: str) -> str:
+        return value.strip()
+
+
 class OperatorAnswerCreate(BaseModel):
     answer: str = Field(min_length=2, max_length=2000)
     answered_by: str = Field(default="本地操作员", max_length=120)

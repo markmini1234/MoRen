@@ -106,7 +106,8 @@ def _mcp_config_arg(
         "mcp_servers.aipentest={"
         f"command={_toml_string(python_bin)}, "
         'args=["-m", "app.agent.codex_mcp_server"], '
-        f"env={{{env_pairs}}}"
+        f"env={{{env_pairs}}}, "
+        'default_tools_approval_mode="approve"'
         "}"
     )
 
@@ -163,9 +164,7 @@ async def run_codex_agent(
             "--json",
             "--skip-git-repo-check",
             "-c",
-            'approval_policy="on-request"',
-            "-c",
-            'approvals_reviewer="auto_review"',
+            'approval_policy="never"',
             *common_cfg,
         ]
     else:
@@ -174,7 +173,8 @@ async def run_codex_agent(
             "exec",
             "--json",
             "--skip-git-repo-check",
-            "--approve-for-me",
+            "-c",
+            'approval_policy="never"',
             *common_cfg,
         ]
     mcp_arg = _mcp_config_arg(
@@ -330,6 +330,7 @@ async def run_codex_agent(
     reply = final_messages[-1].strip() if final_messages else ""
     return {
         "reply": reply,
+        "messages": list(final_messages),
         "steps": state["steps"],
         "thread_id": state["thread_id"],
         "usage": state["usage"],

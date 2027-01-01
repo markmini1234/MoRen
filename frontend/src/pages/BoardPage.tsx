@@ -41,6 +41,7 @@ interface BoardPageProps {
   onSelectTask: (id: string) => void;
   onOpenTask: () => void;
   onOpenFinding: (finding: Finding) => void;
+  embedded?: boolean;
 }
 
 const boardStageIcons: Record<string, typeof Radar> = {
@@ -133,6 +134,7 @@ export function BoardPage({
   onSelectTask,
   onOpenTask,
   onOpenFinding,
+  embedded = false,
 }: BoardPageProps) {
   const { lang, t } = useI18n();
   const taskStatusLabel = getTaskStatusLabel(lang);
@@ -386,8 +388,9 @@ export function BoardPage({
   }
 
   return (
-    <div className="page-shell animate-in">
-      <PageHeader
+    <div className={embedded ? "board-embedded" : "page-shell animate-in"}>
+      {!embedded && (
+        <PageHeader
         eyebrow={t("攻击面关系图", "ATTACK SURFACE GRAPH")}
         title={t("协作画板", "Collaboration Board")}
         description={t(
@@ -419,7 +422,34 @@ export function BoardPage({
             )}
           </div>
         }
-      />
+        />
+      )}
+
+      {embedded && (
+        <div className="board-actions board-actions-inline">
+          <button className="btn btn-ghost" onClick={onOpenTask}>
+            <ArrowLeft size={14} />
+            {t("返回任务", "Back to Task")}
+          </button>
+          {tasks.length > 0 && (
+            <label className="filter-field board-selector">
+              <CircleDot size={14} />
+              <select
+                value={activeTask?.id ?? ""}
+                onChange={(event) => onSelectTask(event.target.value)}
+                aria-label={t("选择画板任务", "Select task")}
+              >
+                <option value="">{t("选择一个任务", "Select a task")}</option>
+                {tasks.map((task) => (
+                  <option key={task.id} value={task.id}>
+                    {taskStatusLabel[task.status]} · {task.target.replace(/^https?:\/\//, "")}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+        </div>
+      )}
 
       {!activeTask ? (
         <section className="panel board-empty">

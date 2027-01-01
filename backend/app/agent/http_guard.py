@@ -14,8 +14,9 @@ import hashlib
 import json
 from typing import Any
 
-from ..honeypot import quarantine_block
+from ..honeypot import honeypot_is_active, quarantine_block
 from ..netguard import is_quarantined
+from ..scope import host_is_loopback_lab
 from ..store import (
     create_approval,
     find_approval_grant,
@@ -79,9 +80,17 @@ def evaluate_http_probe_guard(
     arguments_hash = hashlib.sha256(
         f"{target_url}\n{arguments_text}".encode("utf-8")
     ).hexdigest()
+    lab_mode = host_is_loopback_lab(str(task.get("target") or ""))
 
     honeypot = quarantine_block(task, probe, extra_files=extra_files)
-    if honeypot is None and is_quarantined(str(task.get("target") or "")):
+    if (
+        honeypot is None
+        and is_quarantined(str(task.get("target") or ""))
+        and not (
+            ((task.get("coverage") or {}).get("honeypot") or {}).get("manual_override")
+            == "released"
+        )
+    ):
         honeypot = quarantine_block(
             {
                 **task,
@@ -112,13 +121,14 @@ def evaluate_http_probe_guard(
         )
         return False, honeypot
 
-    if request_is_destructive_read(probe):
+    if request_is_destructive_read(probe, aggressive=lab_mode):
         decision = evaluate_tool_guard(
             tool_id=tool_id,
             action_level=3,
             target=target_url,
             arguments_text=arguments_text,
             approval_granted=True,
+            lab_mode=lab_mode,
         )
         rule = decision.rule if decision.decision == "deny" else "destructive_read"
         reason = (
@@ -176,6 +186,7 @@ def evaluate_http_probe_guard(
         arguments_text=arguments_text,
         approval_granted=approval_granted,
         approval_rejected=rejected is not None,
+        lab_mode=lab_mode,
     )
     approval_id = rejected["id"] if rejected else None
     reason = decision.reason

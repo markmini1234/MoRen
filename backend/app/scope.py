@@ -175,6 +175,30 @@ def target_is_authorized(target: str, scopes: list[str]) -> bool:
     return False
 
 
+def host_is_loopback_lab(value: str) -> bool:
+    """判定目标是否为本地可丢弃靶场（仅 loopback）。
+
+    仅用于对本地一次性靶场放开“破坏性只读/文件协议”的激进档；绝不用于
+    远端或内网真实目标。无法解析的输入一律按非靶场处理。
+    """
+    text = str(value or "").strip()
+    if not text:
+        return False
+    try:
+        parsed = urlsplit(text if "://" in text else f"//{text}")
+        host = (parsed.hostname or "").lower()
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host in {"localhost", "0.0.0.0"}:
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def validate_targets(targets: list[str], scopes: list[str]) -> list[str]:
     if not targets:
         raise ValueError("指令中未找到 http(s) 目标，请写出完整 URL")
