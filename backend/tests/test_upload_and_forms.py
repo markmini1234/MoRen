@@ -199,7 +199,7 @@ def test_verify_spec_multipart_upload_and_readback() -> None:
         ) as client:
             seen_files: list[object] = []
 
-            def guard(planned, headers, files=None):
+            def guard(planned, headers, files=None, target_base=""):
                 seen_files.append(files)
                 return True, None
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import os
 import shutil
@@ -43,7 +44,105 @@ def _failed(tool_id: str, error: str, duration_ms: int = 0) -> ToolRunResult:
     )
 
 
-async def execute_nmap(target: str, work_dir: Path) -> ToolRunResult:
+FULL_SCAN_TIMEOUT_SECONDS = 300
+SERVICE_SCAN_TIMEOUT_SECONDS = 180
+MAX_OPEN_PORT_FINDINGS = 200
+WEB_SERVICE_HINTS = ("http", "https")
+WEB_PRODUCT_HINTS = (
+    "nginx",
+    "apache",
+    "httpd",
+    "uvicorn",
+    "gunicorn",
+    "caddy",
+    "tomcat",
+    "jetty",
+    "undertow",
+    "node.js",
+    "express",
+    "envoy",
+    "istio",
+    "traefik",
+    "haproxy",
+    "kestrel",
+    "weblogic",
+    "websphere",
+    "jboss",
+    "iis",
+    "lighttpd",
+    "openresty",
+    "golang net/http",
+    "python http",
+    "werkzeug",
+    "flask",
+    "django",
+    "rails",
+    "puma",
+    "thin",
+    "unicorn",
+    "cups",
+)
+COMMON_WEB_PORTS = frozenset(
+    {
+        80,
+        443,
+        3000,
+        3001,
+        5000,
+        7001,
+        8000,
+        8001,
+        8080,
+        8081,
+        8443,
+        8888,
+        9000,
+        9090,
+        9443,
+        10000,
+    }
+)
+
+
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
+
+
+def _open_port_ids(path: Path) -> list[str]:
+    ids: list[str] = []
+    for port in ET.parse(path).getroot().findall(".//port"):
+        state = port.find("state")
+        port_id = port.attrib.get("portid", "")
+        if (
+            state is not None
+            and state.attrib.get("state") == "open"
+            and port_id
+        ):
+            ids.append(port_id)
+    return ids
+
+
+def _looks_like_web(service_name: str, product: str, port: int) -> bool:
+    service = service_name.lower()
+    product_text = product.lower()
+    return (
+        any(hint in service for hint in WEB_SERVICE_HINTS)
+        or any(hint in product_text for hint in WEB_PRODUCT_HINTS)
+        or port in COMMON_WEB_PORTS
+    )
+
+
+async def execute_nmap(
+    target: str,
+    work_dir: Path,
+    *,
+    full_scan: bool | None = None,
+    port: int | None = None,
+) -> ToolRunResult:
     descriptor = TOOL_DESCRIPTORS["nmap"]
     resolution = resolve_tool_binary("nmap")
     if not resolution.path:
@@ -53,63 +152,173 @@ async def execute_nmap(target: str, work_dir: Path) -> ToolRunResult:
     host = parsed_target.hostname
     if not host:
         return _failed("nmap", "目标 URL 缺少主机名")
-    target_port = parsed_target.port
-    if target_port is not None:
-        port_args = ["-p", str(target_port)]
-    else:
-        port_args = ["--top-ports", "50"]
+    target_port = parsed_target.port if port is None else port
+    full_scan = _is_ip_literal(host) if full_scan is None else full_scan
     output = work_dir / "nmap.xml"
-    exit_code, stdout, stderr, timed_out = await _run_process(
-        [
-            resolution.path,
-            "-Pn",
-            "-sT",
-            "-sV",
-            "--version-light",
-            "-T3",
-            *port_args,
-            "-oX",
-            str(output),
-            host,
-        ],
-        cwd=work_dir,
-        timeout_seconds=90,
-    )
-    duration_ms = int((time.monotonic() - started) * 1000)
-    if timed_out or exit_code != 0 or not output.exists():
-        return _failed(
-            "nmap",
-            f"Nmap 执行失败：{stderr[-500:] or stdout[-500:] or exit_code}",
-            duration_ms,
+    phases: list[dict[str, Any]] = []
+
+    if full_scan:
+        discovery = work_dir / "nmap-ports.xml"
+        exit_code, stdout, stderr, timed_out = await _run_process(
+            [
+                resolution.path,
+                "-Pn",
+                "-sT",
+                "-p-",
+                "--min-rate",
+                "1000",
+                "-T4",
+                "--max-retries",
+                "1",
+                "-oX",
+                str(discovery),
+                host,
+            ],
+            cwd=work_dir,
+            timeout_seconds=FULL_SCAN_TIMEOUT_SECONDS,
         )
+        phases.append(
+            {
+                "phase": "port_discovery",
+                "exit_code": exit_code,
+                "timed_out": timed_out,
+            }
+        )
+        if timed_out:
+            return _failed(
+                "nmap",
+                f"全端口扫描超时（{FULL_SCAN_TIMEOUT_SECONDS}s），"
+                f"已保留现场：{discovery}",
+                int((time.monotonic() - started) * 1000),
+            )
+        if exit_code != 0 or not discovery.exists():
+            return _failed(
+                "nmap",
+                f"全端口扫描失败：{stderr[-500:] or stdout[-500:] or exit_code}",
+                int((time.monotonic() - started) * 1000),
+            )
+        output = discovery
+        discovered_ports = _open_port_ids(discovery)
+        if discovered_ports:
+            services = work_dir / "nmap-services.xml"
+            service_exit, service_stdout, service_stderr, service_timed_out = (
+                await _run_process(
+                    [
+                        resolution.path,
+                        "-Pn",
+                        "-sT",
+                        "-sV",
+                        "--version-light",
+                        "-p",
+                        ",".join(discovered_ports),
+                        "-oX",
+                        str(services),
+                        host,
+                    ],
+                    cwd=work_dir,
+                    timeout_seconds=SERVICE_SCAN_TIMEOUT_SECONDS,
+                )
+            )
+            phases.append(
+                {
+                    "phase": "service_detection",
+                    "ports": len(discovered_ports),
+                    "exit_code": service_exit,
+                    "timed_out": service_timed_out,
+                }
+            )
+            if (
+                not service_timed_out
+                and service_exit == 0
+                and services.exists()
+            ):
+                output = services
+    else:
+        port_args = (
+            ["-p", str(target_port)]
+            if target_port is not None
+            else ["--top-ports", "50"]
+        )
+        exit_code, stdout, stderr, timed_out = await _run_process(
+            [
+                resolution.path,
+                "-Pn",
+                "-sT",
+                "-sV",
+                "--version-light",
+                "-T3",
+                *port_args,
+                "-oX",
+                str(output),
+                host,
+            ],
+            cwd=work_dir,
+            timeout_seconds=90,
+        )
+        phases.append(
+            {
+                "phase": "single_pass",
+                "exit_code": exit_code,
+                "timed_out": timed_out,
+            }
+        )
+        if timed_out or exit_code != 0 or not output.exists():
+            return _failed(
+                "nmap",
+                f"Nmap 执行失败：{stderr[-500:] or stdout[-500:] or exit_code}",
+                int((time.monotonic() - started) * 1000),
+            )
+
+    duration_ms = int((time.monotonic() - started) * 1000)
     root = ET.parse(output).getroot()
     findings: list[ToolFinding] = []
     open_ports = 0
+    capped_ports = 0
+    web_ports: list[int] = []
     for port in root.findall(".//port"):
         state = port.find("state")
         if state is None or state.attrib.get("state") != "open":
             continue
         port_id = port.attrib.get("portid", "0")
-        if target_port is not None and port_id != str(target_port):
+        if (
+            not full_scan
+            and target_port is not None
+            and port_id != str(target_port)
+        ):
             continue
         open_ports += 1
+        if len(findings) >= MAX_OPEN_PORT_FINDINGS:
+            capped_ports += 1
+            continue
         protocol = port.attrib.get("protocol", "tcp")
         service = port.find("service")
         service_name = service.attrib.get("name", "unknown") if service is not None else "unknown"
         product = service.attrib.get("product", "") if service is not None else ""
         version = service.attrib.get("version", "") if service is not None else ""
+        tunnel = service.attrib.get("tunnel", "") if service is not None else ""
         service_version = " ".join(part for part in (product, version) if part)
+        port_number = int(port_id)
+        is_web = _looks_like_web(service_name, product, port_number)
+        scheme = (
+            "https"
+            if "ssl" in tunnel.lower() or "https" in service_name.lower()
+            else "http"
+        )
+        if is_web:
+            web_ports.append(port_number)
         endpoint = f"{host}:{port_id}/{protocol}"
         evidence = {
             "evidence_kind": "tool",
             "tool": "nmap",
             "host": host,
-            "port": int(port_id),
+            "port": port_number,
             "protocol": protocol,
             "service": service_name,
             "product": product,
             "version": version,
             "service_version": service_version,
+            "web": is_web,
+            "scheme": scheme,
             "verification": (
                 "端口状态为 open；轻量服务指纹仍需结合授权边界和人工判断，"
                 "不能仅凭版本字符串自动认定 CVE 受影响。"
@@ -145,9 +354,16 @@ async def execute_nmap(target: str, work_dir: Path) -> ToolRunResult:
             "host": host,
             "target_port": target_port,
             "scan_mode": (
-                f"port:{target_port}" if target_port is not None else "top-ports:50"
+                "full-tcp"
+                if full_scan
+                else f"port:{target_port}"
+                if target_port is not None
+                else "top-ports:50"
             ),
+            "phases": phases,
             "open_ports": open_ports,
+            "capped_ports": capped_ports,
+            "web_ports": web_ports,
             "connect_scan": True,
             "service_detection": True,
             "version_intensity": "light",

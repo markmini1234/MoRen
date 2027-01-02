@@ -160,6 +160,36 @@ def test_semantic_fingerprint_dedup_scope_and_budget_clamps(tmp_path, monkeypatc
     assert accepted_localhost[0]["target_endpoint"] == "/rest/basket/1"
 
 
+def test_intent_keeps_web_port_and_dedupes_per_port(tmp_path, monkeypatch) -> None:
+    _configure(tmp_path, monkeypatch)
+    task = store_module.create_task_record(
+        project_id="proj_default",
+        organization_id="org_lab",
+        prompt="授权测试同一 IP 的多个 Web 端口",
+        target="http://10.0.0.5",
+        scope_snapshot=["10.0.0.5"],
+        mode="autonomous",
+    )
+
+    accepted, rejected = ip.filter_new_intents(
+        task,
+        [
+            _raw_intent(
+                target_endpoint="http://10.0.0.5:3000/admin",
+                parameters=[],
+            ),
+            _raw_intent(
+                target_endpoint="http://10.0.0.5:8000/admin",
+                parameters=[],
+            ),
+        ],
+    )
+
+    assert rejected == []
+    assert sorted(item["port"] for item in accepted) == [3000, 8000]
+    assert accepted[0]["semantic_fingerprint"] != accepted[1]["semantic_fingerprint"]
+
+
 def test_planner_context_includes_all_118_challenges(tmp_path, monkeypatch) -> None:
     task = _configure(tmp_path, monkeypatch)
     items = [

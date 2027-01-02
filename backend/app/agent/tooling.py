@@ -303,7 +303,7 @@ class ToolDescriptor:
             elif self.id == "nuclei":
                 suffix = "仅加载受限 HTTP 模板"
             elif self.id == "nmap":
-                suffix = "Top 50 TCP 端口与轻量服务识别"
+                suffix = "IP 目标全端口扫描；域名目标仅扫描授权端口或 Top 50"
             elif self.id == "zap":
                 suffix = "需要 L2 授权"
             else:
@@ -316,7 +316,14 @@ class ToolDescriptor:
             )
         if resolution.error:
             return ToolRuntimeStatus(status="unconfigured", detail=resolution.error)
-        if self.id == "codeql":
+        if self.id == "nmap":
+            detail = (
+                "未检测到 nmap；IP 目标无法执行全端口扫描。"
+                "macOS 执行 brew install nmap；"
+                "Debian/Ubuntu 执行 sudo apt install -y nmap；"
+                "或运行 scripts/install-toolchain.sh --nmap"
+            )
+        elif self.id == "codeql":
             detail = (
                 "未检测到 CodeQL CLI；需用户自行安装并设置 AIPENTEST_CODEQL_BIN。"
                 "CodeQL CLI 受 GitHub 许可限制，不随项目分发"
@@ -369,7 +376,10 @@ TOOL_DESCRIPTORS = {
         name="Nmap",
         mode="web",
         action_level=1,
-        description="受限端口与轻量服务版本识别，仅扫描 Top 50 TCP 端口",
+        description=(
+            "IP 目标执行两阶段全端口 TCP 扫描，域名目标仅扫描授权端口或 Top 50；"
+            "轻量服务版本识别"
+        ),
         executable="nmap",
     ),
     "codeql": ToolDescriptor(
@@ -1344,6 +1354,8 @@ async def execute_tool(
     nuclei_tags: list[str] | None = None,
     semgrep_packs: list[str] | None = None,
     scenario_text: str = "",
+    nmap_full_scan: bool | None = None,
+    nmap_port: int | None = None,
 ) -> ToolRunResult:
     work_dir.mkdir(parents=True, exist_ok=True)
     work_dir.chmod(0o700)
@@ -1389,7 +1401,9 @@ async def execute_tool(
         if tool_id == "nmap":
             if not target:
                 raise ValueError("Nmap 缺少授权目标")
-            return await execute_nmap(target, work_dir)
+            return await execute_nmap(
+                target, work_dir, full_scan=nmap_full_scan, port=nmap_port
+            )
         if tool_id == "codeql":
             if source_path is None:
                 raise ValueError("CodeQL 缺少源码快照路径")

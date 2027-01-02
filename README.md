@@ -51,6 +51,14 @@
   </tr>
 </table>
 
+### 授权范围与端口规则（A 方案）
+
+- **主机级授权**：裸 IP、`/32` 或包含该 IP 的 CIDR 表示授权该主机的全部 TCP 端口；Nmap 只会扫描任务指定的这一台主机，不会扩散扫描整个网段。
+- **入口级授权**：`https://host:port/path` 只授权该协议、主机、端口和路径前缀，跨端口或跨路径请求会被拒绝。
+- **端口扫描**：IP 目标先做全 TCP 端口发现，再对开放端口做轻量服务识别；域名目标只扫显式授权端口或 Top 50。
+- **Web 端口约束**：Nmap 识别出的 Web 端口会写入 `port_scan.web_ports` 与 `services[].web/scheme`。`probe`、`probe_batch`、`probe_race`、`waf_probe`、`login`、`browser_recon`、`browser_verify` 与 `verify_spec` 均支持 `port` / `scheme`，但只允许入口端口或已识别的 Web 端口；非 Web 端口会在发请求前明确拒绝，不会产生 HTTP 流量或虚假证据。
+- **透明缺口**：Nmap 未安装或扫描失败时，任务事件与覆盖信息会记录明确错误和安装方式（`brew install nmap` / `sudo apt install -y nmap`），不会把未扫描伪装成已完成。
+
 ## 为什么是墨刃
 
 - **有证据才确认，绝不“嘴炮报洞”。** 模型只能提出探针与分析，永远不能把候选直接改写为 `CONFIRMED`。内置 `VerificationSpec` 多步验证门禁（自动拒绝 `404/410` 及状态不匹配误报），每条确认发现必须绑定脱敏后的 `baseline / proof / verification` 原始流量。

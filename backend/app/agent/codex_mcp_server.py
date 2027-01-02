@@ -38,7 +38,12 @@ from ..http_validation import materialize_probe_case
 from ..finding_dedupe import canonical_finding_fingerprint
 from ..knowledge_query import KnowledgeQuerySpec
 from ..knowledge_router import resolve_stage_knowledge
-from ..scope import host_is_loopback_lab, target_is_authorized
+from ..scope import (
+    host_is_loopback_lab,
+    target_base_url,
+    target_is_authorized,
+    target_origin,
+)
 from ..store import (
     add_event,
     add_exploration_edge,
@@ -317,6 +322,7 @@ def _reserve_worker_requests(
 
 def _payload_repeat_key(
     task_id: str,
+    target_base: str,
     method: str,
     path: str,
     probe: PlannedProbe,
@@ -355,7 +361,8 @@ def _payload_repeat_key(
         return ""
     normalized_path = path.split("?", 1)[0] or "/"
     material = (
-        f"{method.upper()}|{normalized_path}|{query_text}|{body_material}|{file_material}"
+        f"{target_base.lower()}|{method.upper()}|{normalized_path}|"
+        f"{query_text}|{body_material}|{file_material}"
     )
     digest = hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
     return f"{method.upper()}|{normalized_path}|{digest}"
@@ -396,6 +403,109 @@ def _payload_repeat_observe(
     )
 
 
+def _port_scan_summary(task: dict[str, Any]) -> dict[str, Any]:
+    return (task.get("coverage") or {}).get("port_scan") or {}
+
+
+def _task_web_port_schemes(task: dict[str, Any]) -> dict[int, str]:
+    summary = _port_scan_summary(task)
+    schemes: dict[int, str] = {}
+    for service in summary.get("services") or []:
+        if not isinstance(service, dict) or not service.get("web"):
+            continue
+        raw_port = str(service.get("port") or "")
+        if raw_port.isdigit():
+            port = int(raw_port)
+            if port:
+                schemes[port] = str(service.get("scheme") or "")
+    for raw_port in summary.get("web_ports") or []:
+        text = str(raw_port)
+        if not text.isdigit():
+            continue
+        port = int(text)
+        if port and port not in schemes:
+            schemes[port] = "https" if port in {443, 8443, 9443} else "http"
+    return schemes
+
+
+def _web_port_block(task: dict[str, Any], port: int) -> dict[str, Any] | None:
+    entry = urlsplit(str(task.get("target") or ""))
+    entry_port = entry.port or (443 if entry.scheme == "https" else 80)
+    if port == entry_port:
+        return None
+    web_ports = _task_web_port_schemes(task)
+    if port in web_ports:
+        return None
+    discovered = "、".join(
+        f"{item}({web_ports[item] or 'http'})" for item in sorted(web_ports)
+    ) or "无"
+    status = str(_port_scan_summary(task).get("status") or "not_scanned")
+    hint = (
+        "请先安装 Nmap（brew install nmap / sudo apt install -y nmap）并重跑任务。"
+        if status == "not_installed"
+        else ""
+    )
+    return {
+        "blocked": True,
+        "rule": "probe_non_web_port",
+        "port": port,
+        "web_ports": sorted(web_ports),
+        "reason": (
+            f"端口 {port} 未被 Nmap 识别为 Web 端口"
+            f"（端口扫描状态 {status}，已识别 Web 端口：{discovered}）。"
+            "probe 只允许对入口端口或已发现 Web 端口发 HTTP 请求。"
+            + hint
+        ),
+    }
+
+
+def _probe_target_base(
+    task: dict[str, Any],
+    args: dict[str, Any],
+) -> tuple[str, dict[str, Any] | None]:
+    target = str(task.get("target") or "").rstrip("/")
+    entry = urlsplit(target)
+    entry_port = entry.port or (443 if entry.scheme == "https" else 80)
+    raw_scheme = args.get("scheme")
+    scheme: str | None = None
+    if raw_scheme not in (None, ""):
+        scheme = str(raw_scheme).strip().lower()
+        if scheme not in {"http", "https"}:
+            return "", {
+                "blocked": True,
+                "rule": "invalid_scheme",
+                "reason": "scheme 只能是 http 或 https",
+            }
+    raw_port = args.get("port")
+    if raw_port in (None, ""):
+        port = entry_port
+    else:
+        try:
+            port = int(raw_port)
+        except (TypeError, ValueError):
+            return "", {
+                "blocked": True,
+                "rule": "invalid_port",
+                "reason": "port 必须是 1-65535 的整数",
+            }
+        if not 1 <= port <= 65535:
+            return "", {
+                "blocked": True,
+                "rule": "invalid_port",
+                "reason": "port 必须在 1-65535 之间",
+            }
+    block = _web_port_block(task, port)
+    if block is not None:
+        return "", block
+    if port != entry_port and scheme is None:
+        scheme = _task_web_port_schemes(task).get(port) or None
+    try:
+        base = target_base_url(target, port=port, scheme=scheme)
+    except ValueError as exc:
+        return "", {"blocked": True, "rule": "invalid_target", "reason": str(exc)}
+    return base, None
+
+
 def _authorized_sandbox_endpoints(task: dict[str, Any]) -> tuple[str, ...]:
     """从任务目标与授权范围提取 host:port 白名单，供沙箱出网代理强制执行。"""
 
@@ -428,6 +538,19 @@ def _authorized_sandbox_endpoints(task: dict[str, Any]) -> tuple[str, ...]:
     _add(str(task.get("target") or ""))
     for scope in task.get("scope_snapshot") or []:
         _add(str(scope))
+    target = urlsplit(str(task.get("target") or ""))
+    host = (target.hostname or "").lower()
+    scopes = [str(scope) for scope in task.get("scope_snapshot") or []]
+    if host:
+        for port in _task_web_port_schemes(task):
+            if any(
+                target_is_authorized(
+                    f"{target_origin(str(task.get('target') or ''), port=port, scheme=scheme)}/",
+                    scopes,
+                )
+                for scheme in ("http", "https")
+            ):
+                _add(f"{host}:{port}")
     return tuple(dict.fromkeys(endpoints))
 
 
@@ -498,6 +621,20 @@ def _tool_defs() -> list[dict[str, Any]]:
                 "properties": {
                     "method": {"type": "string", "default": "GET"},
                     "path": {"type": "string"},
+                    "port": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 65535,
+                        "description": (
+                            "可选：目标端口。仅允许任务入口端口或 Nmap 已识别的 Web 端口；"
+                            "非 Web 端口会被拒绝"
+                        ),
+                    },
+                    "scheme": {
+                        "type": "string",
+                        "enum": ["http", "https"],
+                        "description": "可选：探测协议；默认沿用入口协议或 Nmap 服务指纹",
+                    },
                     "query": {
                         "type": "object",
                         "description": "URL 查询参数（GET 注入/反射 XSS/搜索都用它）",
@@ -584,6 +721,15 @@ def _tool_defs() -> list[dict[str, Any]]:
                             "properties": {
                                 "method": {"type": "string"},
                                 "path": {"type": "string"},
+                                "port": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "maximum": 65535,
+                                },
+                                "scheme": {
+                                    "type": "string",
+                                    "enum": ["http", "https"],
+                                },
                                 "query": {"type": "object"},
                                 "headers": {"type": "object"},
                                 "body": {},
@@ -628,6 +774,15 @@ def _tool_defs() -> list[dict[str, Any]]:
                 "properties": {
                     "method": {"type": "string", "default": "POST"},
                     "path": {"type": "string"},
+                    "port": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 65535,
+                    },
+                    "scheme": {
+                        "type": "string",
+                        "enum": ["http", "https"],
+                    },
                     "query": {"type": "object"},
                     "headers": {"type": "object"},
                     "body": {},
@@ -662,6 +817,15 @@ def _tool_defs() -> list[dict[str, Any]]:
                 "properties": {
                     "method": {"type": "string", "default": "GET"},
                     "path": {"type": "string"},
+                    "port": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 65535,
+                    },
+                    "scheme": {
+                        "type": "string",
+                        "enum": ["http", "https"],
+                    },
                     "query": {"type": "object"},
                     "headers": {"type": "object"},
                     "body": {},
@@ -711,6 +875,16 @@ def _tool_defs() -> list[dict[str, Any]]:
                     "totp": {"type": "string", "description": "可选：管理员登录所需的一次性验证码"},
                     "path": {"type": "string", "description": "可选：显式指定登录接口路径"},
                     "headers": {"type": "object", "description": "可选：附加请求头"},
+                    "port": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 65535,
+                        "description": "可选：登录接口所在端口（必须是入口或已发现 Web 端口）",
+                    },
+                    "scheme": {
+                        "type": "string",
+                        "enum": ["http", "https"],
+                    },
                     "credential_source": {
                         "type": "string",
                         "enum": ["guess", "discovered", "operator"],
@@ -899,6 +1073,15 @@ def _tool_defs() -> list[dict[str, Any]]:
                         "type": "string",
                         "description": "站内起始路径，默认 /",
                     },
+                    "port": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 65535,
+                    },
+                    "scheme": {
+                        "type": "string",
+                        "enum": ["http", "https"],
+                    },
                     "session": {
                         "type": "string",
                         "description": "可选会话标识（auth:<id> 或 login 返回的 session）",
@@ -923,6 +1106,15 @@ def _tool_defs() -> list[dict[str, Any]]:
                     "path": {
                         "type": "string",
                         "description": "站内路径（支持查询串与 SPA # hash 路由，如 /#/search?q=...）",
+                    },
+                    "port": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 65535,
+                    },
+                    "scheme": {
+                        "type": "string",
+                        "enum": ["http", "https"],
                     },
                     "session": {
                         "type": "string",
@@ -1033,11 +1225,11 @@ def _tool_defs() -> list[dict[str, Any]]:
                     "category": {"type": "string"},
                     "baseline": {
                         "type": "object",
-                        "description": "可选对照组请求 {method, path, query, headers, body, body_base64, workspace_path, content_type, files, session, extract}",
+                        "description": "可选对照组请求 {method, path, port, scheme, query, headers, body, body_base64, workspace_path, content_type, files, session, extract}；port 仅允许入口或已发现 Web 端口",
                     },
                     "probe": {
                         "type": "object",
-                        "description": "必填实验请求 {method, path, query, headers, body, body_base64, workspace_path, content_type, files, session, extract}；files 每项 {field,filename,content|content_base64,content_type}",
+                        "description": "必填实验请求 {method, path, port, scheme, query, headers, body, body_base64, workspace_path, content_type, files, session, extract}；port 仅允许入口或已发现 Web 端口；files 每项 {field,filename,content|content_base64,content_type}",
                     },
                     "follow_up_read": {
                         "type": "object",
@@ -1054,7 +1246,7 @@ def _tool_defs() -> list[dict[str, Any]]:
         },
         {
             "name": "get_state",
-            "description": "读取当前任务已记录的端点、发现、会话、8 域覆盖账本（coverage_ledger）与链式深挖线索（follow_up_leads）。",
+            "description": "读取当前任务已记录的端点、发现、会话、端口扫描（port_scan.web_ports）、8 域覆盖账本（coverage_ledger）与链式深挖线索（follow_up_leads）。",
             "inputSchema": {"type": "object", "properties": {}},
         },
         {
@@ -1701,7 +1893,9 @@ def _execute_probe_item(
         request_timeout = min(
             20.0, float(quarantine.get("timeout_seconds") or 20.0)
         )
-    target = str(task["target"]).rstrip("/")
+    target, port_block = _probe_target_base(task, args)
+    if port_block is not None:
+        return port_block
     scopes = task["scope_snapshot"]
     method = str(args.get("method", "GET")).upper()
     if method not in {"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"}:
@@ -1854,6 +2048,7 @@ def _execute_probe_item(
     allowed, guard_result = evaluate_http_probe_guard(
         task,
         probe,
+        target_base=target,
         extra_headers=headers,
         extra_files=files_arg if isinstance(files_arg, list) else None,
     )
@@ -1861,7 +2056,7 @@ def _execute_probe_item(
         return guard_result or {"blocked": True, "reason": "门禁拦截"}
 
     repeat_key = "" if args.get("_skip_repeat_check") else _payload_repeat_key(
-        str(task["id"]), method, path, probe, files_arg
+        str(task["id"]), target, method, path, probe, files_arg
     )
     repeat_count = _payload_repeat_count(str(task["id"]), repeat_key)
     if repeat_count >= PAYLOAD_REPEAT_LIMIT:
@@ -2193,6 +2388,8 @@ def _waf_probe_args(args: dict[str, Any]) -> dict[str, Any]:
             "content_type",
             "session",
             "token",
+            "port",
+            "scheme",
         )
         if key in args
     }
@@ -2267,7 +2464,7 @@ def _waf_variant_args(
 ) -> dict[str, Any]:
     out: dict[str, Any] = {
         key: base_args[key]
-        for key in ("session", "token", "body_limit")
+        for key in ("session", "token", "body_limit", "port", "scheme")
         if key in base_args
     }
     out["method"] = probe.method
@@ -2787,6 +2984,9 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             ),
         }
     if name == "login":
+        target, port_block = _probe_target_base(task, args)
+        if port_block is not None:
+            return port_block
         username = str(args.get("username", "") or "")
         password = str(args.get("password", "") or "")
         totp = str(args.get("totp", "") or "")
@@ -2872,7 +3072,11 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     )
                 )
                 allowed, block_reason = evaluate_http_probe_guard(
-                    task, guard_probe, tool_id="http-probe", extra_headers=login_headers
+                    task,
+                    guard_probe,
+                    tool_id="http-probe",
+                    target_base=target,
+                    extra_headers=login_headers,
                 )
                 if not allowed:
                     return block_reason
@@ -3308,6 +3512,9 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         budget_block = _request_budget_exhausted(task)
         if budget_block is not None:
             return budget_block
+        target, port_block = _probe_target_base(task, args)
+        if port_block is not None:
+            return port_block
         start_path = str(args.get("path") or "/").strip() or "/"
         if not start_path.startswith("/"):
             start_path = f"/{start_path}"
@@ -3353,6 +3560,9 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         budget_block = _request_budget_exhausted(task)
         if budget_block is not None:
             return budget_block
+        target, port_block = _probe_target_base(task, args)
+        if port_block is not None:
+            return port_block
         verify_path = str(args.get("path") or "/").strip() or "/"
         if not verify_path.startswith("/"):
             verify_path = f"/{verify_path}"
@@ -3608,7 +3818,15 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             planned: PlannedProbe,
             hdrs: dict[str, str],
             files: list[dict[str, Any]] | None = None,
+            target_base: str = "",
         ) -> tuple[bool, dict[str, Any] | None]:
+            parsed_base = urlsplit(target_base)
+            port = parsed_base.port or (
+                443 if parsed_base.scheme == "https" else 80
+            )
+            port_block = _web_port_block(task, port)
+            if port_block is not None:
+                return False, port_block
             worker_id = _worker_id()
             if worker_id and get_worker_settling(task_id, worker_id) is not None:
                 allowed_paths = {
@@ -3631,7 +3849,11 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             if intent_budget is not None:
                 return False, intent_budget
             return evaluate_http_probe_guard(
-                task, planned, extra_headers=hdrs, extra_files=files
+                task,
+                planned,
+                target_base=target_base or None,
+                extra_headers=hdrs,
+                extra_files=files,
             )
 
         def _record_spec(req: Any, resp: Any) -> str:
@@ -3848,6 +4070,10 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             findings=findings,
             tool_executions=all_executions,
         )
+        port_scan = dict(_port_scan_summary(task))
+        if port_scan:
+            port_scan["services"] = list(port_scan.get("services") or [])[:50]
+            port_scan["web_ports"] = sorted(_task_web_port_schemes(task))
         session_list = [
             {
                 "session": session_id,
@@ -3884,6 +4110,7 @@ def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "endpoints": endpoints,
             "sessions": session_list,
             "sandbox_runs": sandbox_runs,
+            "port_scan": port_scan,
             "waf": (task.get("coverage") or {}).get("waf") or {},
             "honeypot": (task.get("coverage") or {}).get("honeypot") or {},
             "target_contract": target_contract,

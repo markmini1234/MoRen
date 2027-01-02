@@ -179,8 +179,13 @@ def test_execute_verification_spec_sends_binary_workspace_bytes_through_guard() 
     client = _FakeClient(captured=[])
     guard_calls: list[tuple[Any, dict[str, str]]] = []
 
-    def guard(planned: Any, headers: dict[str, str], files: Any):
-        guard_calls.append((planned, headers))
+    def guard(
+        planned: Any,
+        headers: dict[str, str],
+        files: Any,
+        target_base: str,
+    ):
+        guard_calls.append((planned, headers, target_base))
         return True, None
 
     result = asyncio.run(
@@ -203,6 +208,34 @@ def test_execute_verification_spec_sends_binary_workspace_bytes_through_guard() 
     assert sent["content"] == payload
     assert sent["headers"]["Content-Type"] == "application/x-java-serialized-object"
     assert result["blocked"] is False
+
+
+def test_execute_verification_spec_honors_request_port() -> None:
+    spec = VerificationSpec(
+        title="端口切换验证",
+        probe={"method": "GET", "path": "/api/health", "port": 3000},
+        assertions=[{"op": "status_in", "expected": [200]}],
+    )
+    client = _FakeClient(captured=[])
+    guard_bases: list[str] = []
+
+    def guard(planned, headers, files=None, target_base=""):
+        guard_bases.append(target_base)
+        return True, None
+
+    result = asyncio.run(
+        execute_verification_spec(
+            spec,
+            target="http://10.0.0.5",
+            scopes=["10.0.0.5"],
+            client=client,
+            guard_fn=guard,
+        )
+    )
+
+    assert result["blocked"] is False
+    assert client.captured[0]["url"] == "http://10.0.0.5:3000/api/health"
+    assert guard_bases == ["http://10.0.0.5:3000"]
 
 
 def test_execute_probe_sends_exact_binary_bytes(monkeypatch) -> None:

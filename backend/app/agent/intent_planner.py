@@ -202,8 +202,8 @@ def normalize_endpoint_target(
     *,
     target: str,
     scopes: list[str],
-) -> tuple[str, str]:
-    """把 Planner 给出的 target_endpoint 归一化为 (path_with_query, path|params:key)。
+) -> tuple[str, str, str]:
+    """把 Planner 的 target_endpoint 归一化为 (path_with_query, 指纹键, 完整 URL)。
 
     兼容模型误把 "GET /path" 写进 target_endpoint；越界端点抛出 ValueError。
     """
@@ -249,6 +249,7 @@ def normalize_endpoint_target(
     return (
         clean_path + (f"?{parsed.query}" if parsed.query else ""),
         f"{clean_path}|params:{params_part}" if params_part else clean_path,
+        full_url,
     )
 
 
@@ -291,6 +292,7 @@ def intent_semantic_fingerprint(
     *,
     target: str,
     target_endpoint: str,
+    port: int | None = None,
     method_hint: str = "GET",
     vuln_type: str = "",
     cwe: str = "",
@@ -323,6 +325,12 @@ def intent_semantic_fingerprint(
         endpoint_host = ""
     target_host = (parsed_target.hostname or "").lower()
     domain = endpoint_host or target_host
+    if port is not None:
+        target_port = parsed_target.port or (
+            443 if parsed_target.scheme == "https" else 80
+        )
+        if port != target_port:
+            domain = f"{domain}:{port}"
     segments = [
         "{id}" if re.fullmatch(r"(\d+|[0-9a-f-]{8,})", seg, re.IGNORECASE) else seg.lower()
         for seg in raw_path.split("/")
@@ -381,6 +389,7 @@ def _intent_fingerprints(intent: dict[str, Any], task_target: str) -> set[str]:
     fp = intent_semantic_fingerprint(
         target=task_target,
         target_endpoint=ep or "/",
+        port=int(meta["port"]) if str(meta.get("port") or "").isdigit() else None,
         method_hint=str(meta.get("method_hint") or "GET"),
         vuln_type=str(meta.get("vuln_type") or ""),
         cwe=str(meta.get("cwe") or ""),
@@ -490,7 +499,7 @@ def filter_new_intents(
         target_endpoint = _clean_text(raw_ep, 500)
         success_criteria = _clean_text(raw.get("success_criteria"), 600)
         try:
-            normalized_ep, _ = normalize_endpoint_target(
+            normalized_ep, _, endpoint_url = normalize_endpoint_target(
                 target_endpoint, target=target, scopes=scopes
             )
         except ValueError as exc:
@@ -534,10 +543,16 @@ def filter_new_intents(
             for pid in (raw.get("parent_fact_ids") or [])
             if str(pid or "").strip()
         ][:8]
+        endpoint_parts = urlsplit(endpoint_url)
+        endpoint_scheme = endpoint_parts.scheme
+        endpoint_port = endpoint_parts.port or (
+            443 if endpoint_scheme == "https" else 80
+        )
 
         fp = intent_semantic_fingerprint(
             target=target,
             target_endpoint=normalized_ep,
+            port=endpoint_port,
             method_hint=method_hint,
             vuln_type=str(raw.get("vuln_type") or ""),
             cwe=str(raw.get("cwe") or ""),
@@ -574,6 +589,8 @@ def filter_new_intents(
                 "title": title or f"{method_hint} {path_only} 探索",
                 "objective": title or hypothesis[:200] or f"探索 {normalized_ep}",
                 "target_endpoint": normalized_ep,
+                "port": endpoint_port,
+                "scheme": endpoint_scheme,
                 "path_only": path_only,
                 "method_hint": method_hint,
                 "hypothesis": hypothesis,
@@ -593,11 +610,17 @@ def filter_new_intents(
     return accepted, rejected
 
 
-def _intent_path_cwe_key(path: str, cwe: str, vuln_type: str) -> tuple[str, str]:
-    """创建期去重键：(path, cwe)；cwe 缺失时退回漏洞族，避免同端点同族反复派发。"""
+def _intent_path_cwe_key(
+    path: str,
+    cwe: str,
+    vuln_type: str,
+    port: int | None = None,
+) -> tuple[str, str]:
+    """创建期去重键：(port:path, cwe)；cwe 缺失时退回漏洞族。"""
     family = str(cwe or "").strip() or str(vuln_type or "").strip()
+    prefix = f"{port}:" if port is not None else ""
     return (
-        str(path or "").split("?", 1)[0].strip().lower(),
+        prefix + str(path or "").split("?", 1)[0].strip().lower(),
         family.upper(),
     )
 
@@ -628,6 +651,11 @@ def persist_planner_intents(
                 str((intent.get("paths") or [""])[0]),
                 str((intent.get("metadata") or {}).get("cwe") or ""),
                 str((intent.get("metadata") or {}).get("vuln_type") or ""),
+                (
+                    int((intent.get("metadata") or {})["port"])
+                    if str((intent.get("metadata") or {}).get("port") or "").isdigit()
+                    else None
+                ),
             )
             for intent in list_runtime_intents(task_id, limit=1000)
         )
@@ -639,6 +667,7 @@ def persist_planner_intents(
             str(spec.get("path_only") or ""),
             str(spec.get("cwe") or ""),
             str(spec.get("vuln_type") or ""),
+            int(spec["port"]) if str(spec.get("port") or "").isdigit() else None,
         )
         if path_cwe[1] and path_cwe in seen_path_cwe:
             continue
@@ -801,6 +830,9 @@ def build_planner_context(
         and str(item.get("source") or "") == "codex-planner"
     ][:30]
     _, traffic_total = list_traffic_page(task_id=task_id, limit=1)
+    port_scan = dict((task.get("coverage") or {}).get("port_scan") or {})
+    if port_scan:
+        port_scan["services"] = list(port_scan.get("services") or [])[:50]
     return {
         "goal": str(task.get("prompt") or ""),
         "target": str(task.get("target") or ""),
@@ -842,6 +874,7 @@ def build_planner_context(
             for item in endpoints[:120]
             if item.get("path")
         ],
+        "port_scan": port_scan,
         "exploration_graph": {
             "facts": facts[-40:],
             "findings": findings[:60],
@@ -863,6 +896,8 @@ def build_planner_prompt(context: dict[str, Any]) -> str:
         "  · title：简短标题；hypothesis：核心漏洞假设；\n"
         "  · target_endpoint：授权范围内的站内路径（可带查询串），如 \"/rest/products/search?q=test\"，"
         "严禁在这里写 HTTP 方法或描述句，严禁越出 Scope；\n"
+        "    若端口扫描 port_scan.web_ports 给出多个 Web 端口，可用完整 URL 指向对应端口"
+        "（如 \"http://10.0.0.5:3000/rest/products/search?q=test\"）；未写端口默认入口端口。\n"
         "  · method_hint：HTTP 方法枚举之一（GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS），禁止写自然语言；\n"
         "  · success_criteria：可客观验证的成功判据；priority(1-100)；budget_seconds 与 max_requests 可省略——"
         "省略时由代码按方法/参数数量/漏洞族自动分配（120-900 秒）；只有在确有把握时才显式指定"
@@ -966,6 +1001,30 @@ def build_intent_worker_prompt(
     max_requests = int(meta.get("max_requests") or DEFAULT_INTENT_REQUESTS)
     target = str(task.get("target") or "")
     requirement = str(task.get("prompt") or "")
+    port_scan = (task.get("coverage") or {}).get("port_scan") or {}
+    web_ports = [
+        int(port)
+        for port in (port_scan.get("web_ports") or [])
+        if str(port).isdigit()
+    ]
+    web_ports = sorted(
+        set(web_ports)
+        | {
+            int(service["port"])
+            for service in (port_scan.get("services") or [])
+            if isinstance(service, dict)
+            and service.get("web")
+            and str(service.get("port") or "").isdigit()
+        }
+    )
+    endpoint_line = (
+        f"{meta.get('method_hint') or 'GET'} "
+        f"{meta.get('target_endpoint') or (intent.get('paths') or ['/'])[0]}"
+    )
+    if meta.get("port"):
+        endpoint_line += (
+            f"（端口 {meta['port']}，协议 {meta.get('scheme') or 'http'}）"
+        )
     auth_lines: list[str] = []
     org_id = str(task.get("organization_id") or "")
     if org_id:
@@ -980,7 +1039,7 @@ def build_intent_worker_prompt(
         "===== 你领到的唯一一条意图（Intent） =====",
         f"Intent ID：{intent['id']}",
         f"标题：{meta.get('title') or intent.get('objective')}",
-        f"目标端点：{meta.get('method_hint') or 'GET'} {meta.get('target_endpoint') or (intent.get('paths') or ['/'])[0]}",
+        f"目标端点：{endpoint_line}",
         f"核心假设：{meta.get('hypothesis') or intent.get('objective')}",
         f"成功判据（success_criteria）：{meta.get('success_criteria') or '取得可复现差分证据'}",
         f"建议参数：{json.dumps(meta.get('parameters') or [], ensure_ascii=False)}",
@@ -994,6 +1053,12 @@ def build_intent_worker_prompt(
         "看到边界外的线索，写进 report_fact 的 open_questions 交给 Planner，不要自己跑偏去追。",
         "",
         "工具混用与证据标准：",
+        (
+            "端口约束：HTTP 探测只允许入口端口和 Nmap 识别的 Web 端口"
+            f"（{web_ports or '未发现/未扫描'}）。调用 probe / probe_batch / waf_probe / "
+            "verify_spec / login / browser_* 时，目标不在入口端口就传 port 与 scheme；"
+            "非 Web 端口会被门禁拒绝。"
+        ),
         "1. 受控 MCP 工具：probe / probe_batch（批量差分，最多 64 条/批）/ verify_spec / login（拿 session 句柄）/ "
         "waf_probe / browser_recon / browser_verify（验证 DOM/存储型 XSS 必须真实弹窗或 DOM 证据）/ oob_mint + oob_poll / "
         "knowledge_query / poc_lookup / get_state。所有请求受 Scope、请求预算和重复 payload 熔断保护。",

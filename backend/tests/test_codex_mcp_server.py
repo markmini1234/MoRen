@@ -1,6 +1,9 @@
 import json
 import threading
 from dataclasses import replace
+from typing import Any
+
+import httpx
 
 from app import config as config_module
 from app import db as db_module
@@ -661,3 +664,176 @@ def test_agent_session_is_shared_via_database(tmp_path, monkeypatch) -> None:
         task["id"], session_id, {"theme": "dark"}
     )
     assert merged == {"sid": "cookie-1", "theme": "dark"}
+
+
+def _port_scan_task(scope: str, target: str) -> dict[str, Any]:
+    return {
+        "id": "task_port",
+        "target": target,
+        "scope_snapshot": [scope],
+        "organization_id": "org_1",
+        "task_config": {},
+        "coverage": {
+            "port_scan": {
+                "status": "COMPLETED",
+                "open_ports": 2,
+                "web_ports": [3000],
+                "services": [
+                    {
+                        "port": 3000,
+                        "service": "http",
+                        "product": "Express",
+                        "web": True,
+                        "scheme": "http",
+                    },
+                    {
+                        "port": 5432,
+                        "service": "postgresql",
+                        "product": "PostgreSQL",
+                        "web": False,
+                        "scheme": "http",
+                    },
+                ],
+            }
+        },
+    }
+
+
+def test_probe_allows_discovered_web_port_for_bare_ip_scope(monkeypatch) -> None:
+    task = _port_scan_task("10.0.0.5", "http://10.0.0.5")
+    monkeypatch.setattr(mcp, "_task", lambda: task)
+    guard_targets: list[str] = []
+
+    def fake_guard(_task, _probe, **kwargs):
+        guard_targets.append(str(kwargs.get("target_base") or ""))
+        return True, None
+
+    monkeypatch.setattr(mcp, "evaluate_http_probe_guard", fake_guard)
+    captured: dict[str, Any] = {}
+    recorded: dict[str, Any] = {}
+
+    class _Client:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def request(self, method: str, url: str, **kwargs: Any):
+            captured.update(kwargs, method=method, url=url)
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                json={"ok": True},
+                request=httpx.Request(method, url),
+            )
+
+    monkeypatch.setattr(mcp.httpx, "Client", _Client)
+
+    def fake_record(**kwargs):
+        recorded.update(kwargs)
+        return {"id": "ex_port"}
+
+    monkeypatch.setattr(mcp, "record_traffic_exchange", fake_record)
+
+    result = mcp._execute_probe_item(
+        task, {"method": "GET", "path": "/api/health", "port": 3000}
+    )
+
+    assert result["status"] == 200
+    assert captured["url"] == "http://10.0.0.5:3000/api/health"
+    assert guard_targets == ["http://10.0.0.5:3000"]
+    assert recorded["url"] == "http://10.0.0.5:3000/api/health"
+
+
+def test_probe_rejects_non_web_port_before_http(monkeypatch) -> None:
+    task = _port_scan_task("10.0.0.5", "http://10.0.0.5")
+    monkeypatch.setattr(mcp, "_task", lambda: task)
+
+    def no_http(*args, **kwargs):
+        raise AssertionError("非 Web 端口不应发出 HTTP 请求")
+
+    monkeypatch.setattr(mcp.httpx, "Client", no_http)
+    monkeypatch.setattr(mcp, "evaluate_http_probe_guard", no_http)
+
+    result = mcp._execute_probe_item(
+        task, {"method": "GET", "path": "/", "port": 5432}
+    )
+
+    assert result["blocked"] is True
+    assert result["rule"] == "probe_non_web_port"
+    assert result["web_ports"] == [3000]
+    assert "5432" in result["reason"]
+
+
+def test_probe_cross_port_still_requires_scope(monkeypatch) -> None:
+    task = _port_scan_task(
+        "http://10.0.0.5:8000", "http://10.0.0.5:8000"
+    )
+    monkeypatch.setattr(mcp, "_task", lambda: task)
+
+    def no_guard(*args, **kwargs):
+        raise AssertionError("跨端口越界请求不应进入门禁")
+
+    monkeypatch.setattr(mcp, "evaluate_http_probe_guard", no_guard)
+
+    result = mcp._execute_probe_item(
+        task, {"method": "GET", "path": "/", "port": 3000}
+    )
+
+    assert result["blocked"] is True
+    assert "超出授权范围" in result["reason"]
+
+
+def test_verify_spec_rejects_non_web_port(monkeypatch) -> None:
+    task = _port_scan_task("10.0.0.5", "http://10.0.0.5")
+    monkeypatch.setattr(mcp, "_task", lambda: task)
+    monkeypatch.setattr(mcp, "list_traffic_page", lambda **kwargs: ([], 0))
+    monkeypatch.setattr(
+        mcp, "evaluate_http_probe_guard", lambda *args, **kwargs: (True, None)
+    )
+    monkeypatch.setattr(
+        mcp, "record_traffic_exchange", lambda **kwargs: {"id": "ex_spec"}
+    )
+
+    result = mcp._exec_tool(
+        "verify_spec",
+        {
+            "title": "非 Web 端口验证",
+            "probe": {"method": "GET", "path": "/", "port": 5432},
+            "assertions": [{"op": "status_in", "expected": [200]}],
+        },
+    )
+
+    assert result["blocked"] is True
+    assert result["rule"] == "probe_non_web_port"
+    assert result["web_ports"] == [3000]
+
+
+def test_authorized_sandbox_endpoints_include_only_authorized_web_ports() -> None:
+    host_task = _port_scan_task("10.0.0.5", "http://10.0.0.5")
+    assert "10.0.0.5:3000" in mcp._authorized_sandbox_endpoints(host_task)
+
+    origin_task = _port_scan_task(
+        "http://10.0.0.5:8000", "http://10.0.0.5:8000"
+    )
+    endpoints = mcp._authorized_sandbox_endpoints(origin_task)
+    assert "10.0.0.5:3000" not in endpoints
+
+
+def test_get_state_exposes_port_scan_web_ports(monkeypatch) -> None:
+    task = _port_scan_task("10.0.0.5", "http://10.0.0.5")
+    monkeypatch.setattr(mcp, "_task", lambda: task)
+    monkeypatch.setattr(mcp, "list_traffic_page", lambda **kwargs: ([], 0))
+    monkeypatch.setattr(mcp, "list_findings", lambda **kwargs: [])
+    monkeypatch.setattr(mcp, "list_tool_executions", lambda task_id: [])
+    monkeypatch.setattr(mcp, "list_auth_profiles", lambda **kwargs: [])
+    monkeypatch.setattr(mcp, "list_agent_sessions", lambda task_id: [])
+
+    result = mcp._exec_tool("get_state", {})
+
+    assert result["port_scan"]["web_ports"] == [3000]
+    assert result["port_scan"]["services"][0]["port"] == 3000

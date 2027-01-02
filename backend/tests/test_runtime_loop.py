@@ -30,7 +30,7 @@ from app.agent.provider import (
     RefinedSubtask,
 )
 from app.agent.scanner import FetchedPage, FindingCandidate, ReconResult
-from app.agent.tooling import ToolFinding
+from app.agent.tooling import ToolFinding, ToolRunResult
 from app.models import ApprovalDecision, ApprovalGrantRevoke
 from app.tool_guard import ToolGuardError
 
@@ -1403,3 +1403,176 @@ def test_confirmed_finding_without_verification_submission_is_rejected(
     gate = verified[0]["evidence"]["independent_verification"]
     assert gate["status"] == "needs_review"
     assert "缺少生产者提交的独立复核标记" in gate["reason"]
+
+
+async def test_recon_port_scan_prompts_install_when_nmap_missing(
+    tmp_path, monkeypatch
+) -> None:
+    _configure(tmp_path, monkeypatch)
+    task = _create_task()
+    monkeypatch.setattr(
+        orchestrator_module, "tool_available", lambda tool_id: False
+    )
+
+    summary = await NativeOrchestrator()._run_recon_port_scan(
+        task,
+        task["target"],
+        work_dir=tmp_path / "nmap",
+    )
+
+    assert summary["status"] == "not_installed"
+    detail = store_module.task_detail(task["id"])
+    event = next(
+        item
+        for item in detail["events"]
+        if item["title"] == "Nmap 未安装，端口扫描已跳过"
+    )
+    assert "brew install nmap" in event["detail"]
+    assert event["payload"]["install"]["debian"] == "sudo apt install -y nmap"
+    coverage = store_module.get_task(task["id"])["coverage"]
+    assert coverage["port_scan"]["status"] == "not_installed"
+    assert "brew install nmap" in coverage["limitations"][0]
+
+
+async def test_recon_port_scan_records_full_scan_services(
+    tmp_path, monkeypatch
+) -> None:
+    _configure(tmp_path, monkeypatch)
+    task = _create_task()
+    monkeypatch.setattr(
+        orchestrator_module, "tool_available", lambda tool_id: True
+    )
+    monkeypatch.setattr(
+        orchestrator_module, "ensure_tool_rules_active", lambda tool_id: []
+    )
+    monkeypatch.setattr(
+        orchestrator_module, "resolve_rule_bindings", lambda tool_id: []
+    )
+
+    async def fake_execute_tool(*args, **kwargs):
+        return ToolRunResult(
+            tool_id="nmap",
+            tool_name="Nmap",
+            action_level=1,
+            status="COMPLETED",
+            exit_code=0,
+            output_path="",
+            findings=[
+                ToolFinding(
+                    rule_id="open-tcp-port",
+                    title="开放端口 8000/tcp（http）",
+                    severity="LOW",
+                    status="NEEDS_REVIEW",
+                    category="network-exposure",
+                    cwe="CWE-200",
+                    asset=task["target"],
+                    endpoint="example.com:8000/tcp",
+                    evidence={
+                        "port": 8000,
+                        "protocol": "tcp",
+                        "service": "http",
+                        "product": "nginx",
+                        "version": "1.27.0",
+                        "web": True,
+                        "scheme": "http",
+                    },
+                    impact="扩大攻击面。",
+                    remediation="限制端口暴露。",
+                    source="Nmap",
+                    fingerprint="nmap-8000",
+                )
+            ],
+            coverage={
+                "scan_mode": "full-tcp",
+                "open_ports": 1,
+                "capped_ports": 0,
+                "web_ports": [8000],
+            },
+            duration_ms=1200,
+        )
+
+    monkeypatch.setattr(orchestrator_module, "execute_tool", fake_execute_tool)
+
+    summary = await NativeOrchestrator()._run_recon_port_scan(
+        task,
+        task["target"],
+        work_dir=tmp_path / "nmap",
+    )
+
+    assert summary["status"] == "COMPLETED"
+    assert summary["scan_mode"] == "full-tcp"
+    assert summary["open_ports"] == 1
+    assert summary["web_ports"] == [8000]
+    assert summary["services"][0]["port"] == 8000
+    assert summary["services"][0]["service"] == "http"
+    assert summary["services"][0]["web"] is True
+    executions = store_module.list_tool_executions(task["id"])
+    assert executions[0]["tool_id"] == "nmap"
+    assert executions[0]["status"] == "COMPLETED"
+    coverage = store_module.get_task(task["id"])["coverage"]
+    assert coverage["port_scan"]["scan_mode"] == "full-tcp"
+    assert coverage["port_scan"]["open_ports"] == 1
+    assert coverage["port_scan"]["web_ports"] == [8000]
+
+
+async def test_recon_port_scan_full_scan_requires_host_scope(
+    tmp_path, monkeypatch
+) -> None:
+    _configure(tmp_path, monkeypatch)
+    task = store_module.create_task_record(
+        project_id="proj_default",
+        organization_id="org_lab",
+        prompt="IP 端口扫描授权测试",
+        target="http://10.0.0.5",
+        scope_snapshot=["10.0.0.5"],
+        mode="autonomous",
+    )
+    monkeypatch.setattr(
+        orchestrator_module, "tool_available", lambda tool_id: True
+    )
+    monkeypatch.setattr(
+        orchestrator_module, "ensure_tool_rules_active", lambda tool_id: []
+    )
+    monkeypatch.setattr(
+        orchestrator_module, "resolve_rule_bindings", lambda tool_id: []
+    )
+    captured: list[tuple[bool | None, int | None]] = []
+
+    async def fake_execute_tool(*args, **kwargs):
+        captured.append(
+            (
+                kwargs.get("nmap_full_scan"),
+                kwargs.get("nmap_port"),
+            )
+        )
+        return ToolRunResult(
+            tool_id="nmap",
+            tool_name="Nmap",
+            action_level=1,
+            status="COMPLETED",
+            exit_code=0,
+            output_path="",
+            findings=[],
+            coverage={"scan_mode": "full-tcp", "open_ports": 0},
+            duration_ms=1,
+        )
+
+    monkeypatch.setattr(orchestrator_module, "execute_tool", fake_execute_tool)
+
+    await NativeOrchestrator()._run_recon_port_scan(
+        task,
+        task["target"],
+        work_dir=tmp_path / "nmap-host",
+    )
+    origin_task = {
+        **task,
+        "target": "http://10.0.0.5:8000",
+        "scope_snapshot": ["http://10.0.0.5:8000"],
+    }
+    await NativeOrchestrator()._run_recon_port_scan(
+        origin_task,
+        origin_task["target"],
+        work_dir=tmp_path / "nmap-origin",
+    )
+
+    assert captured == [(True, None), (False, 8000)]

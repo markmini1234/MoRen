@@ -99,12 +99,12 @@ export function OrgModal({ organization, onClose, onSave }: OrgModalProps) {
             rows={5}
             value={scopes}
             onChange={(event) => setScopes(event.target.value)}
-            placeholder={"https://staging.example.com\n*.test.example.com\n10.20.30.0/24"}
+            placeholder={"https://staging.example.com\n*.test.example.com\n10.20.30.5\n10.20.30.0/24"}
           />
           <small>
             {t(
-              "每行一个入口、域名、通配域名或 CIDR；URL 带路径时仅授权该路径前缀，通配域名不包含根域。",
-              "One URL, domain, wildcard domain, or CIDR per line. Path-scoped URLs only authorize that prefix.",
+              "每行一个 URL、域名、通配域名、IP、/32 或 CIDR。裸 IP 与 /32 表示该主机全部 TCP 端口授权；HTTP 探测仍只打入口端口与扫描识别出的 Web 端口。路径 URL 只授权该前缀。",
+              "One URL, domain, wildcard domain, IP, /32, or CIDR per line. A bare IP or /32 authorizes all TCP ports on that host; HTTP probes still only target the entry port and discovered Web ports. Path-scoped URLs only authorize that prefix.",
             )}
           </small>
         </label>

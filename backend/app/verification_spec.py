@@ -25,7 +25,7 @@ from .agent.request_spec import (
     decode_upload_files,
     summarize_upload_files,
 )
-from .scope import target_is_authorized, validate_safe_path
+from .scope import target_base_url, target_is_authorized, validate_safe_path
 
 
 AssertionOp = Literal[
@@ -44,6 +44,8 @@ AssertionOp = Literal[
 class SpecRequest(BaseModel):
     method: HttpMethod = "GET"
     path: str = Field(min_length=1, max_length=300)
+    port: int | None = Field(default=None, ge=1, le=65535)
+    scheme: str | None = None
     query: dict[str, str] = Field(default_factory=dict)
     headers: dict[str, str] = Field(default_factory=dict)
     body: dict[str, Any] | str | None = None
@@ -66,6 +68,16 @@ class SpecRequest(BaseModel):
         probe_path = re.sub(r"\{\{[A-Za-z_][A-Za-z0-9_]*\}\}", "placeholder", cleaned)
         validate_safe_path(probe_path)
         return cleaned
+
+    @field_validator("scheme")
+    @classmethod
+    def _check_scheme(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = str(value).strip().lower()
+        if normalized not in {"http", "https"}:
+            raise ValueError("scheme 只能是 http 或 https")
+        return normalized
 
     @field_validator("files")
     @classmethod
@@ -214,15 +226,6 @@ def _parse_json_safe(text: str) -> Any:
         return json.loads(text)
     except ValueError:
         return None
-
-
-def _build_url(target: str, req: SpecRequest) -> str:
-    base = target.rstrip("/")
-    path = req.path if req.path.startswith("/") else f"/{req.path}"
-    url = f"{base}{path}"
-    if req.query:
-        url = f"{url}?{urlencode(req.query)}"
-    return url
 
 
 _TEMPLATE_VAR_RE = re.compile(r"\{\{([A-Za-z_][A-Za-z0-9_]*)\}\}")
@@ -460,7 +463,7 @@ async def execute_verification_spec(
     session_resolver: Callable[[str], dict[str, Any] | None] | None = None,
     workspace_reader: Callable[[str], bytes] | None = None,
     guard_fn: Callable[
-        [PlannedProbe, dict[str, str], list[dict[str, Any]] | None],
+        [PlannedProbe, dict[str, str], list[dict[str, Any]] | None, str],
         tuple[bool, dict[str, Any] | None],
     ] | None = None,
     record_fn: Callable[[SpecRequest, SpecResponse], str] | None = None,
@@ -468,7 +471,11 @@ async def execute_verification_spec(
     """受控执行声明式验证规约（所有请求先过 scope 与 guard_fn 门禁）。"""
 
     async def _send(req: SpecRequest, label: str) -> tuple[SpecResponse | None, dict[str, Any] | None]:
-        url = _build_url(target, req)
+        base = target_base_url(target, port=req.port, scheme=req.scheme)
+        path = req.path if req.path.startswith("/") else f"/{req.path}"
+        url = f"{base}{path}"
+        if req.query:
+            url = f"{url}?{urlencode(req.query)}"
         if not target_is_authorized(url, scopes):
             return None, {"blocked": True, "reason": f"{label} 请求超出授权范围：{req.path}"}
         try:
@@ -518,7 +525,9 @@ async def execute_verification_spec(
             )
         planned = req.to_planned_probe(f"verification-spec:{label}")
         if guard_fn is not None:
-            allowed, block_info = guard_fn(planned, headers, req.files or None)
+            allowed, block_info = guard_fn(
+                planned, headers, req.files or None, base
+            )
             if not allowed:
                 return None, block_info or {"blocked": True, "reason": f"{label} 被安全门禁拦截"}
         kwargs: dict[str, Any] = {

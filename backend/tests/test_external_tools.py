@@ -46,21 +46,31 @@ async def test_nmap_adapter_parses_open_ports(tmp_path: Path, monkeypatch) -> No
     assert "--version-light" in argv
 
 
-async def test_nmap_adapter_scans_only_authorized_port(tmp_path: Path, monkeypatch) -> None:
+async def test_nmap_adapter_full_scans_ip_target(tmp_path: Path, monkeypatch) -> None:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     make_executable(
         bin_dir,
         "nmap",
         "import json, sys\n"
-        "open('argv.json','w').write(json.dumps(sys.argv[1:]))\n"
-        "out=sys.argv[sys.argv.index('-oX')+1]\n"
-        "open(out,'w').write('<nmaprun><host><ports>"
-        "<port protocol=\"tcp\" portid=\"5051\"><state state=\"open\"/>"
-        "<service name=\"http\" product=\"Werkzeug\"/></port>"
-        "<port protocol=\"tcp\" portid=\"8000\"><state state=\"open\"/>"
-        "<service name=\"http\" product=\"Uvicorn\"/></port>"
-        "</ports></host></nmaprun>')\n",
+        "argv = sys.argv[1:]\n"
+        "with open('argv.json', 'a') as fh:\n"
+        "    fh.write(json.dumps(argv) + '\\n')\n"
+        "out = argv[argv.index('-oX') + 1]\n"
+        "if '-p-' in argv:\n"
+        "    xml = ('<nmaprun><host><ports>'\n"
+        "           '<port protocol=\"tcp\" portid=\"5051\"><state state=\"open\"/></port>'\n"
+        "           '<port protocol=\"tcp\" portid=\"8000\"><state state=\"open\"/></port>'\n"
+        "           '<port protocol=\"tcp\" portid=\"9000\"><state state=\"closed\"/></port>'\n"
+        "           '</ports></host></nmaprun>')\n"
+        "else:\n"
+        "    xml = ('<nmaprun><host><ports>'\n"
+        "           '<port protocol=\"tcp\" portid=\"5051\"><state state=\"open\"/>'\n"
+        "           '<service name=\"http\" product=\"Werkzeug\"/></port>'\n"
+        "           '<port protocol=\"tcp\" portid=\"8000\"><state state=\"open\"/>'\n"
+        "           '<service name=\"http\" product=\"Uvicorn\"/></port>'\n"
+        "           '</ports></host></nmaprun>')\n"
+        "open(out, 'w').write(xml)\n",
     )
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
 
@@ -72,13 +82,67 @@ async def test_nmap_adapter_scans_only_authorized_port(tmp_path: Path, monkeypat
         work_dir=tmp_path / "work",
     )
 
+    argv_lines = (tmp_path / "work" / "argv.json").read_text(
+        encoding="utf-8"
+    ).splitlines()
+    discovery = json.loads(argv_lines[0])
+    services = json.loads(argv_lines[1])
+
+    assert "-p-" in discovery
+    assert "--min-rate" in discovery
+    assert "-p" not in discovery
+    assert services[services.index("-p") + 1] == "5051,8000"
+    assert "-sV" in services
+    assert [f.endpoint for f in result.findings] == [
+        "127.0.0.1:5051/tcp",
+        "127.0.0.1:8000/tcp",
+    ]
+    assert result.coverage["scan_mode"] == "full-tcp"
+    assert result.coverage["open_ports"] == 2
+    assert result.coverage["web_ports"] == [5051, 8000]
+    assert [finding.evidence["web"] for finding in result.findings] == [
+        True,
+        True,
+    ]
+    assert [phase["phase"] for phase in result.coverage["phases"]] == [
+        "port_discovery",
+        "service_detection",
+    ]
+
+
+async def test_nmap_adapter_keeps_domain_target_port_scoped(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    make_executable(
+        bin_dir,
+        "nmap",
+        "import json, sys\n"
+        "open('argv.json','w').write(json.dumps(sys.argv[1:]))\n"
+        "out=sys.argv[sys.argv.index('-oX')+1]\n"
+        "open(out,'w').write('<nmaprun><host><ports>"
+        "<port protocol=\"tcp\" portid=\"8443\"><state state=\"open\"/>"
+        "<service name=\"https\" product=\"nginx\"/></port>"
+        "<port protocol=\"tcp\" portid=\"9000\"><state state=\"open\"/>"
+        "<service name=\"http\" product=\"other\"/></port>"
+        "</ports></host></nmaprun>')\n",
+    )
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+    result = await execute_tool(
+        "nmap",
+        asset="https://example.com:8443",
+        source_path=None,
+        target="https://example.com:8443",
+        work_dir=tmp_path / "work",
+    )
+
     argv = json.loads((tmp_path / "work" / "argv.json").read_text(encoding="utf-8"))
-    assert "-p" in argv
-    assert argv[argv.index("-p") + 1] == "5051"
-    assert "--top-ports" not in argv
-    assert [f.endpoint for f in result.findings] == ["127.0.0.1:5051/tcp"]
-    assert result.coverage["target_port"] == 5051
-    assert result.coverage["scan_mode"] == "port:5051"
+    assert argv[argv.index("-p") + 1] == "8443"
+    assert [f.endpoint for f in result.findings] == ["example.com:8443/tcp"]
+    assert result.coverage["scan_mode"] == "port:8443"
 
 
 async def test_zap_adapter_ignores_results_outside_scope(tmp_path: Path, monkeypatch) -> None:

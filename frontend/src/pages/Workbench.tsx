@@ -1009,10 +1009,24 @@ export function Workbench({
   const [chatBusy, setChatBusy] = useState(false);
   const [chatError, setChatError] = useState("");
 
-  const targets = useMemo(
-    () => (organization?.scopes ?? []).filter((scope) => /^https?:\/\//.test(scope)),
-    [organization],
-  );
+  const targets = useMemo(() => {
+    const values = (organization?.scopes ?? []).flatMap((scope) => {
+      const trimmed = scope.trim();
+      if (/^https?:\/\//i.test(trimmed)) return [trimmed];
+      const singleHost = trimmed.match(
+        /^(\d{1,3}(?:\.\d{1,3}){3})(?:\/32)?$/,
+      );
+      if (singleHost) return [`http://${singleHost[1]}`];
+      if (
+        /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}$/i.test(trimmed) &&
+        !trimmed.startsWith("*.")
+      ) {
+        return [`http://${trimmed}`];
+      }
+      return [];
+    });
+    return [...new Set(values)];
+  }, [organization]);
   const canRunTask = Boolean(organization && targets.length > 0);
   const mcpEligible =
     settings.model_configured &&

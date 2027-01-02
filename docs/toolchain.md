@@ -112,9 +112,29 @@ AIPENTEST_NUCLEI_TAGS=kev,exposure ./start.sh
 
 ### Nmap
 
-执行参数为 `-Pn -sT -sV --version-light -T3 --top-ports 50`。使用 TCP connect
-扫描，不进行 SYN 特权扫描、NSE 脚本调用或全端口扫描。XML 中的 `product` 与
-`version` 写入证据的 `service_version`，但版本字符串不能自动证明某个 CVE 可利用。
+端口扫描在任务启动的 recon 阶段执行一次，结果写入 `tool_executions` 与任务事件。
+目标是 IP 字面量时做两阶段全 TCP 扫描：
+
+1. `-Pn -sT -p- --min-rate 1000 -T4 --max-retries 1`，300 秒上限，先拿到全部开放端口；
+2. 仅在发现开放端口时，对这批端口执行 `-Pn -sT -sV --version-light`，180 秒上限。
+
+域名目标保持 `-p <授权端口>`，没有端口时使用 `--top-ports 50`，单次上限 90 秒。
+IP 目标只有被主机级 Scope（裸 IP、`/32` 或包含该 IP 的 CIDR）覆盖时才做全端口扫描；
+若 Scope 只授权了某个 URL origin，则只扫描该入口端口，不会扩到整段或整机。
+全程使用 TCP connect 扫描，不进行 SYN 特权扫描、NSE 脚本调用。XML 中的 `product`
+与 `version` 写入证据的 `service_version`，但版本字符串不能自动证明某个 CVE 可利用。
+每个开放端口生成一条 `LOW / NEEDS_REVIEW` 的暴露面发现，单次最多登记 200 条。
+
+服务识别阶段会标记 Web 端口，任务覆盖信息中的 `port_scan.web_ports` 与
+`services[].web/scheme` 会透传给 Planner 与 Worker。`probe`、`probe_batch`、
+`probe_race`、`waf_probe`、`login`、`browser_recon`、`browser_verify` 和
+`verify_spec` 都支持 `port`/`scheme`，但只接受任务入口端口或已识别的 Web 端口；
+非 Web 端口会在发请求前被明确拒绝，不会产生 HTTP 流量。
+
+如果未安装 nmap，任务不会静默跳过，也不会把任务标成失败：任务事件会给出
+`brew install nmap`、`sudo apt install -y nmap`、`./scripts/install-toolchain.sh --nmap`
+和 `AIPENTEST_NMAP_BIN` 四种处理方式，覆盖信息中同时记录端口扫描缺口。扫描超时或
+失败时保留 XML 现场并明确记录错误，不会伪装成已完成。
 
 ### OWASP ZAP
 

@@ -41,6 +41,7 @@ def evaluate_http_probe_guard(
     task: dict[str, Any],
     probe: PlannedProbe,
     *,
+    target_base: str | None = None,
     tool_id: str = "http-probe",
     worker_id: str | None = None,
     action_label: str = "受控 HTTP 请求",
@@ -76,7 +77,8 @@ def evaluate_http_probe_guard(
             if isinstance(item, dict)
         ]
     arguments_text = json.dumps(arguments, ensure_ascii=False, sort_keys=True)
-    target_url = f"{str(task['target']).rstrip('/')}/{probe.path.lstrip('/')}"
+    base = (target_base or str(task["target"])).rstrip("/")
+    target_url = f"{base}/{probe.path.lstrip('/')}"
     arguments_hash = hashlib.sha256(
         f"{target_url}\n{arguments_text}".encode("utf-8")
     ).hexdigest()

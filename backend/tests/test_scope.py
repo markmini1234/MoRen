@@ -2,8 +2,10 @@ import pytest
 
 from app.scope import (
     extract_targets,
+    host_scope_authorized,
     normalize_target_url,
     parse_scope,
+    target_base_url,
     target_is_authorized,
     validate_targets,
 )
@@ -68,3 +70,26 @@ def test_target_url_normalization_stabilizes_fingerprints() -> None:
         ["http://127.0.0.1:8000/lab/demo/"],
         ["http://127.0.0.1:8000/lab/demo"],
     ) == ["http://127.0.0.1:8000/lab/demo"]
+
+
+def test_target_base_url_switches_host_port_and_keeps_path() -> None:
+    assert (
+        target_base_url("http://10.0.0.5:8000/app", port=3000)
+        == "http://10.0.0.5:3000/app"
+    )
+    assert (
+        target_base_url("https://10.0.0.5", port=443)
+        == "https://10.0.0.5"
+    )
+    assert (
+        target_base_url("http://10.0.0.5:8000/app", port=8443, scheme="https")
+        == "https://10.0.0.5:8443/app"
+    )
+
+
+def test_host_scope_authorized_distinguishes_origin_only_scope() -> None:
+    assert host_scope_authorized("http://10.0.0.5:8000", ["10.0.0.5"])
+    assert host_scope_authorized("http://10.0.0.5:8000", ["10.0.0.0/24"])
+    assert not host_scope_authorized(
+        "http://10.0.0.5:8000", ["http://10.0.0.5:8000"]
+    )
